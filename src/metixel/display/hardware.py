@@ -462,6 +462,8 @@ class WlrOutput:
             name = out.get("name")
             if not isinstance(name, str):
                 continue
+            if name.startswith(("DSI", "DPI")):
+                continue  # built-in panel — never has EDID, but is real
             logger.info("Disabling phantom output (no monitor): %s", name)
             try:
                 subprocess.run(
@@ -517,6 +519,13 @@ class DisplayPower:
         legacy Bullseye/firmware stack, where it is the real mechanism.
         """
         state = "on" if on else "off"
+
+        # 0. Panel backlight — the clean path for DSI screens such as the
+        #    Raspberry Pi Touch Display 2.  The compositor keeps its output,
+        #    so cage is unaffected and touch input keeps working.
+        if self._backlight(on):
+            logger.info("Display power (backlight): %s", state.upper())
+            return
 
         # The connector to address.  While the panel is on, ``enabled``
         # identifies it.  Once off, that marker is gone (every node reads
@@ -591,6 +600,23 @@ class DisplayPower:
             return False
 
     @classmethod
+    def _backlight(cls, on: bool) -> bool:
+        """Toggle panel backlights (DSI/DPI). ``bl_power``: 0 = on, 4 = off.
+
+        Returns False when no backlight device exists (e.g. HDMI-only), so
+        the remaining tiers run unchanged.
+        """
+        nodes = glob.glob("/sys/class/backlight/*/bl_power")
+        if not nodes:
+            return False
+        value = "0" if on else "4"
+        ok = False
+        for node in nodes:
+            if cls._write_status(node, value):  # direct write, then sudo tee
+                ok = True
+        return ok
+
+    @classmethod
     def _active_connector(cls) -> str | None:
         """Return the connector the kernel is driving, or None.
 
@@ -620,6 +646,8 @@ class DisplayPower:
         for card in glob.glob("/sys/class/drm/card*-*"):
             if cls._read_node(os.path.join(card, "enabled")) != "enabled":
                 continue
+            if "-DSI-" in card or "-DPI-" in card:
+                return card  # built-in panels have no EDID
             # Require a real EDID as well.  `enabled` is a side effect of the
             # cage launcher's cleanup; the EDID is the underlying fact it keys
             # off, so checking both keeps the two in agreement even if the
