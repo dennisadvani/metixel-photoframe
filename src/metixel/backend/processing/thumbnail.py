@@ -19,7 +19,7 @@ import logging
 import subprocess
 from pathlib import Path
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from metixel.backend.processing.utils import ensure_heif_support, nice_cmd
 from metixel.shared.media import content_hash
@@ -97,7 +97,10 @@ def generate_image_thumbnail(
                 thumb_path.unlink()
 
         with Image.open(source_path) as handle:
-            img: Image.Image = handle
+            # Honour EXIF orientation like the optimisation worker and the
+            # frontend do — otherwise phone photos (and images rotated from
+            # the web UI, which only change the tag) show sideways here.
+            img: Image.Image = ImageOps.exif_transpose(handle)
             # Composite transparent images onto black before converting
             # to RGB — otherwise transparent areas render as white.  Convert
             # to RGBA before using the image as its own mask: PIL rejects

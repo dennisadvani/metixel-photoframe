@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Sources page. Paste a Google Photos album's share link and the frame mirrors
   that whole album into `media/sync/google_photos/`, re-reading it on the poll
   interval like Immich, so photos added to the album arrive on their own. With
-  strict sync on, photos removed from the album leave the frame too — but never
+  strict sync on (the default), photos removed from the album leave the frame too — but never
   after a sync that could only read part of the album.
 
   No Google account access is involved. Google retired the Library API's read
@@ -30,6 +30,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   itself. The sync folder is protected the same way the Immich one is: the
   Media Library refuses to delete files inside it, and the folder browser
   refuses to delete the folder itself.
+
+- **Media Library: Show now, Rotate, and full-picture preview.** Each tile's
+  ⋮ menu gains **Show now** (the frame cuts straight to that item and carries
+  on from there) and, for images, **Rotate left / Rotate right**. Synced
+  (Immich / Google Photos) items now get the menu too, without Delete.
+  Rotating a JPEG is lossless — only its EXIF orientation tag changes; PNG, BMP,
+  single-frame GIF and WebP have their pixels turned. Rotating a synced photo
+  changes only Metixel's copy: the original in Google Photos or Immich is
+  untouched, and the confirmation message says so. The rotation survives later
+  syncs, but is lost if the file is removed and downloaded again.
+
+  Hovering a thumbnail pops up the whole picture beside it, with its longest
+  edge at 250% of the thumbnail's width. Clicking it (or tapping it on a phone)
+  opens a large version instead.
+
+### Fixed
+
+- Image thumbnails ignored EXIF orientation, so phone photos that play upright
+  on the frame could show sideways in the Media Library. Image dimensions in
+  the library now also follow the orientation.
 
 ## [1.2.6]
 

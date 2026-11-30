@@ -607,3 +607,193 @@ class TestDeleteLibraryMedia:
         resp = client.post("/api/media/delete", json={"folder": "immich", "path": "theirs.png"})
         assert resp.status_code == 403
         assert (synced / "theirs.png").exists()
+
+
+class TestRotateShowPreview:
+    """``/api/media/rotate``, ``/api/media/show`` and ``/api/media/preview``."""
+
+    @staticmethod
+    def _library(tmp_path, monkeypatch):
+        from PIL import Image
+
+        import metixel.shared.config as config_mod
+
+        root = tmp_path / "my_media"
+        root.mkdir()
+        Image.new("RGB", (60, 40), "red").save(root / "photo.jpg", "JPEG")
+        (root / "clip.mp4").write_bytes(b"\x00" * 64)
+        monkeypatch.setattr(config_mod, "resolve_watch_paths", lambda config: [root])
+        return root
+
+    @staticmethod
+    def _playlist_item(mock_state, path, item_id="pid"):
+        from metixel.shared.models import MediaItem, MediaType
+
+        item = MediaItem(
+            id=item_id,
+            original_path=path.resolve(),
+            cached_path=path.resolve(),
+            media_type=MediaType.IMAGE,
+            width=60,
+            height=40,
+        )
+        mock_state.add_playlist_items([item])
+        return item
+
+    # -- rotate --------------------------------------------------------------
+
+    def test_rotate_turns_image_and_returns_fresh_thumbnail(
+        self, client, mock_state, tmp_path, monkeypatch
+    ):
+        from PIL import Image
+
+        root = self._library(tmp_path, monkeypatch)
+        resp = client.post(
+            "/api/media/rotate",
+            json={"folder": "my_media", "path": "photo.jpg", "direction": "cw"},
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert (body["width"], body["height"]) == (40, 60)
+        assert body["thumbnail_url"].startswith("/api/media/thumbnail/")
+        assert "/api/media/preview?" in body["preview_url"]
+        with Image.open(root / "photo.jpg") as img:
+            assert img.getexif().get(0x0112) == 6
+        thumb = client.get(body["thumbnail_url"])
+        assert thumb.status_code == 200
+        with Image.open(io.BytesIO(thumb.data)) as img:
+            assert img.size == (40, 60)
+
+    def test_rotate_drops_stale_playlist_entry_and_cache(
+        self, client, mock_state, tmp_path, monkeypatch
+    ):
+        from metixel.shared.media import content_hash
+
+        root = self._library(tmp_path, monkeypatch)
+        photo = root / "photo.jpg"
+        old_hash = content_hash(photo)
+        cached = tmp_path / "cache" / "images" / f"{old_hash}.jpg"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"\xff\xd8stale")
+        self._playlist_item(mock_state, photo, item_id=old_hash)
+
+        resp = client.post(
+            "/api/media/rotate",
+            json={"folder": "my_media", "path": "photo.jpg", "direction": "ccw"},
+        )
+        assert resp.status_code == 200
+        assert mock_state.get_playlist() == []
+        assert not cached.exists()
+
+    def test_rotate_keeps_cache_shared_with_a_duplicate(
+        self, client, mock_state, tmp_path, monkeypatch
+    ):
+        import shutil
+
+        from metixel.shared.media import content_hash
+
+        root = self._library(tmp_path, monkeypatch)
+        photo = root / "photo.jpg"
+        twin = root / "twin.jpg"
+        shutil.copy(photo, twin)
+        old_hash = content_hash(photo)
+        cached = tmp_path / "cache" / "images" / f"{old_hash}.jpg"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"\xff\xd8shared")
+        self._playlist_item(mock_state, twin, item_id=old_hash)
+
+        client.post(
+            "/api/media/rotate",
+            json={"folder": "my_media", "path": "photo.jpg", "direction": "cw"},
+        )
+        assert cached.exists()
+        assert [i.id for i in mock_state.get_playlist()] == [old_hash]
+
+    @pytest.mark.parametrize(
+        "body,status",
+        [
+            ({"folder": "my_media", "path": "photo.jpg", "direction": "up"}, 400),
+            ({"folder": "my_media", "path": "clip.mp4", "direction": "cw"}, 400),
+            ({"folder": "my_media", "path": "nope.jpg", "direction": "cw"}, 404),
+            ({"folder": "my_media", "path": "../outside.jpg", "direction": "cw"}, 404),
+            ({"folder": "my_media", "direction": "cw"}, 400),
+        ],
+    )
+    def test_rotate_rejects_bad_requests(
+        self, client, mock_state, tmp_path, monkeypatch, body, status
+    ):
+        self._library(tmp_path, monkeypatch)
+        (tmp_path / "outside.jpg").write_bytes(b"\xff\xd8")
+        assert client.post("/api/media/rotate", json=body).status_code == status
+
+    # -- show ----------------------------------------------------------------
+
+    def test_show_sends_ipc_for_playlist_item(
+        self, client, mock_state, mock_ipc, tmp_path, monkeypatch
+    ):
+        root = self._library(tmp_path, monkeypatch)
+        item = self._playlist_item(mock_state, root / "photo.jpg")
+
+        resp = client.post("/api/media/show", json={"folder": "my_media", "path": "photo.jpg"})
+        assert resp.status_code == 200
+        msg = mock_ipc.send.call_args[0][0]
+        assert msg.cmd == "show_item"
+        assert msg.args == {"id": "pid", "path": str(item.original_path)}
+
+    def test_show_item_not_in_playlist_is_409(
+        self, client, mock_state, mock_ipc, tmp_path, monkeypatch
+    ):
+        self._library(tmp_path, monkeypatch)
+        resp = client.post("/api/media/show", json={"folder": "my_media", "path": "photo.jpg"})
+        assert resp.status_code == 409
+        mock_ipc.send.assert_not_called()
+
+    def test_show_unknown_file_is_404(self, client, mock_state, tmp_path, monkeypatch):
+        self._library(tmp_path, monkeypatch)
+        resp = client.post("/api/media/show", json={"folder": "my_media", "path": "x.jpg"})
+        assert resp.status_code == 404
+
+    # -- preview -------------------------------------------------------------
+
+    def test_list_publishes_preview_url_for_images_only(
+        self, client, mock_state, tmp_path, monkeypatch
+    ):
+        self._library(tmp_path, monkeypatch)
+        items = {i["name"]: i for i in client.get("/api/media/list").get_json()["items"]}
+        assert items["photo.jpg"]["preview_url"].startswith("/api/media/preview?")
+        assert "preview_url" not in items["clip.mp4"]
+
+    def test_preview_renders_upright_image(self, client, mock_state, tmp_path, monkeypatch):
+        from PIL import Image
+
+        from metixel.backend.processing.rotate import rotate_image_file
+
+        root = self._library(tmp_path, monkeypatch)
+        rotate_image_file(root / "photo.jpg", clockwise=True)
+        items = client.get("/api/media/list").get_json()["items"]
+        url = next(i["preview_url"] for i in items if i["name"] == "photo.jpg")
+
+        resp = client.get(url)
+        assert resp.status_code == 200
+        assert resp.mimetype == "image/jpeg"
+        assert "max-age" in resp.headers["Cache-Control"]
+        with Image.open(io.BytesIO(resp.data)) as img:
+            assert img.size == (40, 60)
+
+    def test_preview_prefers_optimised_cache(self, client, mock_state, tmp_path, monkeypatch):
+        from metixel.shared.media import content_hash
+
+        root = self._library(tmp_path, monkeypatch)
+        cached = tmp_path / "cache" / "images" / f"{content_hash(root / 'photo.jpg')}.jpg"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"\xff\xd8cached")
+        resp = client.get("/api/media/preview?folder=my_media&path=photo.jpg")
+        assert resp.status_code == 200
+        assert resp.data == b"\xff\xd8cached"
+
+    def test_preview_refuses_videos_and_escapes(self, client, mock_state, tmp_path, monkeypatch):
+        self._library(tmp_path, monkeypatch)
+        assert client.get("/api/media/preview?folder=my_media&path=clip.mp4").status_code == 400
+        assert (
+            client.get("/api/media/preview?folder=my_media&path=../config.json").status_code == 404
+        )

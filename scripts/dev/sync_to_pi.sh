@@ -195,7 +195,7 @@ _close_master
 if [ "$RESTART" -eq 1 ]; then
     sleep 3
     echo "→ Health:"
-    curl -sS --max-time 10 "http://${PI}:8080/api/health" |
+    curl -sSkL --max-time 10 "https://${PI}/api/health" |
         python3 -c 'import json,sys; d=json.load(sys.stdin); print("   healthy:", d.get("healthy"), "| unhealthy:", d.get("unhealthy_checks"))' ||
         echo "   (could not read /api/health yet — give it a few seconds)"
 else

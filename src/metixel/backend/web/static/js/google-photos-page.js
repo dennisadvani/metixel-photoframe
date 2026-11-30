@@ -239,7 +239,7 @@ import { loadMedia } from "./media-page.js";
         setValue("cfg-gphotos-album-url", cfg.shared_album_url || "");
         setValue("cfg-gphotos-sync-dir", cfg.sync_dir || "media/sync/google_photos/");
         setValue("cfg-gphotos-interval", ((cfg.poll_interval_seconds || 3600) / 3600).toFixed(1));
-        setChecked("cfg-gphotos-strict", cfg.strict_sync === true);
+        setChecked("cfg-gphotos-strict", cfg.strict_sync !== false);
         _toggleInterval(cfg.enabled || false);
 
         // Resume polling if a sync is already running.

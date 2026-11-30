@@ -147,11 +147,11 @@ class GooglePhotosSyncer:
 
     Sync modes
     ----------
+    * **Strict sync** (``strict_sync=True``, the default): the sync directory
+      becomes an exact mirror of the album — files that are no longer in it
+      are **deleted**, but only after a listing that reached the album's end.
     * **Pull-only** (``strict_sync=False``): album items missing from the sync
       directory are downloaded; everything already there is left alone.
-    * **Strict sync** (``strict_sync=True``): the sync directory becomes an
-      exact mirror of the album — files that are no longer in it are
-      **deleted**, but only after a listing that reached the album's end.
     """
 
     def __init__(self, state: StateManager, http: HttpGateway | None = None) -> None:
@@ -269,7 +269,7 @@ class GooglePhotosSyncer:
         cfg = config.sync.get("google_photos") or {}
         self._enabled: bool = cfg.get("enabled", False)
         self._shared_album_url: str = str(cfg.get("shared_album_url") or "").strip()
-        self._strict_sync: bool = cfg.get("strict_sync", False)
+        self._strict_sync: bool = cfg.get("strict_sync", True)
         try:
             interval = int(cfg.get("poll_interval_seconds", 3600))
         except (TypeError, ValueError):

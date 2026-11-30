@@ -502,8 +502,19 @@ class TestStrictSync:
         assert not gone_from_album.exists()
         assert result.deleted == 1
 
-    def test_pull_only_keeps_files_removed_from_the_album(self, tmp_path: Path, album_stub) -> None:
+    def test_strict_sync_is_the_default(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        gone_from_album = syncer._sync_dir / "gphoto_stale.jpg"
+        gone_from_album.write_bytes(b"old")
+
+        result = syncer.sync_once()
+
+        assert result.deleted == 1
+        assert not gone_from_album.exists()
+
+    def test_pull_only_keeps_files_removed_from_the_album(self, tmp_path: Path, album_stub) -> None:
+        syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": False})
         syncer._sync_dir.mkdir(parents=True, exist_ok=True)
         stray = syncer._sync_dir / "gphoto_stale.jpg"
         stray.write_bytes(b"old")

@@ -199,8 +199,28 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   thumbnails, videos), clear the playlist and reset the frontend queue.
   Returns `{status, deleted_files, freed_bytes}`.
 
-There is no generic media delete route; failed/skipped files can be removed
-via `POST /api/processing/delete` (see Processing).
+The per-item routes below address a file by `folder` + `path`, exactly as
+`GET /api/media/list` publishes them; lookups are confined to the enabled
+watch folders (404 otherwise).
+
+- `POST /api/media/delete` — `{folder, path}`. Delete one library file.
+  Refused (403) for files owned by a sync source.
+- `POST /api/media/show` — `{folder, path}`. Jump the slideshow to this item
+  now (IPC `show_item`); the slideshow carries on from it and a pause is
+  lifted. 409 if the item is not in the playlist yet (still processing, or a
+  video while playback is off); 503 if the display is not connected.
+- `POST /api/media/rotate` — `{folder, path, direction: "cw" | "ccw"}`.
+  Rotate an image 90° on disk: JPEGs losslessly via the EXIF orientation tag,
+  PNG/BMP/single-frame GIF/WebP by rotating pixels (415 for other formats or
+  animations). Allowed on synced files. The old playlist entry and cached
+  image are dropped; the folder watcher re-processes the file on its next
+  scan. Returns `{status, name, thumbnail_url, preview_url, width, height}`.
+- `GET /api/media/preview?folder=&path=` — An upright JPEG of one image, at
+  most 1600 px (the optimiser's screen-sized cache when present). Images only.
+  List items carry a ready-made `preview_url` (with a `v` cache-buster).
+
+Failed/skipped files can also be removed via `POST /api/processing/delete`
+(see Processing).
 
 #### Uploading media (`POST /api/media/upload`)
 
@@ -284,7 +304,7 @@ without notice; a format change shows up as a clear sync error.
   "has_more_pages": bool}` or `{"ok": false, "error": "..."}` — always HTTP
   `200` once the body is valid
 
-With `sync.google_photos.strict_sync` on, files no longer in the album are
+With `sync.google_photos.strict_sync` on (the default), files no longer in the album are
 deleted so the sync folder is an exact mirror — but never after a sync that
 could only read part of the album.
 

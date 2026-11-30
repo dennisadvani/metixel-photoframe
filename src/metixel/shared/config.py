@@ -105,7 +105,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # every poll; it uses Google's undocumented share page, so a format
             # change surfaces as a clear sync error.
             "shared_album_url": "",
-            "strict_sync": False,
+            # On by default: a frame that shows "the album" should drop photos
+            # taken out of it.  Deletes are still skipped after a partial read.
+            "strict_sync": True,
             "sync_dir": "media/sync/google_photos/",
             "poll_interval_seconds": 3600,  # 60 minutes
         },

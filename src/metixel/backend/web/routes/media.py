@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from flask import Blueprint, Response, current_app, jsonify, request, send_from_directory
 
@@ -24,11 +25,14 @@ from metixel.backend.web.media_service import (
     clear_cache,
     convert_heic,
     delete_source_file,
+    drop_playlist_entries,
+    find_playlist_item,
     has_free_space,
     lookup_thumbnail,
     probe_image,
     probe_video,
     relative_to_any,
+    render_preview_bytes,
     resolve_cache_dir,
     resolve_library_file,
     resolve_upload_dir,
@@ -308,7 +312,8 @@ def list_media():
         # exists.  `stat()` also gives us the size, so it is done once here
         # and never re-attempted below.
         try:
-            size_bytes = entry.stat().st_size
+            st = entry.stat()
+            size_bytes = st.st_size
         except OSError:
             # Gone (or unreadable) between scan and serialise.  Skip it — and
             # note the count must shrink too, or `has_more` pagination lies.
@@ -341,6 +346,10 @@ def list_media():
                 "thumbnail_url": thumbnail_url,
                 "synced": _is_synced(entry, sync_dirs),
             }
+            if not is_video:
+                # Full-picture popup.  ``v`` (the mtime) busts the browser
+                # cache after a rotate rewrites the file.
+                item_data["preview_url"] = _preview_url(folder, rel_path, st.st_mtime_ns)
 
             # Attach transcode queue status for videos
             if is_video and video_status:
@@ -568,6 +577,188 @@ def delete_library_media():
 
     logger.info("[MEDIA] Deleted library file: %s", target)
     return jsonify({"status": "ok", "deleted": deleted, "name": target.name})
+
+
+def _preview_url(folder: str, rel_path: str, version: int) -> str:
+    """URL of the full-picture preview for a library image."""
+    return "/api/media/preview?" + urlencode({"folder": folder, "path": rel_path, "v": version})
+
+
+def _library_target(data: Any) -> tuple[Path | None, Any]:
+    """Resolve a ``{folder, path}`` body to a library file.
+
+    Returns ``(path, None)`` on success or ``(None, error_response)``.
+    """
+    state = current_app.config["METIXEL_STATE"]
+    folder = str(data.get("folder") or "").strip()
+    rel_path = str(data.get("path") or "").strip()
+    if not rel_path:
+        return None, jsonify_error(
+            "Missing 'path'",
+            400,
+            hint='Send {"folder": "<watch folder>", "path": "sub/photo.jpg"}',
+        )
+    from metixel.shared.config import resolve_watch_paths
+
+    target = resolve_library_file(folder, rel_path, resolve_watch_paths(state.config))
+    if target is None:
+        return None, jsonify_error("File not found in the media library", 404)
+    return target, None
+
+
+@media_bp.route("/preview", methods=["GET"])
+def preview_library_media():
+    """Serve an upright, screen-sized JPEG of one library image.
+
+    Query: ``folder`` and ``path`` exactly as ``/api/media/list`` publishes
+    them (``v`` is a cache-buster and ignored).  Used by the web UI's
+    full-picture popup.  The optimiser's cached screen-sized copy is served
+    when it exists; otherwise the preview is rendered on the fly.
+    """
+    target, error = _library_target(request.args)
+    if error is not None:
+        return error
+    assert target is not None
+    if target.suffix.lower() not in IMAGE_EXTENSIONS:
+        return jsonify_error("Previews are only available for images", 400)
+
+    state = current_app.config["METIXEL_STATE"]
+    response: Response
+    try:
+        cached = _resolve_cache_dir(state) / "images" / f"{content_hash(target)}.jpg"
+    except OSError:
+        return jsonify_error("File not found in the media library", 404)
+    if cached.is_file():
+        response = send_from_directory(str(cached.parent), cached.name, mimetype="image/jpeg")
+    else:
+        data = render_preview_bytes(target)
+        if data is None:
+            return jsonify_error("Could not read this image", 422)
+        response = Response(data, mimetype="image/jpeg")
+    # The URL carries the file's mtime, so a rotate gets a fresh URL.
+    response.headers["Cache-Control"] = "private, max-age=86400"
+    return response
+
+
+@media_bp.route("/show", methods=["POST"])
+def show_library_media():
+    """Jump the slideshow to one library item right now.
+
+    Body: ``{"folder": ..., "path": ...}`` as ``/api/media/list`` publishes
+    them.  The item must already be in the slideshow playlist — a file that
+    is still being processed (or a video while playback is off) answers 409.
+    The slideshow then carries on from that item.
+    """
+    target, error = _library_target(get_body())
+    if error is not None:
+        return error
+    assert target is not None
+
+    state = current_app.config["METIXEL_STATE"]
+    item = find_playlist_item(state, target)
+    if item is None:
+        return jsonify_error(
+            "This item isn't in the slideshow yet — it may still be processing",
+            409,
+            hint="Try again in a minute; videos also need video playback turned on",
+        )
+
+    ipc = current_app.config.get("METIXEL_IPC")
+    if ipc is None:
+        return jsonify_error("The display is not connected", 503)
+    from metixel.shared.ipc import ControlMessage
+
+    ipc.send(ControlMessage(cmd="show_item", args={"id": item.id, "path": str(item.original_path)}))
+    logger.info("[MEDIA] Show now: %s", target)
+    return jsonify({"status": "ok", "name": target.name})
+
+
+@media_bp.route("/rotate", methods=["POST"])
+def rotate_library_media():
+    """Rotate one library image 90° on disk.
+
+    Body: ``{"folder": ..., "path": ..., "direction": "cw" | "ccw"}``.
+
+    JPEGs are rotated losslessly via their EXIF orientation; PNG/BMP/GIF/WebP
+    have their pixels rotated.  Synced files may be rotated too — the
+    syncers only ever check whether a file exists, so the change sticks.
+
+    The old playlist entry and its cached image are dropped right away (so
+    the frame never shows a stale cache); the folder watcher re-processes
+    the changed file on its next scan and puts it back.  A fresh thumbnail
+    is generated before answering so the web UI can update the tile.
+
+    Returns ``{"status": "ok", "thumbnail_url", "preview_url", "width", "height"}``.
+    """
+    from metixel.backend.processing.rotate import RotateError, rotate_image_file
+    from metixel.backend.processing.thumbnail import generate_image_thumbnail
+
+    data = get_body()
+    direction = str(data.get("direction") or "").strip().lower()
+    if direction not in ("cw", "ccw"):
+        return jsonify_error(
+            "'direction' must be 'cw' or 'ccw'",
+            400,
+            hint='Send {"folder": ..., "path": ..., "direction": "cw"}',
+        )
+    target, error = _library_target(data)
+    if error is not None:
+        return error
+    assert target is not None
+    if target.suffix.lower() not in IMAGE_EXTENSIONS:
+        return jsonify_error("Only images can be rotated", 400)
+
+    state = current_app.config["METIXEL_STATE"]
+    cache_dir = _resolve_cache_dir(state)
+    try:
+        old_hash = content_hash(target)
+    except OSError:
+        return jsonify_error("File not found in the media library", 404)
+
+    try:
+        rotate_image_file(target, clockwise=direction == "cw")
+    except RotateError as exc:
+        return jsonify_error(str(exc), 415)
+    except PermissionError:
+        logger.warning("No permission to rotate %s", target, exc_info=True)
+        # Not 403: the web UI treats 401/403 as "log in again".
+        return jsonify_error("Metixel is not allowed to modify this file", 500)
+    except OSError:
+        logger.warning("Could not rotate %s", target, exc_info=True)
+        return jsonify_error("Could not rotate this image", 500)
+
+    drop_playlist_entries(state, target)
+    # The cache is keyed by content, so an identical copy elsewhere in the
+    # library shares it — only drop it when nothing else still plays it.
+    if not any(item.id == old_hash for item in state.get_playlist()):
+        try:
+            (cache_dir / "images" / f"{old_hash}.jpg").unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Could not drop stale cached image %s", old_hash, exc_info=True)
+    from metixel.backend.web.media_service import invalidate_file_list_cache
+
+    invalidate_file_list_cache()
+
+    thumb = generate_image_thumbnail(target, cache_dir)
+    from metixel.shared.config import resolve_watch_paths
+
+    watch_paths = resolve_watch_paths(state.config)
+    w, h = _probe_image(target)
+    logger.info("[MEDIA] Rotated %s %s", direction, target)
+    return jsonify(
+        {
+            "status": "ok",
+            "name": target.name,
+            "thumbnail_url": f"/api/media/thumbnail/{thumb.name}" if thumb else None,
+            "preview_url": _preview_url(
+                _watch_folder_name(target, watch_paths),
+                _relative_to_any(target, watch_paths),
+                target.stat().st_mtime_ns,
+            ),
+            "width": w,
+            "height": h,
+        }
+    )
 
 
 @media_bp.route("/cache/clear", methods=["POST"])

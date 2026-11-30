@@ -836,6 +836,12 @@ class FrontendRenderer:
             self._presentation.next_item()
         elif msg.cmd == "prev":
             self._presentation.prev_item()
+        elif msg.cmd == "show_item":
+            shown = self._presentation.show_item(
+                str(msg.args.get("id", "")), str(msg.args.get("path", ""))
+            )
+            if not shown:
+                _show_feedback(self._overlay, "Show now", "That item can't be shown right now", 3.0)
         elif msg.cmd == "pause":
             self._presentation.pause()
             _show_feedback(self._overlay, "Control", "Slideshow paused", 3.0)

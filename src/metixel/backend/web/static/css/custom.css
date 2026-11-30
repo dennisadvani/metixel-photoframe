@@ -1337,6 +1337,88 @@ button:focus-visible {
     background: rgba(220, 38, 38, 0.12);
 }
 
+.media-menu-sep {
+    height: 1px;
+    margin: 0.25rem 0.2rem;
+    background: var(--border-light);
+}
+
+/* Thumbnails with a full-picture preview: hover (mouse) or tap to open */
+.media-thumb--previewable {
+    cursor: zoom-in;
+}
+
+/* Full-picture popup.  Hover popups ignore the pointer so moving off the
+   thumbnail closes them; pinned (tap/click) popups are modal with a backdrop. */
+.media-preview {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    pointer-events: none;
+}
+
+.media-preview.open {
+    display: flex;
+}
+
+.media-preview--pinned {
+    pointer-events: auto;
+    cursor: zoom-out;
+    background: rgba(0, 0, 0, 0.72);
+}
+
+.media-preview-frame {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.4rem;
+    max-width: 100%;
+    max-height: 100%;
+    padding: 0.4rem;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-lg);
+}
+
+.media-preview-img {
+    display: block;
+    max-width: min(90vw, 1600px);
+    max-height: calc(90vh - 2.5rem);
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    border-radius: 4px;
+    background: #000;
+    transition: filter 0.2s ease;
+}
+
+/* While the full picture loads, the upscaled thumbnail is shown softened */
+.media-preview--loading .media-preview-img {
+    filter: blur(6px);
+}
+
+.media-preview-caption {
+    max-width: min(90vw, 1600px);
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Hover popups are small: a long filename must not widen the box */
+.media-preview:not(.media-preview--pinned) .media-preview-caption {
+    width: 0;
+    min-width: 100%;
+    text-align: center;
+}
+
 .media-item:hover {
     box-shadow: var(--shadow-md);
     border-color: var(--border-light);

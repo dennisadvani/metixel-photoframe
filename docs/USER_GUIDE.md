@@ -286,7 +286,7 @@ a phone) takes you between pages.
 | Page | What you can do |
 |------|----------------|
 | **Dashboard** | See system status, what's playing, playback controls, background processing, and sync status. |
-| **Media Library** | Browse, filter, upload, and delete your photos and videos. |
+| **Media Library** | Browse, filter, preview, upload, rotate and delete your photos and videos, or show one on the frame right now. |
 | **Settings** | Configure slideshow, display, monitor control, video, image, local folders, timezone, and clock. |
 | **Image Sync** | Set up and monitor Immich and Google Photos sync. |
 | **Network** | Check connectivity and the current IP, change Wi-Fi. |
@@ -313,6 +313,19 @@ The dashboard gives you a live overview:
 - **Filter** — by filename, folder, or type (Images / Videos).
 - **Grid** — A badge shows whether a video is
   *Queued*, *Transcoding*, or ready.
+- **Preview** — hover over a photo's thumbnail to see the whole picture; on a
+  phone or tablet, tap it (tap again to close).
+- **⋮ menu** on each tile:
+  - **Show now** — the frame switches to that photo or video straight away,
+    then carries on with the slideshow from there. A file that was only just
+    added may need a minute of processing first.
+  - **Rotate left / Rotate right** (photos) — turns the photo a quarter turn.
+    The thumbnail updates immediately; the frame shows the rotated photo
+    after its next folder scan (about half a minute). JPEG photos are rotated
+    without any loss of quality. For photos from Immich or Google Photos, only
+    Metixel's copy is rotated; the original is unchanged.
+  - **Delete** — removes the file. Not offered for photos that come from
+    Immich or Google Photos; remove those at the source instead.
 
 ![Screenshot: media library grid with filters and badges](images/media-upload.png)
 
@@ -503,11 +516,11 @@ To make the frame show **exactly** the album — nothing more — also turn on
 - **Enable scheduled sync** — re-reads the album on the interval and downloads
   anything new. Turn it on to keep the frame up to date.
 - **Sync interval** — how often the album is re-read. Default 1 hour.
-- **Strict sync** (optional) — when on, the sync folder mirrors the album
+- **Strict sync** (on by default) — the sync folder mirrors the album
   exactly: files that are no longer in the album are deleted. As a safeguard,
   nothing is deleted after a sync that could only read part of the album (the
-  status then says *Strict sync skipped this cycle*). Off by default, so nothing
-  is ever removed.
+  status then says *Strict sync skipped this cycle*). Turn it off to keep every
+  photo the frame has downloaded, even after it leaves the album.
 - **Sync Now** — re-read the album immediately.
 
 ### Troubleshooting

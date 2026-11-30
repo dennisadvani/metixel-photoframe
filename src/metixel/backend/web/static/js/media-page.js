@@ -7,6 +7,7 @@
 
 import {
     apiGet,
+    apiLastError,
     apiPost,
     apiPut,
     confirmDialog,
@@ -74,6 +75,7 @@ import {
 
         _bindUpload();
         _bindMediaMenus();
+        _bindMediaPreview();
         _setupSambaHelp();
     }
 
@@ -238,7 +240,7 @@ import {
             var isVideo = item.media_type === "video";
             var thumbHtml = '';
             if (item.thumbnail_url) {
-                thumbHtml = '<div class="media-thumb">'
+                thumbHtml = '<div class="media-thumb' + (item.preview_url ? ' media-thumb--previewable' : '') + '">'
                     + '<img src="' + escapeHtml(item.thumbnail_url) + '" alt="' + escapeHtml(item.name) + '" loading="lazy"'
                     + ' onerror="this.parentElement.style.display=\'none\'" />'
                     + '</div>';
@@ -279,20 +281,30 @@ import {
             } else {
                 infoText = item.width + '\u00d7' + item.height + ' \u00b7 ' + item.size_kb + ' KB';
             }
-            // Per-item "⋮" menu. Files pulled in by an image sync (Immich)
-            // are owned by the syncer — deleting one locally would just be
-            // undone on the next sync — so they get no menu at all.
-            var menuHtml = '';
-            if (!item.synced) {
-                menuHtml = '<div class="media-menu">'
-                    + '<button type="button" class="media-menu-btn" aria-label="More actions for '
-                    + escapeHtml(item.name) + '" aria-haspopup="menu" aria-expanded="false" title="More actions">'
-                    + '<span class="material-symbols-outlined">more_vert</span></button>'
-                    + '<div class="media-menu-dropdown" role="menu">'
-                    + '<button type="button" class="media-menu-item media-menu-item--danger media-delete" role="menuitem">'
-                    + '<span class="material-symbols-outlined">delete</span> Delete</button>'
-                    + '</div></div>';
+            // Per-item "⋮" menu.  Every item can be shown on the frame now;
+            // images can be rotated (synced ones too — the syncers only check
+            // whether a file exists, so the change sticks).  Files pulled in
+            // by a sync (Immich, Google Photos) are owned by the syncer —
+            // deleting one locally would be undone on the next sync — so
+            // they get no Delete.
+            var menuItems = '<button type="button" class="media-menu-item media-show" role="menuitem">'
+                + '<span class="material-symbols-outlined">slideshow</span> Show now</button>';
+            if (!isVideo) {
+                menuItems += '<button type="button" class="media-menu-item media-rotate" data-direction="ccw" role="menuitem">'
+                    + '<span class="material-symbols-outlined">rotate_left</span> Rotate left</button>'
+                    + '<button type="button" class="media-menu-item media-rotate" data-direction="cw" role="menuitem">'
+                    + '<span class="material-symbols-outlined">rotate_right</span> Rotate right</button>';
             }
+            if (!item.synced) {
+                menuItems += '<div class="media-menu-sep" role="separator"></div>'
+                    + '<button type="button" class="media-menu-item media-menu-item--danger media-delete" role="menuitem">'
+                    + '<span class="material-symbols-outlined">delete</span> Delete</button>';
+            }
+            var menuHtml = '<div class="media-menu">'
+                + '<button type="button" class="media-menu-btn" aria-label="More actions for '
+                + escapeHtml(item.name) + '" aria-haspopup="menu" aria-expanded="false" title="More actions">'
+                + '<span class="material-symbols-outlined">more_vert</span></button>'
+                + '<div class="media-menu-dropdown" role="menu">' + menuItems + '</div></div>';
 
             var div = document.createElement("div");
             div.className = "media-item";
@@ -300,11 +312,17 @@ import {
             div.setAttribute("data-folder", item.folder || "");
             div.setAttribute("data-path", item.path || item.name);
             div.setAttribute("data-type", item.media_type || "image");
+            if (item.synced) div.setAttribute("data-synced", "1");
+            if (item.preview_url) div.setAttribute("data-preview", item.preview_url);
+            if (item.width && item.height) {
+                div.setAttribute("data-w", item.width);
+                div.setAttribute("data-h", item.height);
+            }
             div.innerHTML = menuHtml
                 + thumbHtml
                 + '<div class="media-name">' + escapeHtml(item.name) + badges + '</div>'
                 + folderHtml
-                + '<div class="media-info">' + infoText + '</div>';
+                + '<div class="media-info">' + escapeHtml(infoText) + '</div>';
             grid.appendChild(div);
         }
 
@@ -395,6 +413,26 @@ function _bindMediaMenus() {
             return;
         }
 
+        var show = e.target.closest ? e.target.closest(".media-show") : null;
+        if (show) {
+            e.preventDefault();
+            e.stopPropagation();
+            _closeMediaMenus();
+            var showEl = show.closest(".media-item");
+            if (showEl) _showMediaItem(showEl);
+            return;
+        }
+
+        var rot = e.target.closest ? e.target.closest(".media-rotate") : null;
+        if (rot) {
+            e.preventDefault();
+            e.stopPropagation();
+            _closeMediaMenus();
+            var rotEl = rot.closest(".media-item");
+            if (rotEl) _rotateMediaItem(rotEl, rot.getAttribute("data-direction"));
+            return;
+        }
+
         var del = e.target.closest ? e.target.closest(".media-delete") : null;
         if (del) {
             e.preventDefault();
@@ -441,9 +479,246 @@ async function _deleteMediaItem(itemEl) {
         showToast("Deleted " + name, "success");
     } else {
         itemEl.classList.remove("media-item--busy");
-        var msg = (result && (result.message || result.error)) || "Failed to delete " + name;
+        var msg = (result && (result.message || result.error)) || apiLastError() || "Failed to delete " + name;
         showToast(msg, "error");
     }
+}
+
+/** Body for the per-item API calls: the item's folder + path as listed. */
+function _itemTarget(itemEl) {
+    var name = itemEl.getAttribute("data-name") || "";
+    return {
+        folder: itemEl.getAttribute("data-folder") || "",
+        path: itemEl.getAttribute("data-path") || name
+    };
+}
+
+/** Jump the frame's slideshow to this item. */
+async function _showMediaItem(itemEl) {
+    var name = itemEl.getAttribute("data-name") || "this item";
+    var result = await apiPost("/media/show", _itemTarget(itemEl));
+    if (result && result.status === "ok") {
+        showToast("Showing " + name + " on Metixel", "success");
+    } else {
+        var msg = (result && (result.message || result.error)) || apiLastError() || "Could not show " + name;
+        showToast(msg, "error");
+    }
+}
+
+/**
+ * Rotate one image 90° ("cw" or "ccw").  The tile is updated in place from
+ * the fresh thumbnail the API returns; the frame picks the rotated file up
+ * on the folder watcher's next scan.
+ */
+async function _rotateMediaItem(itemEl, direction) {
+    var name = itemEl.getAttribute("data-name") || "this image";
+    var body = _itemTarget(itemEl);
+    body.direction = direction === "ccw" ? "ccw" : "cw";
+
+    itemEl.classList.add("media-item--busy");
+    var result = await apiPost("/media/rotate", body);
+    itemEl.classList.remove("media-item--busy");
+    if (!(result && result.status === "ok")) {
+        var msg = (result && (result.message || result.error)) || apiLastError() || "Could not rotate " + name;
+        showToast(msg, "error");
+        return;
+    }
+
+    if (result.thumbnail_url) {
+        var img = itemEl.querySelector(".media-thumb img");
+        if (img) img.src = result.thumbnail_url;
+    }
+    if (result.preview_url) itemEl.setAttribute("data-preview", result.preview_url);
+    if (result.width && result.height) {
+        itemEl.setAttribute("data-w", result.width);
+        itemEl.setAttribute("data-h", result.height);
+    }
+    var info = itemEl.querySelector(".media-info");
+    if (info && result.width && result.height) {
+        info.textContent = info.textContent.replace(/^\d+×\d+/, result.width + "×" + result.height);
+    }
+    // Synced files: make clear that only the frame's copy was changed.
+    showToast(itemEl.hasAttribute("data-synced")
+        ? "Rotated on Metixel only; the original in Google Photos/Immich is unchanged."
+        : "Rotated " + name + " — Metixel shows it once it’s re-processed", "success");
+}
+
+// -- Full-picture popup ---------------------------------------------------
+
+/** True on devices with a real hovering pointer (mouse/trackpad). */
+var _canHover = window.matchMedia
+    && window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+var _mediaPreviewBound = false;
+var _previewEl = null;
+var _previewTimer = null;
+var _previewToken = 0;
+/** Hover popup size relative to the thumbnail (2.5 = 250%). */
+var HOVER_PREVIEW_SCALE = 2.5;
+
+/** Lazily create the single popup element shared by every tile. */
+function _previewPopup() {
+    if (_previewEl) return _previewEl;
+    _previewEl = document.createElement("div");
+    _previewEl.className = "media-preview";
+    _previewEl.setAttribute("aria-hidden", "true");
+    _previewEl.innerHTML = '<figure class="media-preview-frame">'
+        + '<img class="media-preview-img" alt="">'
+        + '<figcaption class="media-preview-caption"></figcaption></figure>';
+    // Pinned (tap/click) popups close on any tap.
+    _previewEl.addEventListener("click", _closeMediaPreview);
+    document.body.appendChild(_previewEl);
+    return _previewEl;
+}
+
+/**
+ * Open the popup for a tile.  ``pinned`` popups (tap/click) are modal and
+ * stay until dismissed; hover popups ignore the pointer and close when it
+ * leaves the thumbnail.  The 320 px thumbnail is shown instantly, upscaled,
+ * and swapped for the full picture once that has loaded.
+ */
+function _openMediaPreview(itemEl, pinned) {
+    var src = itemEl.getAttribute("data-preview");
+    if (!src) return;
+    var pop = _previewPopup();
+    var img = pop.querySelector(".media-preview-img");
+    var cap = pop.querySelector(".media-preview-caption");
+    var thumb = itemEl.querySelector(".media-thumb img");
+    var token = ++_previewToken;
+
+    img.alt = itemEl.getAttribute("data-name") || "";
+    cap.textContent = itemEl.getAttribute("data-name") || "";
+    pop.classList.add("media-preview--loading");
+    if (thumb && thumb.src) img.src = thumb.src;
+    _sizePreviewImage(img, itemEl, pinned);
+
+    var full = new Image();
+    full.onload = function () {
+        if (token !== _previewToken) return;  // superseded by another tile
+        img.src = full.src;
+        pop.classList.remove("media-preview--loading");
+    };
+    full.onerror = function () {
+        if (token === _previewToken) pop.classList.remove("media-preview--loading");
+    };
+    full.src = src;
+
+    pop.classList.toggle("media-preview--pinned", !!pinned);
+    pop.classList.add("open");
+    pop.setAttribute("aria-hidden", "false");
+    _placePreview(pop, itemEl, pinned);
+}
+
+/**
+ * Pinned popups are centred by CSS.  Hover popups sit beside the thumbnail
+ * (right, else left), kept fully inside the window.
+ */
+function _placePreview(pop, itemEl, pinned) {
+    var frame = pop.querySelector(".media-preview-frame");
+    frame.style.position = frame.style.left = frame.style.top = "";
+    var thumb = itemEl.querySelector(".media-thumb");
+    if (pinned || !thumb) return;
+
+    var gap = 12;
+    var t = thumb.getBoundingClientRect();
+    frame.style.position = "fixed";
+    frame.style.left = "0px";
+    frame.style.top = "0px";
+    var f = frame.getBoundingClientRect();
+    var left = t.right + gap;
+    if (left + f.width > window.innerWidth - gap) left = t.left - gap - f.width;
+    left = Math.max(gap, Math.min(left, window.innerWidth - gap - f.width));
+    var top = t.top + t.height / 2 - f.height / 2;
+    top = Math.max(gap, Math.min(top, window.innerHeight - gap - f.height));
+    frame.style.left = Math.round(left) + "px";
+    frame.style.top = Math.round(top) + "px";
+}
+
+/**
+ * Give the popup image its final on-screen size up front (from the item's
+ * pixel size), so the upscaled thumbnail placeholder and the full picture
+ * occupy the same box — no jump when the full picture arrives.
+ */
+function _sizePreviewImage(img, itemEl, pinned) {
+    var w = parseInt(itemEl.getAttribute("data-w") || "0", 10);
+    var h = parseInt(itemEl.getAttribute("data-h") || "0", 10);
+    if (!w || !h) {
+        img.style.width = "";
+        img.style.height = "";
+        return;
+    }
+    var maxW = Math.min(window.innerWidth * 0.9, 1600);
+    var maxH = window.innerHeight * 0.9 - 40;  // room for the caption
+    var scale = Math.min(maxW / w, maxH / h, 1);
+    if (!pinned) {
+        // Hover: longest edge is 250% of the thumbnail's on-screen width.
+        var thumb = itemEl.querySelector(".media-thumb");
+        var edge = (thumb ? thumb.getBoundingClientRect().width : 200) * HOVER_PREVIEW_SCALE;
+        scale = Math.min(edge / Math.max(w, h), maxW / w, maxH / h);
+    }
+    img.style.width = Math.round(w * scale) + "px";
+    img.style.height = Math.round(h * scale) + "px";
+}
+
+function _closeMediaPreview() {
+    if (_previewTimer) {
+        clearTimeout(_previewTimer);
+        _previewTimer = null;
+    }
+    _previewToken++;
+    if (!_previewEl) return;
+    _previewEl.classList.remove("open", "media-preview--pinned", "media-preview--loading");
+    _previewEl.setAttribute("aria-hidden", "true");
+}
+
+/**
+ * Hover a thumbnail (mouse) to preview the whole picture; tap/click it to
+ * open the preview pinned (the only way on phones and tablets).  Delegated
+ * on #media-list like the menus, bound once.
+ */
+function _bindMediaPreview() {
+    if (_mediaPreviewBound) return;
+    _mediaPreviewBound = true;
+
+    var list = document.getElementById("media-list");
+    if (!list) return;
+
+    list.addEventListener("click", function (e) {
+        var thumb = e.target.closest ? e.target.closest(".media-thumb--previewable") : null;
+        if (!thumb) return;
+        var itemEl = thumb.closest(".media-item");
+        if (!itemEl) return;
+        e.preventDefault();
+        _closeMediaPreview();
+        _closeMediaMenus();
+        _openMediaPreview(itemEl, true);
+    });
+
+    if (_canHover) {
+        list.addEventListener("mouseover", function (e) {
+            var thumb = e.target.closest ? e.target.closest(".media-thumb--previewable") : null;
+            if (!thumb || (e.relatedTarget && thumb.contains(e.relatedTarget))) return;
+            if (_previewEl && _previewEl.classList.contains("media-preview--pinned")) return;
+            if (document.querySelector(".media-menu.open")) return;
+            var itemEl = thumb.closest(".media-item");
+            if (_previewTimer) clearTimeout(_previewTimer);
+            // Short delay so sweeping the mouse across the grid doesn't
+            // fire a preview (and a full-size fetch) for every tile.
+            _previewTimer = setTimeout(function () {
+                _previewTimer = null;
+                if (itemEl) _openMediaPreview(itemEl, false);
+            }, 350);
+        });
+        list.addEventListener("mouseout", function (e) {
+            var thumb = e.target.closest ? e.target.closest(".media-thumb--previewable") : null;
+            if (!thumb || (e.relatedTarget && thumb.contains(e.relatedTarget))) return;
+            if (_previewEl && _previewEl.classList.contains("media-preview--pinned")) return;
+            _closeMediaPreview();
+        });
+    }
+
+    document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") _closeMediaPreview();
+    });
 }
 
 /**
