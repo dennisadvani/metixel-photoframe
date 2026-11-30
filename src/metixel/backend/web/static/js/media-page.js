@@ -526,7 +526,8 @@ async function _rotateMediaItem(itemEl, direction) {
 
     if (result.thumbnail_url) {
         var img = itemEl.querySelector(".media-thumb img");
-        if (img) img.src = result.thumbnail_url;
+        // Turning a photo back reuses its URL: force a fresh load.
+        if (img) img.src = result.thumbnail_url + "?t=" + Date.now();
     }
     if (result.preview_url) itemEl.setAttribute("data-preview", result.preview_url);
     if (result.width && result.height) {
@@ -538,9 +539,11 @@ async function _rotateMediaItem(itemEl, direction) {
         info.textContent = info.textContent.replace(/^\d+×\d+/, result.width + "×" + result.height);
     }
     // Synced files: make clear that only the frame's copy was changed.
-    showToast(itemEl.hasAttribute("data-synced")
+    var done = itemEl.hasAttribute("data-synced")
         ? "Rotated on Metixel only; the original in Google Photos/Immich is unchanged."
-        : "Rotated " + name + " — Metixel shows it once it’s re-processed", "success");
+        : "Rotated " + name + ".";
+    if (!result.ready) done += " Metixel will show the change after its next folder scan.";
+    showToast(done, "success");
 }
 
 // -- Full-picture popup ---------------------------------------------------

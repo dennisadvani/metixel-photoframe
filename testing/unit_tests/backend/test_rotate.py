@@ -191,3 +191,132 @@ def test_probe_image_reports_displayed_size(tmp_path):
     assert probe_image(path) == (60, 40)
     rotate_image_file(path, clockwise=False)
     assert probe_image(path) == (40, 60)
+
+
+def test_unopenable_jpeg_is_refused_and_untouched(tmp_path):
+    path = tmp_path / "bad.jpg"
+    original = b"\xff\xd8\xff\xd9"
+    path.write_bytes(original)
+    with pytest.raises(RotateError):
+        rotate_image_file(path, clockwise=True)
+    assert path.read_bytes() == original
+
+
+def test_folder_watcher_records_displayed_size(tmp_path):
+    """Layout uses these dimensions: the raw ones would stretch the photo."""
+    from metixel.backend.sync.folder_watcher import FolderWatcher
+
+    path = tmp_path / "p.jpg"
+    _pattern((60, 40)).save(path, "JPEG")
+    rotate_image_file(path, clockwise=True)
+    item = FolderWatcher._gather_image_metadata(None, path, tmp_path / "cache")
+    assert (item.width, item.height) == (40, 60)
+
+
+def _malformed_exif_jpeg(path: Path, orientation: int) -> Path:
+    """A good photo whose ResolutionUnit tag is text: exif_transpose crashes."""
+    import io
+    import struct
+
+    buf = io.BytesIO()
+    _pattern((60, 40)).save(buf, "JPEG")
+    data = buf.getvalue()
+    ifd = b"".join(
+        struct.pack("<HHI4s", *entry)
+        for entry in (
+            (ORIENTATION_TAG, 3, 1, struct.pack("<HH", orientation, 0)),
+            (0x0128, 2, 4, b"abc\0"),
+        )
+    )
+    payload = b"Exif\0\0II*\0" + struct.pack("<IH", 8, 2) + ifd + b"\0" * 4
+    segment = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+    path.write_bytes(data[:2] + segment + data[2:])
+    return path
+
+
+class TestUpright:
+    @pytest.mark.parametrize("orientation", range(1, 9))
+    def test_matches_pillow_for_every_orientation(self, tmp_path, orientation):
+        from metixel.shared.media import upright
+
+        path = _jpeg(tmp_path / "p.jpg", orientation=orientation)
+        with Image.open(path) as img:
+            ours = upright(img)
+        with Image.open(path) as img:
+            theirs = ImageOps.exif_transpose(img)
+        assert (ours.size, ours.tobytes()) == (theirs.size, theirs.tobytes())
+
+    def test_turned_image_cannot_be_turned_twice(self, tmp_path):
+        from metixel.shared.media import upright
+
+        with Image.open(_jpeg(tmp_path / "p.jpg", orientation=6)) as img:
+            once = upright(img)
+        assert upright(once).size == once.size
+        out = tmp_path / "o.png"
+        once.save(out)
+        assert _orientation(out) == 1
+
+    def test_malformed_exif_survives_every_turn(self, tmp_path):
+        import argparse
+
+        from metixel.backend.processing.thumbnail import generate_image_thumbnail
+        from metixel.backend.processing.worker import _process
+        from metixel.backend.web.media_service import render_preview_bytes
+
+        path = _malformed_exif_jpeg(tmp_path / "p.jpg", 6)
+        with pytest.raises(Exception), Image.open(path) as img:  # noqa: B017, PT011
+            ImageOps.exif_transpose(img)  # the fixture really triggers the bug
+        for turn in range(5):
+            size = (40, 60) if turn % 2 == 0 else (60, 40)
+            cached = tmp_path / f"c{turn}.jpg"
+            args = argparse.Namespace(
+                source=path, cache=cached, thumb=tmp_path / f"t{turn}.jpg", screen=(1920, 1080)
+            )
+            result = _process(args)
+            assert result["status"] == "ok", result
+            assert (result["width"], result["height"]) == size
+            with Image.open(generate_image_thumbnail(path, tmp_path / "cache")) as img:
+                assert img.size == size
+            assert render_preview_bytes(path) is not None
+            rotate_image_file(path, clockwise=True)
+
+
+class TestStaleThumbnail:
+    @pytest.mark.parametrize("orientation", [3, 6])
+    def test_old_sideways_thumbnail_is_rebuilt_once(self, tmp_path, orientation):
+        from metixel.backend.processing.thumbnail import generate_image_thumbnail
+        from metixel.shared.media import content_hash
+
+        path = tmp_path / "p.jpg"
+        exif = Image.Exif()
+        exif[ORIENTATION_TAG] = orientation
+        noise = Image.effect_noise((600, 400), 80).convert("RGB")
+        noise.save(path, "JPEG", exif=exif.tobytes())
+        stale = tmp_path / "cache" / "thumbnails" / f"{content_hash(path)}.jpg"
+        stale.parent.mkdir(parents=True)
+        noise.resize((320, 213)).save(stale, "JPEG")  # what the old code wrote
+        old = stale.read_bytes()
+
+        assert generate_image_thumbnail(path, tmp_path / "cache") == stale
+        rebuilt = stale.read_bytes()
+        assert rebuilt != old
+        if orientation == 6:
+            with Image.open(stale) as img:
+                assert img.height > img.width
+        mtime = stale.stat().st_mtime_ns
+        generate_image_thumbnail(path, tmp_path / "cache")
+        assert stale.stat().st_mtime_ns == mtime  # now trusted, not rebuilt again
+
+    def test_upright_photo_keeps_existing_thumbnail(self, tmp_path):
+        from metixel.backend.processing.thumbnail import generate_image_thumbnail
+        from metixel.shared.media import content_hash
+
+        path = tmp_path / "p.jpg"
+        noise = Image.effect_noise((600, 400), 80).convert("RGB")
+        noise.save(path, "JPEG")
+        thumb = tmp_path / "cache" / "thumbnails" / f"{content_hash(path)}.jpg"
+        thumb.parent.mkdir(parents=True)
+        noise.resize((320, 213)).save(thumb, "JPEG")
+        old = thumb.read_bytes()
+        generate_image_thumbnail(path, tmp_path / "cache")
+        assert thumb.read_bytes() == old

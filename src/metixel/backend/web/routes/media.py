@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -25,7 +26,6 @@ from metixel.backend.web.media_service import (
     clear_cache,
     convert_heic,
     delete_source_file,
-    drop_playlist_entries,
     find_playlist_item,
     has_free_space,
     lookup_thumbnail,
@@ -53,6 +53,11 @@ from metixel.shared.paths import resolve_install_path
 logger = logging.getLogger(__name__)
 
 media_bp = Blueprint("media", __name__)
+
+_rotate_lock = threading.Lock()
+#: How long a replaced cached image is kept: the frontend re-reads the
+#: playlist every 3 s and may still be loading the old copy.
+_STALE_CACHE_GRACE_S = 30.0
 
 #: Video first/last frame caches live in ``<cache_dir>/videos/`` and are named
 #: ``<content_hash>.<N>.frame.jpg`` (see ``processing/frames.py``).  Only
@@ -657,6 +662,20 @@ def show_library_media():
     state = current_app.config["METIXEL_STATE"]
     item = find_playlist_item(state, target)
     if item is None:
+        # Identical files share one entry, listed under whichever came first.
+        try:
+            file_id = content_hash(target)
+        except OSError:
+            file_id = ""
+        item = next((i for i in state.get_playlist() if i.id == file_id), None)
+    if item is None:
+        entry = state.journal.get(target) or {}
+        if entry.get("state") in ("failed", "skipped"):
+            return jsonify_error(
+                "Metixel couldn't process this file, so it isn't in the slideshow",
+                409,
+                hint=entry.get("reason") or "See Background Processing on the Dashboard",
+            )
         return jsonify_error(
             "This item isn't in the slideshow yet — it may still be processing",
             409,
@@ -683,16 +702,14 @@ def rotate_library_media():
     have their pixels rotated.  Synced files may be rotated too — the
     syncers only ever check whether a file exists, so the change sticks.
 
-    The old playlist entry and its cached image are dropped right away (so
-    the frame never shows a stale cache); the folder watcher re-processes
-    the changed file on its next scan and puts it back.  A fresh thumbnail
-    is generated before answering so the web UI can update the tile.
+    The rotated image is prepared before answering and then swapped into the
+    playlist in one step, so it is never missing from the slideshow and Show
+    now works immediately.  If preparing fails, the old entry stays and the
+    folder watcher picks the changed file up on its next scan.
 
-    Returns ``{"status": "ok", "thumbnail_url", "preview_url", "width", "height"}``.
+    Returns ``{"status": "ok", "ready", "thumbnail_url", "preview_url",
+    "width", "height"}``; ``ready`` is false when it waits for that scan.
     """
-    from metixel.backend.processing.rotate import RotateError, rotate_image_file
-    from metixel.backend.processing.thumbnail import generate_image_thumbnail
-
     data = get_body()
     direction = str(data.get("direction") or "").strip().lower()
     if direction not in ("cw", "ccw"):
@@ -708,6 +725,19 @@ def rotate_library_media():
     if target.suffix.lower() not in IMAGE_EXTENSIONS:
         return jsonify_error("Only images can be rotated", 400)
 
+    # One at a time: two turns of the same file must not interleave, and
+    # decodes must not stack up on a small Pi.
+    with _rotate_lock:
+        return _rotate_and_swap(target, clockwise=direction == "cw")
+
+
+def _rotate_and_swap(target: Path, *, clockwise: bool) -> Any:
+    """Body of the rotate route; the caller holds ``_rotate_lock``."""
+    from metixel.backend.processing.reprocess import prepare_image
+    from metixel.backend.processing.rotate import RotateError, rotate_image_file
+    from metixel.backend.processing.thumbnail import generate_image_thumbnail
+    from metixel.backend.web.media_service import invalidate_file_list_cache
+
     state = current_app.config["METIXEL_STATE"]
     cache_dir = _resolve_cache_dir(state)
     try:
@@ -716,7 +746,7 @@ def rotate_library_media():
         return jsonify_error("File not found in the media library", 404)
 
     try:
-        rotate_image_file(target, clockwise=direction == "cw")
+        rotate_image_file(target, clockwise=clockwise)
     except RotateError as exc:
         return jsonify_error(str(exc), 415)
     except PermissionError:
@@ -727,27 +757,30 @@ def rotate_library_media():
         logger.warning("Could not rotate %s", target, exc_info=True)
         return jsonify_error("Could not rotate this image", 500)
 
-    drop_playlist_entries(state, target)
-    # The cache is keyed by content, so an identical copy elsewhere in the
-    # library shares it — only drop it when nothing else still plays it.
-    if not any(item.id == old_hash for item in state.get_playlist()):
-        try:
-            (cache_dir / "images" / f"{old_hash}.jpg").unlink(missing_ok=True)
-        except OSError:
-            logger.debug("Could not drop stale cached image %s", old_hash, exc_info=True)
-    from metixel.backend.web.media_service import invalidate_file_list_cache
-
+    st = target.stat()
+    old_item = find_playlist_item(state, target)
+    item = prepare_image(state.config, target, old_item.source if old_item else "local")
+    if item is not None:
+        # Record the new fingerprint so the watcher doesn't redo this.  On
+        # failure the journal is left alone, so the watcher sees a change.
+        state.journal.mark_pending(target, (st.st_mtime_ns, st.st_size))
+        state.swap_playlist_item(old_item.original_path if old_item else target, item)
+        state.journal.mark_ready(target)
+        _drop_cache_later(state, cache_dir / "images" / f"{old_hash}.jpg", old_hash)
     invalidate_file_list_cache()
 
-    thumb = generate_image_thumbnail(target, cache_dir)
+    thumb = item.thumbnail_path if item else generate_image_thumbnail(target, cache_dir)
     from metixel.shared.config import resolve_watch_paths
 
     watch_paths = resolve_watch_paths(state.config)
     w, h = _probe_image(target)
-    logger.info("[MEDIA] Rotated %s %s", direction, target)
+    logger.info(
+        "[MEDIA] Rotated %s %s (ready=%s)", "cw" if clockwise else "ccw", target, item is not None
+    )
     return jsonify(
         {
             "status": "ok",
+            "ready": item is not None,
             "name": target.name,
             "thumbnail_url": f"/api/media/thumbnail/{thumb.name}" if thumb else None,
             "preview_url": _preview_url(
@@ -759,6 +792,25 @@ def rotate_library_media():
             "height": h,
         }
     )
+
+
+def _drop_cache_if_unused(state: Any, cached: Path, media_id: str) -> None:
+    """Delete a replaced cached image unless something plays it again."""
+    # The cache is keyed by content: a duplicate file, or turning the photo
+    # back, brings the same id back into the playlist.
+    with _rotate_lock:
+        if any(item.id == media_id for item in state.get_playlist()):
+            return
+        try:
+            cached.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Could not drop stale cached image %s", cached, exc_info=True)
+
+
+def _drop_cache_later(state: Any, cached: Path, media_id: str) -> None:
+    timer = threading.Timer(_STALE_CACHE_GRACE_S, _drop_cache_if_unused, (state, cached, media_id))
+    timer.daemon = True
+    timer.start()
 
 
 @media_bp.route("/cache/clear", methods=["POST"])

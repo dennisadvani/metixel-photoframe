@@ -212,9 +212,11 @@ watch folders (404 otherwise).
 - `POST /api/media/rotate` — `{folder, path, direction: "cw" | "ccw"}`.
   Rotate an image 90° on disk: JPEGs losslessly via the EXIF orientation tag,
   PNG/BMP/single-frame GIF/WebP by rotating pixels (415 for other formats or
-  animations). Allowed on synced files. The old playlist entry and cached
-  image are dropped; the folder watcher re-processes the file on its next
-  scan. Returns `{status, name, thumbnail_url, preview_url, width, height}`.
+  animations). Allowed on synced files. The rotated image is
+  prepared and swapped into the playlist before the call returns. Returns
+  `{status, ready, name, thumbnail_url, preview_url, width, height}`; `ready`
+  is false if preparing it failed, in which case the old entry stays until the
+  folder watcher's next scan.
 - `GET /api/media/preview?folder=&path=` — An upright JPEG of one image, at
   most 1600 px (the optimiser's screen-sized cache when present). Images only.
   List items carry a ready-made `preview_url` (with a `v` cache-buster).

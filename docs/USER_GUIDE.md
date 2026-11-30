@@ -320,8 +320,9 @@ The dashboard gives you a live overview:
     then carries on with the slideshow from there. A file that was only just
     added may need a minute of processing first.
   - **Rotate left / Rotate right** (photos) — turns the photo a quarter turn.
-    The thumbnail updates immediately; the frame shows the rotated photo
-    after its next folder scan (about half a minute). JPEG photos are rotated
+    The photo stays in the slideshow and can be shown straight away. If
+    it could not be prepared, the message says it will change after the next
+    folder scan. JPEG photos are rotated
     without any loss of quality. For photos from Immich or Google Photos, only
     Metixel's copy is rotated; the original is unchanged.
   - **Delete** — removes the file. Not offered for photos that come from

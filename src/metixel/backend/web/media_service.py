@@ -22,7 +22,7 @@ import shutil
 import threading
 from pathlib import Path
 
-from metixel.shared.media import content_hash
+from metixel.shared.media import content_hash, displayed_size, upright
 from metixel.shared.paths import resolve_install_path
 
 logger = logging.getLogger(__name__)
@@ -63,12 +63,7 @@ def probe_image(path: Path) -> tuple[int, int]:
         from PIL import Image
 
         with Image.open(path) as img:
-            w, h = img.size
-            try:
-                orientation = int(img.getexif().get(0x0112, 1) or 1)
-            except Exception:
-                orientation = 1
-            return (h, w) if orientation in (5, 6, 7, 8) else (w, h)
+            return displayed_size(img)
     except Exception:
         return (0, 0)
 
@@ -214,11 +209,11 @@ def convert_heic(source, out_path: Path) -> bool:
     """
     try:
         import pillow_heif  # type: ignore[import-not-found, import-untyped]  # optional dep, no stubs
-        from PIL import Image, ImageOps
+        from PIL import Image
 
         pillow_heif.register_heif_opener()
         with Image.open(source) as opened:
-            img: Image.Image = ImageOps.exif_transpose(opened)
+            img: Image.Image = upright(opened)
             if img.mode not in ("RGB", "RGBA", "L"):
                 img = img.convert("RGB")
             img.save(out_path, "JPEG", quality=90)
@@ -265,12 +260,12 @@ def render_preview_bytes(path: Path, max_px: int = PREVIEW_MAX_PX) -> bytes | No
     """
     with _preview_slots:
         try:
-            from PIL import Image, ImageOps
+            from PIL import Image
 
             with Image.open(path) as handle:
                 with contextlib.suppress(Exception):
                     handle.draft("RGB", (max_px, max_px))
-                img: Image.Image = ImageOps.exif_transpose(handle)
+                img: Image.Image = upright(handle)
                 if img.mode in ("RGBA", "LA", "PA") or (
                     img.mode == "P" and "transparency" in img.info
                 ):

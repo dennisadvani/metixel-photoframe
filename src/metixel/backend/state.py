@@ -217,6 +217,30 @@ class StateManager:
                     status = item.transcode_status.value if item.transcode_status else None
                     self.journal.mark_ready(item.original_path, status)
 
+    def swap_playlist_item(self, original_path: Path, new_item: MediaItem) -> None:
+        """Replace ``original_path``'s entry with ``new_item`` in one step.
+
+        Written to disk once, so the frontend never sees the photo missing.
+        Keeps its position; appended when the file had no entry.
+        """
+        with self._playlist_lock:
+            result: list[MediaItem] = []
+            # An identical copy of the file may already play under this id.
+            placed = any(
+                i.id == new_item.id and i.original_path != original_path for i in self._playlist
+            )
+            for item in self._playlist:
+                if item.original_path != original_path:
+                    result.append(item)
+                elif not placed:
+                    result.append(new_item)
+                    placed = True
+            if not placed:
+                result.append(new_item)
+            self._playlist = result
+            self._write_playlist_file()
+            self._notify_playlist_change()
+
     def remove_playlist_items(self, item_ids: set[str]) -> int:
         """Remove items from the playlist by id. Returns count removed."""
         with self._playlist_lock:

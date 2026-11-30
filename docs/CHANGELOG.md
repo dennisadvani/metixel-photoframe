@@ -39,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   single-frame GIF and WebP have their pixels turned. Rotating a synced photo
   changes only Metixel's copy: the original in Google Photos or Immich is
   untouched, and the confirmation message says so. The rotation survives later
-  syncs, but is lost if the file is removed and downloaded again.
+  syncs, but is lost if the file is removed and downloaded again. The rotated
+  photo is swapped into the slideshow at once, so Show now works immediately.
 
   Hovering a thumbnail pops up the whole picture beside it, with its longest
   edge at 250% of the thumbnail's width. Clicking it (or tapping it on a phone)
@@ -49,7 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Image thumbnails ignored EXIF orientation, so phone photos that play upright
   on the frame could show sideways in the Media Library. Image dimensions in
-  the library now also follow the orientation.
+  the library now also follow the orientation. Existing sideways thumbnails are
+  rebuilt on the next start, or when the photo is rotated.
+- Photos played from their original file could be stretched when their EXIF
+  orientation turns them a quarter, because layout used the unrotated size.
+- A photo needing rotation was rejected ("Image optimisation failed") if any
+  unrelated EXIF tag was malformed. Such photos now play, preview and rotate.
 
 ## [1.2.6]
 

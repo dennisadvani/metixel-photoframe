@@ -121,3 +121,45 @@ class TestPlaylistHotReload:
         items = FrontendRenderer._load_backend_playlist()
 
         assert [i.id for i in items] == ["a"]
+
+
+class TestShowItemRefreshesPlaylist:
+    def test_shows_rotated_photo_not_the_stale_one(self, renderer, tmp_path, monkeypatch):
+        """Same path, new id: without the refresh the path fallback would
+        find the old item and show the photo un-rotated."""
+        from PIL import Image
+
+        from metixel.frontend.presentation.engine import PresentationEngine
+        from metixel.shared.config import Config
+        from metixel.shared.ipc import ControlMessage
+        from metixel.shared.models import MediaItem, MediaType
+
+        paths = [tmp_path / f"{n}.jpg" for n in ("a", "b")]
+        for p in paths:
+            Image.new("RGB", (16, 16)).save(p)
+        backend = mock.MagicMock(width=1920, height=1080, supports_video=True)
+        backend.gpu_memory_info.return_value = None
+        engine = PresentationEngine(Config(), backend)
+        engine.set_queue(
+            [
+                MediaItem(
+                    id=f"{p.stem}-old", original_path=p, cached_path=p, media_type=MediaType.IMAGE
+                )
+                for p in paths
+            ]
+        )
+        renderer._presentation = engine
+        renderer._playlist_path.parent.mkdir(parents=True, exist_ok=True)
+        renderer._playlist_path.write_text(
+            json.dumps(
+                [
+                    {"id": i, "original_path": str(p), "cached_path": str(p), "media_type": "image"}
+                    for i, p in zip(("a-old", "b-new"), paths, strict=True)
+                ]
+            )
+        )
+        renderer._handle_control_message(
+            ControlMessage(cmd="show_item", args={"id": "b-new", "path": str(paths[1])})
+        )
+        assert engine._queue[engine._current_idx].id == "b-new"
+        assert "b-old" not in [i.id for i in engine._queue]

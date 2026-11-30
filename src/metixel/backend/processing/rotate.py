@@ -4,7 +4,7 @@
 
 JPEGs are rotated **losslessly**: only the EXIF Orientation tag changes, and
 every consumer (the optimisation worker, thumbnails, the frontend preload)
-already honours it via ``ImageOps.exif_transpose``.  The pixel data is never
+already honours it via ``shared.media.upright``.  The pixel data is never
 re-encoded.
 
 Other still formats (PNG, BMP, single-frame GIF/WebP) have no reliable
@@ -25,7 +25,9 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
-from PIL import Image, ImageOps
+from PIL import Image
+
+from metixel.shared.media import upright
 
 #: EXIF tag id of Orientation (IFD0).
 ORIENTATION_TAG = 0x0112
@@ -63,6 +65,12 @@ def rotate_image_file(path: Path, clockwise: bool) -> None:
         new_data = _rotate_jpeg_bytes(data, clockwise)
     else:
         new_data = _rotate_pixels(data, clockwise)
+    # Never replace the user's file with something that can't be opened.
+    try:
+        with Image.open(io.BytesIO(new_data)):
+            pass
+    except Exception as exc:  # noqa: BLE001 — PIL raises many types
+        raise RotateError("Not a readable image") from exc
     _atomic_replace(path, new_data)
 
 
@@ -94,10 +102,13 @@ def _rotate_jpeg_bytes(data: bytes, clockwise: bool) -> bytes:
 
     # EXIF without an Orientation entry — adding one shifts every offset, so
     # let Pillow re-serialise the EXIF block (pixel data is still untouched).
-    with Image.open(io.BytesIO(data)) as img:
-        exif = img.getexif()
-        exif[ORIENTATION_TAG] = next_orientation(1, clockwise)
-        payload = exif.tobytes()
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            exif = img.getexif()
+            exif[ORIENTATION_TAG] = next_orientation(1, clockwise)
+            payload = exif.tobytes()
+    except Exception as exc:  # noqa: BLE001 — malformed tags raise many types
+        raise RotateError("This photo's EXIF data is malformed, so it can't be rotated") from exc
     if len(payload) + 2 > 0xFFFF:
         raise RotateError("EXIF block is too large to rewrite")
     app1 = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
@@ -215,8 +226,7 @@ def _rotate_pixels(data: bytes, clockwise: bool) -> bytes:
         raise RotateError("Animated images cannot be rotated")
 
     info = img.info
-    upright = ImageOps.exif_transpose(img)
-    turned = upright.transpose(
+    turned = upright(img).transpose(
         Image.Transpose.ROTATE_270 if clockwise else Image.Transpose.ROTATE_90
     )
 

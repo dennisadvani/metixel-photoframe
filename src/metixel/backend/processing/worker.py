@@ -41,7 +41,7 @@ import sys
 from pathlib import Path
 
 from metixel.backend.processing.utils import ensure_heif_support
-from metixel.shared.media import content_hash
+from metixel.shared.media import content_hash, upright
 
 # Register the optional HEIF decoder so HEIC originals (often mislabelled
 # .jpg via Immich sync) can be decoded by this worker subprocess.
@@ -111,25 +111,26 @@ def _process(args: argparse.Namespace) -> dict:
 
     # ── Load, transform, resize, save ───────────────────────────────
     from PIL import Image as PILImage
-    from PIL import ImageOps, UnidentifiedImageError
+    from PIL import UnidentifiedImageError
 
     try:
         with PILImage.open(source) as handle:
             # Auto-rotate based on EXIF orientation
             img: PILImage.Image = handle
-            img = ImageOps.exif_transpose(img)
+            img = upright(img)
 
             # Extract EXIF before mode conversion
             exif = {}
             try:
-                raw = img.getexif()
+                # From the original: turning the image drops its EXIF.
+                raw = handle.getexif()
                 if raw:
                     from PIL.ExifTags import TAGS
 
                     exif = {
                         TAGS.get(k, str(k)): str(v)
                         for k, v in raw.items()
-                        if not isinstance(v, bytes)
+                        if not isinstance(v, bytes) and k != 0x0112
                     }
             except Exception:
                 pass

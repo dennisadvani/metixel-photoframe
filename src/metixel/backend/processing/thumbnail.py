@@ -19,10 +19,10 @@ import logging
 import subprocess
 from pathlib import Path
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
 from metixel.backend.processing.utils import ensure_heif_support, nice_cmd
-from metixel.shared.media import content_hash
+from metixel.shared.media import content_hash, upright
 from metixel.shared.paths import resolve_install_path
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,28 @@ def _validate_thumbnail(path: Path) -> bool:
         return True
     except Exception:
         return False
+
+
+#: JPEG comment on thumbnails known to honour EXIF orientation.
+_UPRIGHT_MARK = b"metixel-upright"
+
+
+def _made_sideways(source: Path, thumb: Path) -> bool:
+    """True when ``thumb`` may predate EXIF support and so be turned wrong.
+
+    Thumbnails are keyed by content and outlive rotates, so an old one can be
+    picked up again when a photo is turned back.  Images that need no turning
+    are unaffected; for the rest only marked thumbnails are trusted.
+    """
+    with Image.open(source) as img:
+        try:
+            orientation = int(img.getexif().get(0x0112, 1) or 1)
+        except Exception:
+            orientation = 1
+    if orientation not in range(2, 9):
+        return False
+    with Image.open(thumb) as img:
+        return img.info.get("comment") != _UPRIGHT_MARK
 
 
 def _resolve_thumb_dir(cache_dir: str | Path) -> Path:
@@ -88,7 +110,11 @@ def generate_image_thumbnail(
         thumb_path = thumb_dir / f"{file_hash}.jpg"
 
         # Reuse valid cached thumbnail
-        if thumb_path.exists() and _validate_thumbnail(thumb_path):
+        if (
+            thumb_path.exists()
+            and _validate_thumbnail(thumb_path)
+            and not _made_sideways(source_path, thumb_path)
+        ):
             return thumb_path
 
         # Remove stale/corrupt thumbnail before regenerating
@@ -100,7 +126,7 @@ def generate_image_thumbnail(
             # Honour EXIF orientation like the optimisation worker and the
             # frontend do — otherwise phone photos (and images rotated from
             # the web UI, which only change the tag) show sideways here.
-            img: Image.Image = ImageOps.exif_transpose(handle)
+            img: Image.Image = upright(handle)
             # Composite transparent images onto black before converting
             # to RGB — otherwise transparent areas render as white.  Convert
             # to RGBA before using the image as its own mask: PIL rejects
@@ -114,7 +140,7 @@ def generate_image_thumbnail(
                 img = img.convert("RGB")
             thumb = img.copy()
             thumb.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
-            thumb.save(thumb_path, "JPEG", quality=70)
+            thumb.save(thumb_path, "JPEG", quality=70, comment=_UPRIGHT_MARK)
 
         logger.debug("Image thumbnail generated: %s → %s", source_path.name, thumb_path.name)
         return thumb_path

@@ -837,6 +837,9 @@ class FrontendRenderer:
         elif msg.cmd == "prev":
             self._presentation.prev_item()
         elif msg.cmd == "show_item":
+            # Catch up first: the playlist is only polled every 3 s, so a
+            # photo rotated or added a moment ago may be missing or stale.
+            self._check_playlist_changed()
             shown = self._presentation.show_item(
                 str(msg.args.get("id", "")), str(msg.args.get("path", ""))
             )
