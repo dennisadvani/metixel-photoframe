@@ -181,8 +181,8 @@ REMOTE_PYTEST_PREFIX=""
 # recorded in FAILED_SUITES instead; the exit status is decided at the end.
 run_suite "Smoke test (running backend/frontend stack)" \
     test_smoke.py || true
-run_suite "Core-experience tests (media scan, slideshow advance, config persistence)" \
-    test_media.py test_config.py || true
+run_suite "Core-experience tests (media scan, slideshow advance, rotate/show-now, config persistence)" \
+    test_media.py test_rotate_show.py test_config.py || true
 run_suite "Immich sync test" \
     test_immich.py || true
 run_suite "MQTT / Home Assistant test" \

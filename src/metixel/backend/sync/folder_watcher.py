@@ -26,6 +26,7 @@ from metixel.backend.processing.journal import (
     STATE_SKIPPED,
     ProcessingJournal,
 )
+from metixel.backend.processing.reprocess import image_play_path
 from metixel.backend.processing.thumbnail import (
     generate_image_thumbnail,
     generate_video_thumbnail,
@@ -576,8 +577,10 @@ class FolderWatcher:
         try:
             from PIL import Image
 
+            from metixel.shared.media import displayed_size
+
             with Image.open(path) as img:
-                w, h = img.size
+                w, h = displayed_size(img)
                 fmt = img.format or ""
 
             file_hash = FolderWatcher._hash_path(path)
@@ -709,18 +712,7 @@ class FolderWatcher:
         screen_w, screen_h = effective_screen_size(display)
 
         if item.media_type == MediaType.IMAGE:
-            img_cfg = config.image
-            opt_enabled = img_cfg.get("optimisation_enabled", True)
-            max_w = img_cfg.get("optimise_max_width", 0) or screen_w
-            max_h = img_cfg.get("optimise_max_height", 0) or screen_h
-            # HEIC/HEIF originals are always converted to JPEG: PIL can read
-            # them, but the frontend cannot display HEIC — force PLAY_CACHED.
-            is_heif = (item.exif_data.get("format") or "").upper() in ("HEIF", "HEIC")
-            if opt_enabled and (is_heif or item.width > max_w or item.height > max_h):
-                # PLAY_CACHED — will be optimised
-                return cache_dir / "images" / f"{item.id}.jpg"
-            # PLAY_ORIGINAL
-            return item.original_path
+            return image_play_path(config, item)
 
         elif item.media_type == MediaType.VIDEO:
             video_cfg = config.video

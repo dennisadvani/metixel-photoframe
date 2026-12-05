@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from metixel.frontend.presentation.base import BaseEngineState
+from metixel.shared.media import upright
 from metixel.shared.models import MediaItem, MediaType
 
 logger = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ class TexturePreloaderMixin(BaseEngineState):
             ImageFile.LOAD_TRUNCATED_IMAGES = True
 
             img: Image.Image = Image.open(path_to_load)
-            img = ImageOps.exif_transpose(img)
+            img = upright(img)
 
             if img.mode == "RGBA":
                 bg = Image.new("RGB", img.size, (0, 0, 0))
@@ -215,7 +216,7 @@ class TexturePreloaderMixin(BaseEngineState):
                     return
 
             img: Image.Image = Image.open(path_to_load)
-            img = ImageOps.exif_transpose(img)
+            img = upright(img)
 
             if img.mode == "RGBA":
                 bg = Image.new("RGB", img.size, (0, 0, 0))

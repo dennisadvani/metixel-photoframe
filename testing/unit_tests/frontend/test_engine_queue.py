@@ -518,3 +518,80 @@ class TestVideoStop:
         proc.kill.assert_called_once()
         assert engine._video_state == _VIDEO_IDLE
         assert engine._video_proc is None
+
+
+# ---------------------------------------------------------------------------
+# show_item ("Show now" from the web UI)
+# ---------------------------------------------------------------------------
+
+
+class TestShowItem:
+    def test_jumps_to_item_by_id(self, engine, tmp_path):
+        a, b, c = (_image(n, tmp_path / f"{n}.jpg") for n in "abc")
+        engine.set_queue([a, b, c])
+        _join_preload(engine)
+
+        assert engine.show_item("c") is True
+        assert engine._current_idx == 2
+        assert engine._tex_item[engine._active] is c
+
+    def test_falls_back_to_path_when_id_changed(self, engine, tmp_path):
+        a, b = (_image(n, tmp_path / f"{n}.jpg") for n in "ab")
+        engine.set_queue([a, b])
+        _join_preload(engine)
+
+        assert engine.show_item("stale-id", str(b.original_path)) is True
+        assert engine._current_idx == 1
+
+    def test_unknown_item_leaves_slideshow_alone(self, engine, tmp_path):
+        a, b = (_image(n, tmp_path / f"{n}.jpg") for n in "ab")
+        engine.set_queue([a, b])
+        _join_preload(engine)
+
+        assert engine.show_item("zzz", str(tmp_path / "zzz.jpg")) is False
+        assert engine._current_idx == 0
+
+    def test_lifts_pause(self, engine, tmp_path):
+        a, b = (_image(n, tmp_path / f"{n}.jpg") for n in "ab")
+        engine.set_queue([a, b])
+        _join_preload(engine)
+        engine.pause()
+
+        engine.show_item("b")
+        assert engine._paused is False
+
+    def test_video_starts_playing(self, engine, tmp_path):
+        a = _image("a", tmp_path / "a.jpg")
+        v = _video("v", tmp_path)
+        engine.set_queue([a, v])
+        _join_preload(engine)
+
+        with mock.patch.object(engine, "_video_launch") as launch:
+            assert engine.show_item("v") is True
+        launch.assert_called_once_with(v)
+
+    def test_stops_playing_video_first(self, engine, tmp_path):
+        a = _image("a", tmp_path / "a.jpg")
+        v = _video("v", tmp_path)
+        engine.set_queue([v, a])
+        _join_preload(engine)
+        engine._video_state = _VIDEO_PLAYING
+        engine._video_item = v
+        engine._video_proc = mock.MagicMock()
+
+        with mock.patch.object(engine, "_video_stop") as stop:
+            engine.show_item("a")
+        stop.assert_called_once()
+
+    def test_prev_still_wraps_backwards(self, engine, tmp_path):
+        a, b, c = (_image(n, tmp_path / f"{n}.jpg") for n in "abc")
+        engine.set_queue([a, b, c])
+        _join_preload(engine)
+
+        engine.prev_item()
+        assert engine._current_idx == 2
+        assert engine._tex_item[engine._active] is c
+
+    def test_empty_queue_returns_false(self, engine):
+        """Nothing is playing yet — there is nothing to jump to."""
+        assert engine.show_item("nope", "/nowhere.jpg") is False

@@ -26,7 +26,8 @@ class ControlMessage:
     """A JSON-serializable control message."""
 
     # "next", "prev", "pause", "resume", "toggle_pause",
-    # "switch_album", "screen_off", "screen_on"
+    # "switch_album", "screen_off", "screen_on",
+    # "show_item" (args: {"id": <media id>, "path": <original path>})
     cmd: str
     args: dict[str, Any] = field(default_factory=dict)
 
