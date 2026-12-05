@@ -233,8 +233,9 @@ header {
     box-shadow: 0 2px 6px rgba(139, 26, 43, 0.25);
 }
 
+/* Icon font-size lives in the UNLAYERED block in input.css — a layered
+   rule here would lose to Google Fonts' unlayered `.material-symbols-outlined`. */
 .nav-drawer nav a .nav-icon {
-    font-size: 1.25rem;
     width: 1.5rem;
     text-align: center;
     font-variation-settings: 'FILL' 0, 'wght' 400;
@@ -1012,9 +1013,9 @@ button:focus-visible {
 .media-smb summary:hover {
     color: var(--text);
 }
+/* Icon font-size lives in the UNLAYERED block in input.css (see note there). */
 .media-smb .smb-chevron {
     color: var(--text-muted);
-    font-size: 1.1em;
     transition: transform 0.15s ease;
 }
 .media-smb[open] .smb-chevron {
@@ -1272,8 +1273,20 @@ button:focus-visible {
     transition: background 0.15s ease, color 0.15s ease;
 }
 
-.media-menu-btn .material-symbols-outlined {
-    font-size: 1.1rem;
+/* "⋮" kebab indicator — three CSS dots, NOT a Material glyph.
+ * The more_vert glyph is only ~3px of ink at icon size, and font
+ * rasterisation places that odd-width ink ±0.5px depending on the
+ * button's subpixel position — a visible off-centre bias. CSS dots are
+ * symmetric about their box at any size/zoom/DPR/phase.
+ * 4px dots (even) inside the 26px content box give whole-pixel margins
+ * ((26-4)/2 = 11), so nothing snaps half a pixel. 6px pitch / 16px column
+ * matches the more_vert glyph's own proportions at 24px. */
+.media-menu-dots {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 -6px 0 currentColor, 0 6px 0 currentColor;
 }
 
 .media-menu-btn:hover,
@@ -1318,9 +1331,7 @@ button:focus-visible {
     white-space: nowrap;
 }
 
-.media-menu-item .material-symbols-outlined {
-    font-size: 1rem;
-}
+/* Icon font-size lives in the UNLAYERED block in input.css (see note there). */
 
 .media-menu-item:hover,
 .media-menu-item:focus-visible {
@@ -1335,6 +1346,88 @@ button:focus-visible {
 .media-menu-item--danger:hover,
 .media-menu-item--danger:focus-visible {
     background: rgba(220, 38, 38, 0.12);
+}
+
+.media-menu-sep {
+    height: 1px;
+    margin: 0.25rem 0.2rem;
+    background: var(--border-light);
+}
+
+/* Thumbnails with a full-picture preview: hover (mouse) or tap to open */
+.media-thumb--previewable {
+    cursor: zoom-in;
+}
+
+/* Full-picture popup.  Hover popups ignore the pointer so moving off the
+   thumbnail closes them; pinned (tap/click) popups are modal with a backdrop. */
+.media-preview {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    pointer-events: none;
+}
+
+.media-preview.open {
+    display: flex;
+}
+
+.media-preview--pinned {
+    pointer-events: auto;
+    cursor: zoom-out;
+    background: rgba(0, 0, 0, 0.72);
+}
+
+.media-preview-frame {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.4rem;
+    max-width: 100%;
+    max-height: 100%;
+    padding: 0.4rem;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-lg);
+}
+
+.media-preview-img {
+    display: block;
+    max-width: min(90vw, 1600px);
+    max-height: calc(90vh - 2.5rem);
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    border-radius: 4px;
+    background: #000;
+    transition: filter 0.2s ease;
+}
+
+/* While the full picture loads, the upscaled thumbnail is shown softened */
+.media-preview--loading .media-preview-img {
+    filter: blur(6px);
+}
+
+.media-preview-caption {
+    max-width: min(90vw, 1600px);
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Hover popups are small: a long filename must not widen the box */
+.media-preview:not(.media-preview--pinned) .media-preview-caption {
+    width: 0;
+    min-width: 100%;
+    text-align: center;
 }
 
 .media-item:hover {

@@ -199,8 +199,30 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   thumbnails, videos), clear the playlist and reset the frontend queue.
   Returns `{status, deleted_files, freed_bytes}`.
 
-There is no generic media delete route; failed/skipped files can be removed
-via `POST /api/processing/delete` (see Processing).
+The per-item routes below address a file by `folder` + `path`, exactly as
+`GET /api/media/list` publishes them; lookups are confined to the enabled
+watch folders (404 otherwise).
+
+- `POST /api/media/delete` — `{folder, path}`. Delete one library file.
+  Refused (403) for files owned by a sync source.
+- `POST /api/media/show` — `{folder, path}`. Jump the slideshow to this item
+  now (IPC `show_item`); the slideshow carries on from it and a pause is
+  lifted. 409 if the item is not in the playlist yet (still processing, or a
+  video while playback is off); 503 if the display is not connected.
+- `POST /api/media/rotate` — `{folder, path, direction: "cw" | "ccw"}`.
+  Rotate an image 90° on disk: JPEGs losslessly via the EXIF orientation tag,
+  PNG/BMP/single-frame GIF/WebP by rotating pixels (415 for other formats or
+  animations). Allowed on synced files. The rotated image is
+  prepared and swapped into the playlist before the call returns. Returns
+  `{status, ready, name, thumbnail_url, preview_url, width, height}`; `ready`
+  is false if preparing it failed, in which case the old entry stays until the
+  folder watcher's next scan.
+- `GET /api/media/preview?folder=&path=` — An upright JPEG of one image, at
+  most 1600 px (the optimiser's screen-sized cache when present). Images only.
+  List items carry a ready-made `preview_url` (with a `v` cache-buster).
+
+Failed/skipped files can also be removed via `POST /api/processing/delete`
+(see Processing).
 
 #### Uploading media (`POST /api/media/upload`)
 
@@ -259,6 +281,34 @@ saved_count, error_count}` with HTTP 201 when anything was saved, else 400.
   once the body is valid — the outcome is in the body: `{"ok": true, ...}`
   or `{"ok": false, "status": <upstream HTTP code | "connection_error" |
   "timeout" | "error">, "error": "..."}`.
+
+### Google Photos
+The frame mirrors one public shared album, set by
+`sync.google_photos.shared_album_url` (a `photos.app.goo.gl/…` or
+`photos.google.com/share/…` link).  There is no Google account access: Google's
+Library API can no longer read user albums (March 2025), so the album's public
+share page is read instead.  That page is **undocumented** and can change
+without notice; a format change shows up as a clear sync error.
+
+- `POST /api/google-photos/sync` — Re-read the album and download what is new
+  (runs in the background; poll `GET /api/google-photos/status`).  `400` when
+  no album link is set
+- `GET /api/google-photos/status` — `{"status", "configured", "last_sync",
+  "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
+  carries `album_title`, `album_pages`, `total_remote`, `downloaded`,
+  `skipped`, `deleted` and `errors`
+- `POST /api/google-photos/cancel` — Cancel the running sync (finishes the
+  current download, then aborts)
+- `POST /api/google-photos/test-connection` — Read the album's first page.
+  Body (optional, the configured link is used when omitted):
+  `{"shared_album_url": "https://photos.app.goo.gl/..."}`.  Answers
+  `{"ok": true, "message": "...", "count": N, "title": "...",
+  "has_more_pages": bool}` or `{"ok": false, "error": "..."}` — always HTTP
+  `200` once the body is valid
+
+With `sync.google_photos.strict_sync` on (the default), files no longer in the album are
+deleted so the sync folder is an exact mirror — but never after a sync that
+could only read part of the album.
 
 ### Messages
 - `GET /api/messages/persistent` — Current list of persistent on-screen messages

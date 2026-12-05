@@ -113,16 +113,50 @@ class SlideshowSchedulerMixin(BaseEngineState):
         """
         if not self._queue:
             return
+        self._jump_to((self._current_idx - 1) % len(self._queue))
 
+    def show_item(self, item_id: str, path: str = "") -> bool:
+        """Jump straight to one queued item (the web UI's "Show now").
+
+        Matches by media id first, then by original path (the id changes
+        if the file was re-processed since the backend looked it up).
+        Videos start playing immediately.  The slideshow then continues
+        from that item; an active pause is lifted, like next/prev.
+
+        Returns ``False`` when the item is not in the queue — e.g. a video
+        filtered out by the playback guardrails.
+        """
+        if not self._queue:
+            return False
+        idx = next((i for i, it in enumerate(self._queue) if it.id == item_id), -1)
+        if idx < 0 and path:
+            idx = next(
+                (i for i, it in enumerate(self._queue) if str(it.original_path) == path),
+                -1,
+            )
+        if idx < 0:
+            logger.info("show_item: %s is not in the queue", path or item_id)
+            return False
+
+        # _jump_to starts a video itself (via _load_texture_for_slot).
+        self._jump_to(idx)
+        logger.info("show_item: jumped to %s", self._queue[idx].original_path.name)
+        return True
+
+    def _jump_to(self, idx: int) -> None:
+        """Hard-cut to ``self._queue[idx]`` (no transition — the user asked).
+
+        Stops a playing video, lifts any pause, loads the target straight
+        into the active slot and restarts the preload for its successor.
+        """
         # If a video is playing, stop it first.
         if self._video_state != _VIDEO_IDLE:
-            logger.info("prev_item: stopping video to go back")
+            logger.info("jump: stopping video")
             self._video_stop()
 
         self._paused = False
 
-        prev_idx = (self._current_idx - 1) % len(self._queue)
-        prev = self._queue[prev_idx]
+        target = self._queue[idx]
 
         # Unload both slots — we're doing a hard jump.
         for slot in (0, 1):
@@ -130,16 +164,16 @@ class SlideshowSchedulerMixin(BaseEngineState):
             self._tex[slot] = None
             self._tex_item[slot] = None
 
-        self._current_idx = prev_idx
+        self._current_idx = idx
         self._item_start_time = time.monotonic()
         self._transition_stall_logged = False
 
-        # Load the previous item directly into the active slot.
-        if prev.media_type == MediaType.VIDEO:
-            self._load_texture_for_slot(self._active, prev)
+        # Load the target directly into the active slot.
+        if target.media_type == MediaType.VIDEO:
+            self._load_texture_for_slot(self._active, target)
         else:
-            self._tex[self._active] = self._load_texture_for_item(prev)
-            self._tex_item[self._active] = prev
+            self._tex[self._active] = self._load_texture_for_item(target)
+            self._tex_item[self._active] = target
 
         # Preload the item that follows the new current position.
         with self._preload_lock:

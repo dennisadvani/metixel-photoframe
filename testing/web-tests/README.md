@@ -31,7 +31,7 @@ Or from VS Code (**Terminal → Run Task**):
 | `settings.spec.js` | Playback + optimisation routes: slideshow/video/display save buttons; slideshow/video/local-sync fields **save → persist → restore**; image + transcode save fire |
 | `sync.spec.js` | Immich fields load; Test Connection reports a result (Sync Now / Fetch Albums are not auto-triggered) |
 | `network.spec.js` | Live network status loads; Wi-Fi country field present (no scan / AP toggle) |
-| `media.spec.js` | Media library loads and the filters are present |
+| `media.spec.js` | Media library loads; filters; delete (with confirm) and cancel; folder browser create/delete; infinite scroll; upload destination; kebab actions — Show now switches the running slideshow, Rotate updates the file on disk and the tile; full-picture hover preview (dwell-open, click-away close, pin, Escape) |
 | `advanced.spec.js` | Split across new routes: **system** page (system info, updates + keyboard sections) and **playback** page (server clock, timezone list, display save+restore) |
 | `security.spec.js` | Web-password login gate (set → gate → wrong/correct → clear) + device-password validation (mismatch/empty rejected). Screen-PIN controls are hidden in the VLC-flavoured UI, so they are not web-tested |
 | `samba.spec.js` | Device-password & SMB share: set a throwaway device password, verify the Samba share is reachable from the workstation with it, then restore the original password and re-verify |

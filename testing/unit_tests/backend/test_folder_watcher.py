@@ -507,3 +507,37 @@ class TestProgressPathHonoursRunDir:
         _write_progress("scanning", 3, 1, "x.jpg")
         data = json.loads((run_dir / "processing_status.json").read_text())
         assert data["phases"]["scanning"]["processed"] == 1
+
+
+class TestResolveCachedPath:
+    """The watch-stage play-path decision delegates to ``image_play_path``
+    for images — the single source of truth shared with the rotate route."""
+
+    def _item(self, tmp_path: Path, width: int, height: int):
+        from metixel.shared.models import MediaItem, MediaType
+
+        path = tmp_path / "p.jpg"
+        return MediaItem(
+            id="abc123",
+            original_path=path,
+            cached_path=path,
+            media_type=MediaType.IMAGE,
+            width=width,
+            height=height,
+        )
+
+    def test_large_image_points_at_the_expected_cache_copy(self, mock_state, tmp_path):
+        mock_state.config.system = {"cache_dir": str(tmp_path / "cache")}
+        watcher = FolderWatcher(mock_state)
+        item = self._item(tmp_path, 4000, 3000)
+
+        resolved = watcher._resolve_cached_path(item)
+
+        assert resolved == tmp_path / "cache" / "images" / "abc123.jpg"
+
+    def test_small_image_plays_the_original(self, mock_state, tmp_path):
+        mock_state.config.system = {"cache_dir": str(tmp_path / "cache")}
+        watcher = FolderWatcher(mock_state)
+        item = self._item(tmp_path, 800, 600)
+
+        assert watcher._resolve_cached_path(item) == item.original_path

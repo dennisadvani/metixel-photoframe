@@ -1063,8 +1063,10 @@ class OptimisationQueue:
         try:
             from PIL import Image
 
+            from metixel.shared.media import displayed_size
+
             with Image.open(path) as img:
-                return img.size
+                return displayed_size(img)
         except Exception:
             return (0, 0)
 

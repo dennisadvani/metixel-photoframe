@@ -836,6 +836,15 @@ class FrontendRenderer:
             self._presentation.next_item()
         elif msg.cmd == "prev":
             self._presentation.prev_item()
+        elif msg.cmd == "show_item":
+            # Catch up first: the playlist is only polled every 3 s, so a
+            # photo rotated or added a moment ago may be missing or stale.
+            self._check_playlist_changed()
+            shown = self._presentation.show_item(
+                str(msg.args.get("id", "")), str(msg.args.get("path", ""))
+            )
+            if not shown:
+                _show_feedback(self._overlay, "Show now", "That item can't be shown right now", 3.0)
         elif msg.cmd == "pause":
             self._presentation.pause()
             _show_feedback(self._overlay, "Control", "Slideshow paused", 3.0)

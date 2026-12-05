@@ -12,9 +12,12 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from flask import Blueprint, Response, current_app, jsonify, request, send_from_directory
 
@@ -23,11 +26,13 @@ from metixel.backend.web.media_service import (
     clear_cache,
     convert_heic,
     delete_source_file,
+    find_playlist_item,
     has_free_space,
     lookup_thumbnail,
     probe_image,
     probe_video,
     relative_to_any,
+    render_preview_bytes,
     resolve_cache_dir,
     resolve_library_file,
     resolve_upload_dir,
@@ -48,6 +53,11 @@ from metixel.shared.paths import resolve_install_path
 logger = logging.getLogger(__name__)
 
 media_bp = Blueprint("media", __name__)
+
+_rotate_lock = threading.Lock()
+#: How long a replaced cached image is kept: the frontend re-reads the
+#: playlist every 3 s and may still be loading the old copy.
+_STALE_CACHE_GRACE_S = 30.0
 
 #: Video first/last frame caches live in ``<cache_dir>/videos/`` and are named
 #: ``<content_hash>.<N>.frame.jpg`` (see ``processing/frames.py``).  Only
@@ -115,20 +125,38 @@ def _immich_sync_dir(config: Any) -> Path | None:
         return None
 
 
-def _is_synced(path: Path, sync_dir: Path | None) -> bool:
-    """True when ``path`` lives under the Immich sync folder.
-
-    Synced files are owned by the Immich syncer — deleting one locally is
-    pointless (the next sync restores it), so the UI hides Delete for them
-    and the delete endpoint refuses them.
-    """
-    if sync_dir is None:
-        return False
+def _google_photos_sync_dir(config: Any) -> Path | None:
+    """Resolved Google Photos sync folder, or ``None`` when not configured."""
+    cfg = config.sync.get("google_photos") or {}
+    sync_dir = cfg.get("sync_dir") or "media/sync/google_photos/"
     try:
-        path.resolve().relative_to(sync_dir)
-        return True
-    except (OSError, ValueError):
+        return resolve_install_path(sync_dir).resolve()
+    except OSError:
+        return None
+
+
+def _synced_dirs(config: Any) -> list[Path]:
+    """Every folder a syncer owns (Immich, Google Photos)."""
+    return [d for d in (_immich_sync_dir(config), _google_photos_sync_dir(config)) if d is not None]
+
+
+def _is_synced(path: Path, sync_dirs: Path | None | Iterable[Path]) -> bool:
+    """True when ``path`` lives under one of the syncers' folders.
+
+    Synced files are owned by their syncer — deleting one locally is pointless
+    (the next sync restores it), so the UI hides Delete for them and the
+    delete endpoint refuses them.
+    """
+    if sync_dirs is None:
         return False
+    candidates = [sync_dirs] if isinstance(sync_dirs, Path) else list(sync_dirs)
+    for sync_dir in candidates:
+        try:
+            path.resolve().relative_to(sync_dir)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 @media_bp.route("/thumbnail/<path:filename>")
@@ -272,7 +300,7 @@ def list_media():
 
     # ── Slice the requested page ─────────────────────────────────────
     page_paths = filtered_paths[offset : offset + limit]
-    sync_dir = _immich_sync_dir(config)
+    sync_dirs = _synced_dirs(config)
 
     items = []
     #: Page entries that vanished before they could be serialised — subtracted
@@ -289,7 +317,8 @@ def list_media():
         # exists.  `stat()` also gives us the size, so it is done once here
         # and never re-attempted below.
         try:
-            size_bytes = entry.stat().st_size
+            st = entry.stat()
+            size_bytes = st.st_size
         except OSError:
             # Gone (or unreadable) between scan and serialise.  Skip it — and
             # note the count must shrink too, or `has_more` pagination lies.
@@ -320,8 +349,12 @@ def list_media():
                 "size_kb": round(size_bytes / 1024, 1),
                 "media_type": "video" if is_video else "image",
                 "thumbnail_url": thumbnail_url,
-                "synced": _is_synced(entry, sync_dir),
+                "synced": _is_synced(entry, sync_dirs),
             }
+            if not is_video:
+                # Full-picture popup.  ``v`` (the mtime) busts the browser
+                # cache after a rotate rewrites the file.
+                item_data["preview_url"] = _preview_url(folder, rel_path, st.st_mtime_ns)
 
             # Attach transcode queue status for videos
             if is_video and video_status:
@@ -352,7 +385,7 @@ def list_media():
                     "size_kb": round(size_bytes / 1024, 1),
                     "media_type": "video" if is_video else "image",
                     "thumbnail_url": None,
-                    "synced": _is_synced(entry, sync_dir),
+                    "synced": _is_synced(entry, sync_dirs),
                 }
             )
 
@@ -531,11 +564,14 @@ def delete_library_media():
         logger.warning("Refusing to delete unknown library file: %s / %s", folder, rel_path)
         return jsonify_error("File not found in the media library", 404)
 
-    if _is_synced(target, _immich_sync_dir(state.config)):
+    if _is_synced(target, _synced_dirs(state.config)):
         return jsonify_error(
-            "This file is managed by Immich sync and cannot be deleted here",
+            "This file is managed by a sync source and cannot be deleted here",
             403,
-            hint="Remove it from the synced album in Immich instead",
+            hint=(
+                "Remove it from the synced Immich album, or from the picked "
+                "Google Photos selection, instead"
+            ),
         )
 
     try:
@@ -546,6 +582,235 @@ def delete_library_media():
 
     logger.info("[MEDIA] Deleted library file: %s", target)
     return jsonify({"status": "ok", "deleted": deleted, "name": target.name})
+
+
+def _preview_url(folder: str, rel_path: str, version: int) -> str:
+    """URL of the full-picture preview for a library image."""
+    return "/api/media/preview?" + urlencode({"folder": folder, "path": rel_path, "v": version})
+
+
+def _library_target(data: Any) -> tuple[Path | None, Any]:
+    """Resolve a ``{folder, path}`` body to a library file.
+
+    Returns ``(path, None)`` on success or ``(None, error_response)``.
+    """
+    state = current_app.config["METIXEL_STATE"]
+    folder = str(data.get("folder") or "").strip()
+    rel_path = str(data.get("path") or "").strip()
+    if not rel_path:
+        return None, jsonify_error(
+            "Missing 'path'",
+            400,
+            hint='Send {"folder": "<watch folder>", "path": "sub/photo.jpg"}',
+        )
+    from metixel.shared.config import resolve_watch_paths
+
+    target = resolve_library_file(folder, rel_path, resolve_watch_paths(state.config))
+    if target is None:
+        return None, jsonify_error("File not found in the media library", 404)
+    return target, None
+
+
+@media_bp.route("/preview", methods=["GET"])
+def preview_library_media():
+    """Serve an upright, screen-sized JPEG of one library image.
+
+    Query: ``folder`` and ``path`` exactly as ``/api/media/list`` publishes
+    them (``v`` is a cache-buster and ignored).  Used by the web UI's
+    full-picture popup.  The optimiser's cached screen-sized copy is served
+    when it exists; otherwise the preview is rendered on the fly.
+    """
+    target, error = _library_target(request.args)
+    if error is not None:
+        return error
+    assert target is not None
+    if target.suffix.lower() not in IMAGE_EXTENSIONS:
+        return jsonify_error("Previews are only available for images", 400)
+
+    state = current_app.config["METIXEL_STATE"]
+    response: Response
+    try:
+        cached = _resolve_cache_dir(state) / "images" / f"{content_hash(target)}.jpg"
+    except OSError:
+        return jsonify_error("File not found in the media library", 404)
+    if cached.is_file():
+        response = send_from_directory(str(cached.parent), cached.name, mimetype="image/jpeg")
+    else:
+        data = render_preview_bytes(target)
+        if data is None:
+            return jsonify_error("Could not read this image", 422)
+        response = Response(data, mimetype="image/jpeg")
+    # The URL carries the file's mtime, so a rotate gets a fresh URL.
+    response.headers["Cache-Control"] = "private, max-age=86400"
+    return response
+
+
+@media_bp.route("/show", methods=["POST"])
+def show_library_media():
+    """Jump the slideshow to one library item right now.
+
+    Body: ``{"folder": ..., "path": ...}`` as ``/api/media/list`` publishes
+    them.  The item must already be in the slideshow playlist — a file that
+    is still being processed (or a video while playback is off) answers 409.
+    The slideshow then carries on from that item.
+    """
+    target, error = _library_target(get_body())
+    if error is not None:
+        return error
+    assert target is not None
+
+    state = current_app.config["METIXEL_STATE"]
+    item = find_playlist_item(state, target)
+    if item is None:
+        # Identical files share one entry, listed under whichever came first.
+        try:
+            file_id = content_hash(target)
+        except OSError:
+            file_id = ""
+        item = next((i for i in state.get_playlist() if i.id == file_id), None)
+    if item is None:
+        entry = state.journal.get(target) or {}
+        if entry.get("state") in ("failed", "skipped"):
+            return jsonify_error(
+                "Metixel couldn't process this file, so it isn't in the slideshow",
+                409,
+                hint=entry.get("reason") or "See Background Processing on the Dashboard",
+            )
+        return jsonify_error(
+            "This item isn't in the slideshow yet — it may still be processing",
+            409,
+            hint="Try again in a minute; videos also need video playback turned on",
+        )
+
+    ipc = current_app.config.get("METIXEL_IPC")
+    if ipc is None:
+        return jsonify_error("The display is not connected", 503)
+    from metixel.shared.ipc import ControlMessage
+
+    ipc.send(ControlMessage(cmd="show_item", args={"id": item.id, "path": str(item.original_path)}))
+    logger.info("[MEDIA] Show now: %s", target)
+    return jsonify({"status": "ok", "name": target.name})
+
+
+@media_bp.route("/rotate", methods=["POST"])
+def rotate_library_media():
+    """Rotate one library image 90° on disk.
+
+    Body: ``{"folder": ..., "path": ..., "direction": "cw" | "ccw"}``.
+
+    JPEGs are rotated losslessly via their EXIF orientation; PNG/BMP/GIF/WebP
+    have their pixels rotated.  Synced files may be rotated too — the
+    syncers only ever check whether a file exists, so the change sticks.
+
+    The rotated image is prepared before answering and then swapped into the
+    playlist in one step, so it is never missing from the slideshow and Show
+    now works immediately.  If preparing fails, the old entry stays and the
+    folder watcher picks the changed file up on its next scan.
+
+    Returns ``{"status": "ok", "ready", "thumbnail_url", "preview_url",
+    "width", "height"}``; ``ready`` is false when it waits for that scan.
+    """
+    data = get_body()
+    direction = str(data.get("direction") or "").strip().lower()
+    if direction not in ("cw", "ccw"):
+        return jsonify_error(
+            "'direction' must be 'cw' or 'ccw'",
+            400,
+            hint='Send {"folder": ..., "path": ..., "direction": "cw"}',
+        )
+    target, error = _library_target(data)
+    if error is not None:
+        return error
+    assert target is not None
+    if target.suffix.lower() not in IMAGE_EXTENSIONS:
+        return jsonify_error("Only images can be rotated", 400)
+
+    # One at a time: two turns of the same file must not interleave, and
+    # decodes must not stack up on a small Pi.
+    with _rotate_lock:
+        return _rotate_and_swap(target, clockwise=direction == "cw")
+
+
+def _rotate_and_swap(target: Path, *, clockwise: bool) -> Any:
+    """Body of the rotate route; the caller holds ``_rotate_lock``."""
+    from metixel.backend.processing.reprocess import prepare_image
+    from metixel.backend.processing.rotate import RotateError, rotate_image_file
+    from metixel.backend.processing.thumbnail import generate_image_thumbnail
+    from metixel.backend.web.media_service import invalidate_file_list_cache
+
+    state = current_app.config["METIXEL_STATE"]
+    cache_dir = _resolve_cache_dir(state)
+    try:
+        old_hash = content_hash(target)
+    except OSError:
+        return jsonify_error("File not found in the media library", 404)
+
+    try:
+        rotate_image_file(target, clockwise=clockwise)
+    except RotateError as exc:
+        return jsonify_error(str(exc), 415)
+    except PermissionError:
+        logger.warning("No permission to rotate %s", target, exc_info=True)
+        # Not 403: the web UI treats 401/403 as "log in again".
+        return jsonify_error("Metixel is not allowed to modify this file", 500)
+    except OSError:
+        logger.warning("Could not rotate %s", target, exc_info=True)
+        return jsonify_error("Could not rotate this image", 500)
+
+    st = target.stat()
+    old_item = find_playlist_item(state, target)
+    item = prepare_image(state.config, target, old_item.source if old_item else "local")
+    if item is not None:
+        # Record the new fingerprint so the watcher doesn't redo this.  On
+        # failure the journal is left alone, so the watcher sees a change.
+        state.journal.mark_pending(target, (st.st_mtime_ns, st.st_size))
+        state.swap_playlist_item(old_item.original_path if old_item else target, item)
+        state.journal.mark_ready(target)
+        _drop_cache_later(state, cache_dir / "images" / f"{old_hash}.jpg", old_hash)
+    invalidate_file_list_cache()
+
+    thumb = item.thumbnail_path if item else generate_image_thumbnail(target, cache_dir)
+    from metixel.shared.config import resolve_watch_paths
+
+    watch_paths = resolve_watch_paths(state.config)
+    w, h = _probe_image(target)
+    logger.info(
+        "[MEDIA] Rotated %s %s (ready=%s)", "cw" if clockwise else "ccw", target, item is not None
+    )
+    return jsonify(
+        {
+            "status": "ok",
+            "ready": item is not None,
+            "name": target.name,
+            "thumbnail_url": f"/api/media/thumbnail/{thumb.name}" if thumb else None,
+            "preview_url": _preview_url(
+                _watch_folder_name(target, watch_paths),
+                _relative_to_any(target, watch_paths),
+                target.stat().st_mtime_ns,
+            ),
+            "width": w,
+            "height": h,
+        }
+    )
+
+
+def _drop_cache_if_unused(state: Any, cached: Path, media_id: str) -> None:
+    """Delete a replaced cached image unless something plays it again."""
+    # The cache is keyed by content: a duplicate file, or turning the photo
+    # back, brings the same id back into the playlist.
+    with _rotate_lock:
+        if any(item.id == media_id for item in state.get_playlist()):
+            return
+        try:
+            cached.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Could not drop stale cached image %s", cached, exc_info=True)
+
+
+def _drop_cache_later(state: Any, cached: Path, media_id: str) -> None:
+    timer = threading.Timer(_STALE_CACHE_GRACE_S, _drop_cache_if_unused, (state, cached, media_id))
+    timer.daemon = True
+    timer.start()
 
 
 @media_bp.route("/cache/clear", methods=["POST"])

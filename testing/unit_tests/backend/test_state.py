@@ -249,3 +249,74 @@ class TestStateManagerConfigEdgeCases:
         assert sm.config.display["height"] == 600
         # Missing keys filled from defaults
         assert sm.config.slideshow["shuffle"] is True
+
+
+class TestSwapPlaylistItem:
+    """``swap_playlist_item`` — the rotate route's in-place playlist replace."""
+
+    @staticmethod
+    def _state(tmp_path: Path):
+        from metixel.backend.state import StateManager
+
+        return StateManager(tmp_path / "config.json", run_dir=tmp_path / "run")
+
+    @staticmethod
+    def _item(item_id: str, path: Path) -> MediaItem:
+        return MediaItem(
+            id=item_id,
+            original_path=path,
+            cached_path=path,
+            media_type=MediaType.IMAGE,
+        )
+
+    def test_replaces_in_place_keeping_position(self, tmp_path: Path) -> None:
+        sm = self._state(tmp_path)
+        photo = Path("/m/photo.jpg")
+        sm.add_playlist_items(
+            [
+                self._item("a", Path("/m/a.jpg")),
+                self._item("old", photo),
+                self._item("b", Path("/m/b.jpg")),
+            ]
+        )
+
+        sm.swap_playlist_item(photo, self._item("new", photo))
+
+        assert [i.id for i in sm.get_playlist()] == ["a", "new", "b"]
+
+    def test_appends_when_the_path_had_no_entry(self, tmp_path: Path) -> None:
+        sm = self._state(tmp_path)
+        photo = Path("/m/photo.jpg")
+        sm.add_playlist_items([self._item("a", Path("/m/a.jpg"))])
+
+        sm.swap_playlist_item(photo, self._item("new", photo))
+
+        assert [i.id for i in sm.get_playlist()] == ["a", "new"]
+
+    def test_dedupes_when_the_new_id_already_plays_elsewhere(self, tmp_path: Path) -> None:
+        """Turning a photo back can restore an id another copy still plays:
+        the playlist must not gain a duplicate entry."""
+        sm = self._state(tmp_path)
+        photo = Path("/m/photo.jpg")
+        sm.add_playlist_items([self._item("dup", Path("/m/twin.jpg")), self._item("old", photo)])
+
+        sm.swap_playlist_item(photo, self._item("dup", photo))
+
+        assert [i.id for i in sm.get_playlist()] == ["dup"]
+
+    def test_writes_the_playlist_file_exactly_once(self, tmp_path: Path, monkeypatch) -> None:
+        """The frontend must never observe the photo missing mid-swap."""
+        sm = self._state(tmp_path)
+        photo = Path("/m/photo.jpg")
+        sm.add_playlist_items([self._item("old", photo)])
+        writes: list[int] = []
+        original = sm._write_playlist_file
+
+        def spy() -> None:
+            writes.append(1)
+            original()
+
+        monkeypatch.setattr(sm, "_write_playlist_file", spy)
+        sm.swap_playlist_item(photo, self._item("new", photo))
+
+        assert len(writes) == 1
