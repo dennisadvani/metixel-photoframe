@@ -44,6 +44,7 @@ scripts/run_functional_tests.sh <pi-host> [<pi-user>] [--wifi-only]
 | `test_wifi.py` | WiFi scan/connect/forget + network state-machine transitions that drive the welcome/no-network/connected messages (ordered sequence) |
 | `test_ap.py` | AP start broadcasts (hostapd active, wlan0 master, `192.168.42.1`), stop cleans up |
 | `test_media.py` | Core experience: a media file dropped into a watch folder is scanned, processed, and appears in the playlist; the slideshow advances on a `next` command |
+| `test_rotate_show.py` | Per-image actions end to end: rotate updates the file on disk and the playlist carries the new dimensions; "Show now" switches the running slideshow; the full-picture preview endpoint serves a real JPEG |
 | `test_config.py` | Config save → persists to disk atomically → survives a backend restart (settings stick) |
 | `test_captive_portal.py` | Captive-portal PIN validation: 4-digit requirement, wrong-PIN rejection, lockout after 3 attempts (skips when no AP/PIN active) |
 | `test_immich.py` | Immich sync: server connection + API key auth, the two configured test albums exist, and a sync cycle downloads them locally (skips without `.env` credentials) |
@@ -75,7 +76,7 @@ The Playwright suite runs from the workstation against a live frame (see
 | `settings.spec.js` | Playback/optimisation save buttons; fields save → persist → restore |
 | `sync.spec.js` | Immich fields load; Test Connection reports a result |
 | `network.spec.js` | Live network status; Wi-Fi country field |
-| `media.spec.js` | Media library loads; filters present |
+| `media.spec.js` | Media library loads; filters; delete with confirmation; folder browser; infinite scroll; kebab actions (Show now switches the slideshow, Rotate updates file + tile); full-picture hover preview (open/pin/Escape) |
 | `advanced.spec.js` | System info, updates, keyboard, clock/timezone, display save + restore |
 | `security.spec.js` | Web-password login gate + device-password validation |
 | `samba.spec.js` | Device password + SMB share reachable (Windows host only) |
