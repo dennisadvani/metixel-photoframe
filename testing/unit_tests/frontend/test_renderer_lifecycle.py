@@ -163,3 +163,29 @@ class TestShowItemRefreshesPlaylist:
         )
         assert engine._queue[engine._current_idx].id == "b-new"
         assert "b-old" not in [i.id for i in engine._queue]
+
+
+class TestShowItemFailureFeedback:
+    def test_tells_the_user_when_the_item_cannot_be_shown(self, renderer, monkeypatch) -> None:
+        """A show for an item that is not in the (refreshed) queue must
+        surface on-screen feedback instead of failing silently."""
+        import metixel.frontend.renderer as renderer_mod
+        from metixel.shared.ipc import ControlMessage
+
+        engine = mock.MagicMock()
+        engine.show_item.return_value = False
+        renderer._presentation = engine
+
+        feedback: list[tuple[str, str, float]] = []
+        monkeypatch.setattr(
+            renderer_mod,
+            "_show_feedback",
+            lambda overlay, title, body, duration: feedback.append((title, body, duration)),
+        )
+
+        renderer._handle_control_message(
+            ControlMessage(cmd="show_item", args={"id": "gone", "path": "/gone.jpg"})
+        )
+
+        assert feedback == [("Show now", "That item can't be shown right now", 3.0)]
+        engine.show_item.assert_called_once_with("gone", "/gone.jpg")

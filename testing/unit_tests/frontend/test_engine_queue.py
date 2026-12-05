@@ -591,3 +591,7 @@ class TestShowItem:
         engine.prev_item()
         assert engine._current_idx == 2
         assert engine._tex_item[engine._active] is c
+
+    def test_empty_queue_returns_false(self, engine):
+        """Nothing is playing yet — there is nothing to jump to."""
+        assert engine.show_item("nope", "/nowhere.jpg") is False

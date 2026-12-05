@@ -919,3 +919,109 @@ class TestRotateShowPreview:
         assert (
             client.get("/api/media/preview?folder=my_media&path=../config.json").status_code == 404
         )
+
+    # -- error paths -----------------------------------------------------------
+
+    def test_rotate_refuses_animated_gif(self, client, tmp_path, monkeypatch):
+        """Animated formats cannot be rotated in place — 415, source untouched."""
+        from PIL import Image
+
+        root = self._library(tmp_path, monkeypatch)
+        frames = [Image.new("RGB", (10, 10), c) for c in ("red", "blue")]
+        frames[0].save(
+            root / "anim.gif", save_all=True, append_images=frames[1:], duration=100, loop=0
+        )
+
+        resp = client.post(
+            "/api/media/rotate",
+            json={"folder": "my_media", "path": "anim.gif", "direction": "cw"},
+        )
+        assert resp.status_code == 415
+        assert "Animated" in resp.get_json()["error"]
+
+    def test_rotate_permission_error_maps_to_500(self, client, tmp_path, monkeypatch):
+        import metixel.backend.processing.rotate as rotate_mod
+
+        self._library(tmp_path, monkeypatch)
+
+        def refuse(path, *, clockwise):
+            raise PermissionError("read-only filesystem")
+
+        monkeypatch.setattr(rotate_mod, "rotate_image_file", refuse)
+        resp = self._rotate(client)
+        assert resp.status_code == 500
+        assert "not allowed to modify" in resp.get_json()["error"]
+
+    def test_rotate_oserror_maps_to_500(self, client, tmp_path, monkeypatch):
+        import metixel.backend.processing.rotate as rotate_mod
+
+        self._library(tmp_path, monkeypatch)
+
+        def refuse(path, *, clockwise):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(rotate_mod, "rotate_image_file", refuse)
+        resp = self._rotate(client)
+        assert resp.status_code == 500
+        assert "Could not rotate" in resp.get_json()["error"]
+
+    def test_rotate_when_file_vanished_is_404(self, client, tmp_path, monkeypatch):
+        """The file resolved a moment ago but is gone now (watcher/delete race)."""
+        import metixel.backend.web.routes.media as media_mod
+
+        self._library(tmp_path, monkeypatch)
+
+        def vanished(path):
+            raise OSError("no such file")
+
+        monkeypatch.setattr(media_mod, "content_hash", vanished)
+        resp = self._rotate(client)
+        assert resp.status_code == 404
+        assert "not found" in resp.get_json()["error"]
+
+    def test_rotate_preview_url_version_follows_the_new_mtime(self, client, tmp_path, monkeypatch):
+        """A rotate must hand the UI a fresh preview URL (the `v` cache-buster)."""
+        self._library(tmp_path, monkeypatch)
+        before = next(
+            i["preview_url"]
+            for i in client.get("/api/media/list").get_json()["items"]
+            if i["name"] == "photo.jpg"
+        )
+        assert self._rotate(client).status_code == 200
+        after = next(
+            i["preview_url"]
+            for i in client.get("/api/media/list").get_json()["items"]
+            if i["name"] == "photo.jpg"
+        )
+        assert before != after
+
+    def test_show_requires_path(self, client, tmp_path, monkeypatch):
+        self._library(tmp_path, monkeypatch)
+        resp = client.post("/api/media/show", json={"folder": "my_media"})
+        assert resp.status_code == 400
+
+    def test_show_without_display_is_503(self, client, app, mock_state, tmp_path, monkeypatch):
+        """Frontend not connected: the jump cannot happen, say so (not a 409)."""
+        root = self._library(tmp_path, monkeypatch)
+        self._playlist_item(mock_state, root / "photo.jpg")
+        app.config["METIXEL_IPC"] = None
+
+        resp = client.post("/api/media/show", json={"folder": "my_media", "path": "photo.jpg"})
+        assert resp.status_code == 503
+        assert "not connected" in resp.get_json()["error"]
+
+    def test_show_skipped_file_says_so(self, client, mock_state, tmp_path, monkeypatch):
+        root = self._library(tmp_path, monkeypatch)
+        mock_state.journal.mark_skipped((root / "photo.jpg").resolve(), "unsupported codec")
+        resp = client.post("/api/media/show", json={"folder": "my_media", "path": "photo.jpg"})
+        assert resp.status_code == 409
+        assert "couldn't process" in resp.get_json()["error"]
+
+    def test_preview_undecodable_image_is_422(self, client, tmp_path, monkeypatch):
+        """A file the library lists but nobody can decode: 422, not a crash."""
+        root = self._library(tmp_path, monkeypatch)
+        (root / "broken.jpg").write_bytes(b"this is not a jpeg")
+
+        resp = client.get("/api/media/preview?folder=my_media&path=broken.jpg")
+        assert resp.status_code == 422
+        assert "Could not read" in resp.get_json()["error"]

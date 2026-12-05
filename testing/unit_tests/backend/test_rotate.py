@@ -320,3 +320,27 @@ class TestStaleThumbnail:
         old = thumb.read_bytes()
         generate_image_thumbnail(path, tmp_path / "cache")
         assert thumb.read_bytes() == old
+
+
+def test_worker_result_exif_drops_the_orientation_tag(tmp_path):
+    """The worker's cached copy is upright, so the EXIF dict it reports must
+    not carry the orientation tag — a consumer applying it would turn the
+    photo a second time."""
+    import argparse
+
+    from metixel.backend.processing.worker import _process
+
+    path = _jpeg(tmp_path / "p.jpg", orientation=6, extra_exif=True)
+    args = argparse.Namespace(
+        source=path,
+        cache=tmp_path / "c.jpg",
+        thumb=tmp_path / "t.jpg",
+        screen=(1920, 1080),
+    )
+
+    result = _process(args)
+
+    assert result["status"] == "ok"
+    assert (result["width"], result["height"]) == (4, 6)  # displayed, upright
+    assert "Orientation" not in result["exif"]
+    assert result["exif"].get("Make") == "Camera Maker"  # other tags survive
