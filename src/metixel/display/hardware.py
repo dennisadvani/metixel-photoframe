@@ -599,6 +599,10 @@ class DisplayPower:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    #: sysfs class holding panel backlights (DSI/DPI panels such as the
+    #: Raspberry Pi Touch Display 2).  Overridable in tests.
+    _BACKLIGHT_ROOT = "/sys/class/backlight"
+
     @classmethod
     def _backlight(cls, on: bool) -> bool:
         """Toggle panel backlights (DSI/DPI). ``bl_power``: 0 = on, 4 = off.
@@ -606,7 +610,15 @@ class DisplayPower:
         Returns False when no backlight device exists (e.g. HDMI-only), so
         the remaining tiers run unchanged.
         """
-        nodes = glob.glob("/sys/class/backlight/*/bl_power")
+        try:
+            names = sorted(os.listdir(cls._BACKLIGHT_ROOT))
+        except OSError:
+            return False
+        nodes = [
+            os.path.join(cls._BACKLIGHT_ROOT, name, "bl_power")
+            for name in names
+            if os.path.isfile(os.path.join(cls._BACKLIGHT_ROOT, name, "bl_power"))
+        ]
         if not nodes:
             return False
         value = "0" if on else "4"
