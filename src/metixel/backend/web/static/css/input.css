@@ -257,14 +257,6 @@
   font-size: 1.1em;
 }
 
-/* Media tile "⋮" actions-menu button.
- * 1.125rem = 18px gives whole-pixel geometry (12px ink, 4px margins)
- * inside the 1.75rem button, so the dots stay pixel-perfectly centred
- * at any integer device-pixel ratio. */
-.media-menu-btn .material-symbols-outlined {
-  font-size: 1.125rem;
-}
-
 /* Media tile dropdown menu item icons — 16px */
 .media-menu-item .material-symbols-outlined {
   font-size: 1rem;

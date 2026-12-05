@@ -1273,9 +1273,21 @@ button:focus-visible {
     transition: background 0.15s ease, color 0.15s ease;
 }
 
-/* The "⋮" icon font-size lives in the UNLAYERED block in input.css (see
-   note there) — a layered rule here would lose to Google Fonts' unlayered
-   `.material-symbols-outlined { font-size: 24px }`. */
+/* "⋮" kebab indicator — three CSS dots, NOT a Material glyph.
+ * The more_vert glyph is only ~3px of ink at icon size, and font
+ * rasterisation places that odd-width ink ±0.5px depending on the
+ * button's subpixel position — a visible off-centre bias. CSS dots are
+ * symmetric about their box at any size/zoom/DPR/phase.
+ * 4px dots (even) inside the 26px content box give whole-pixel margins
+ * ((26-4)/2 = 11), so nothing snaps half a pixel. 6px pitch / 16px column
+ * matches the more_vert glyph's own proportions at 24px. */
+.media-menu-dots {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 -6px 0 currentColor, 0 6px 0 currentColor;
+}
 
 .media-menu-btn:hover,
 .media-menu-btn:focus-visible,

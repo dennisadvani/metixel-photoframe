@@ -303,7 +303,7 @@ import {
             var menuHtml = '<div class="media-menu">'
                 + '<button type="button" class="media-menu-btn" aria-label="More actions for '
                 + escapeHtml(item.name) + '" aria-haspopup="menu" aria-expanded="false" title="More actions">'
-                + '<span class="material-symbols-outlined">more_vert</span></button>'
+                + '<span class="media-menu-dots" aria-hidden="true"></span></button>'
                 + '<div class="media-menu-dropdown" role="menu">' + menuItems + '</div></div>';
 
             var div = document.createElement("div");
