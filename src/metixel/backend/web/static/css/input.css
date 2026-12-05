@@ -223,3 +223,49 @@
     color: #e2e4ed;
   }
 }
+
+/* ── Material icon sizing — MUST stay OUTSIDE any @layer ────────────────
+ * Google Fonts serves `.material-symbols-outlined { font-size: 24px }`
+ * UNLAYERED (the <link> in index.html), and in the cascade unlayered
+ * author styles beat layered ones. Every layered rule that sizes an icon
+ * — custom.css (imported inside @layer components) or a Tailwind text-*
+ * utility — silently loses, and the icon renders at 24px instead.
+ *
+ * These overrides live outside any layer so they compete on equal terms
+ * with Google's sheet; dashboard.css is loaded after it, so equal or
+ * higher specificity wins on order. Keep every icon font-size HERE, not
+ * in custom.css. (Inline style="font-size:…" in templates/JS is immune
+ * and needs no entry here.) */
+
+/* Nav drawer icons — 20px */
+.nav-drawer nav a .nav-icon {
+  font-size: 1.25rem;
+}
+
+/* Header burger + drawer close: font-size on the BUTTON never reaches the
+ * icon (Google's rule matches the span directly), so size the span. */
+.header-burger .material-symbols-outlined {
+  font-size: 1.25rem;
+}
+
+.nav-drawer-close .material-symbols-outlined {
+  font-size: 1.5rem;
+}
+
+/* SMB share chevron — scales with surrounding text */
+.media-smb .smb-chevron {
+  font-size: 1.1em;
+}
+
+/* Media tile "⋮" actions-menu button.
+ * 1.125rem = 18px gives whole-pixel geometry (12px ink, 4px margins)
+ * inside the 1.75rem button, so the dots stay pixel-perfectly centred
+ * at any integer device-pixel ratio. */
+.media-menu-btn .material-symbols-outlined {
+  font-size: 1.125rem;
+}
+
+/* Media tile dropdown menu item icons — 16px */
+.media-menu-item .material-symbols-outlined {
+  font-size: 1rem;
+}

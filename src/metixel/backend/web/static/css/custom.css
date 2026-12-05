@@ -233,8 +233,9 @@ header {
     box-shadow: 0 2px 6px rgba(139, 26, 43, 0.25);
 }
 
+/* Icon font-size lives in the UNLAYERED block in input.css — a layered
+   rule here would lose to Google Fonts' unlayered `.material-symbols-outlined`. */
 .nav-drawer nav a .nav-icon {
-    font-size: 1.25rem;
     width: 1.5rem;
     text-align: center;
     font-variation-settings: 'FILL' 0, 'wght' 400;
@@ -1012,9 +1013,9 @@ button:focus-visible {
 .media-smb summary:hover {
     color: var(--text);
 }
+/* Icon font-size lives in the UNLAYERED block in input.css (see note there). */
 .media-smb .smb-chevron {
     color: var(--text-muted);
-    font-size: 1.1em;
     transition: transform 0.15s ease;
 }
 .media-smb[open] .smb-chevron {
@@ -1272,9 +1273,9 @@ button:focus-visible {
     transition: background 0.15s ease, color 0.15s ease;
 }
 
-.media-menu-btn .material-symbols-outlined {
-    font-size: 1.1rem;
-}
+/* The "⋮" icon font-size lives in the UNLAYERED block in input.css (see
+   note there) — a layered rule here would lose to Google Fonts' unlayered
+   `.material-symbols-outlined { font-size: 24px }`. */
 
 .media-menu-btn:hover,
 .media-menu-btn:focus-visible,
@@ -1318,9 +1319,7 @@ button:focus-visible {
     white-space: nowrap;
 }
 
-.media-menu-item .material-symbols-outlined {
-    font-size: 1rem;
-}
+/* Icon font-size lives in the UNLAYERED block in input.css (see note there). */
 
 .media-menu-item:hover,
 .media-menu-item:focus-visible {
