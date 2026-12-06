@@ -459,6 +459,9 @@ class TestListMediaSyncedFlag:
         )
 
         assert resp.status_code == 403
+        # The hint must point at the shared album — the Picker-mode wording
+        # ("picked selection") was retired with the OAuth flow.
+        assert "shared album" in json.loads(resp.data)["hint"]
         assert target.exists()
 
 

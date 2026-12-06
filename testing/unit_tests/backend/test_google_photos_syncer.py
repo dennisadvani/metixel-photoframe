@@ -622,3 +622,274 @@ class TestProbeSharedAlbum:
 
         assert result["ok"] is False
         assert "404" in result["error"]
+
+    def test_connection_error_is_reported(self, monkeypatch) -> None:
+        import requests
+
+        import metixel.backend.sync.google_photos as gp
+
+        def _boom(url, **k):
+            raise requests.exceptions.ConnectionError("no route to host")
+
+        monkeypatch.setattr(gp.album, "fetch_album", _boom)
+
+        result = gp.probe_shared_album("https://photos.google.com/share/ABC?key=K")
+
+        assert result["ok"] is False
+        assert "Could not reach Google" in result["error"]
+
+    def test_timeout_is_reported(self, monkeypatch) -> None:
+        import requests
+
+        import metixel.backend.sync.google_photos as gp
+
+        def _boom(url, **k):
+            raise requests.exceptions.Timeout("read timed out")
+
+        monkeypatch.setattr(gp.album, "fetch_album", _boom)
+
+        result = gp.probe_shared_album("https://photos.google.com/share/ABC?key=K")
+
+        assert result["ok"] is False
+        assert "timed out" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# Download retries and disk-space guard
+# ---------------------------------------------------------------------------
+
+
+def _http_error(status: int) -> Exception:
+    """A requests ``HTTPError`` (the retry loop only logs its status code)."""
+    import requests
+
+    return requests.exceptions.HTTPError(f"HTTP {status}")
+
+
+class FlakyDownloadGateway:
+    """Serves every GET by failing *fail_with* times, then returning *final*."""
+
+    def __init__(self, fail_with: list[Exception], final: Any) -> None:
+        self._fail_with = fail_with
+        self._final = final
+        self.attempts = 0
+
+    def get(self, url, *, headers=None, params=None, stream: bool = False, timeout=None):
+        self.attempts += 1
+        if self.attempts <= len(self._fail_with):
+            raise self._fail_with[self.attempts - 1]
+        return self._final
+
+
+class TestDownloadRetries:
+    """``_download_with_retries`` backs off on transient statuses, gives up loudly."""
+
+    @pytest.fixture(autouse=True)
+    def no_sleep(self, monkeypatch):
+        """The 5 s / 10 s backoff delays must not slow the suite down."""
+        import metixel.backend.sync.google_photos as gp
+
+        monkeypatch.setattr(gp.time, "sleep", lambda _s: None)
+
+    def _syncer_with_one_item(self, tmp_path: Path, album_stub, gateway):
+        """A syncer whose album holds one downloadable item, served by *gateway*."""
+        album_stub["items"] = [_item("retry")]
+        return _make_syncer(tmp_path, gateway)
+
+    def test_transient_http_error_is_retried_then_succeeds(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        gateway = FlakyDownloadGateway(
+            [_http_error(500), _http_error(503)],
+            FakeResponse(iter_chunks=(b"bytes",), headers={"Content-Type": "image/jpeg"}),
+        )
+        syncer = self._syncer_with_one_item(tmp_path, album_stub, gateway)
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert result.downloaded == 1
+        assert gateway.attempts == 3  # two failures + the success
+
+    def test_timeout_exhaustion_is_reported(self, tmp_path: Path, album_stub) -> None:
+        import requests
+
+        import metixel.backend.sync.google_photos as gp
+
+        gateway = FlakyDownloadGateway(
+            [requests.exceptions.Timeout("t")] * gp._MAX_RETRIES,
+            FakeResponse(),  # never reached
+        )
+        syncer = self._syncer_with_one_item(tmp_path, album_stub, gateway)
+
+        result = syncer.sync_once()
+
+        assert result.success is False
+        assert any("Timeout downloading" in e for e in result.errors)
+        assert gateway.attempts == gp._MAX_RETRIES
+
+    def test_connection_error_exhaustion_is_reported(self, tmp_path: Path, album_stub) -> None:
+        import requests
+
+        import metixel.backend.sync.google_photos as gp
+
+        gateway = FlakyDownloadGateway(
+            [requests.exceptions.ConnectionError("c")] * gp._MAX_RETRIES,
+            FakeResponse(),  # never reached
+        )
+        syncer = self._syncer_with_one_item(tmp_path, album_stub, gateway)
+
+        result = syncer.sync_once()
+
+        assert result.success is False
+        assert any("Connection failed" in e for e in result.errors)
+        assert gateway.attempts == gp._MAX_RETRIES
+
+
+class FakeDiskUsage:
+    """The ``shutil.disk_usage`` return surface (only ``free`` is read)."""
+
+    def __init__(self, free: int) -> None:
+        self.free = free
+
+
+class TestDiskSpaceGuard:
+    def test_low_free_space_aborts_the_download(
+        self, tmp_path: Path, album_stub, monkeypatch
+    ) -> None:
+        import metixel.backend.sync.google_photos as gp
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        monkeypatch.setattr(
+            gp.shutil,
+            "disk_usage",
+            lambda _p: FakeDiskUsage(free=1024 * 1024),  # 1 MB
+        )
+
+        result = syncer.sync_once()
+
+        assert result.success is False
+        assert any("Insufficient disk space" in e for e in result.errors)
+        assert list(syncer._sync_dir.iterdir()) == []
+
+    def test_unreadable_filesystem_proceeds_anyway(
+        self, tmp_path: Path, album_stub, monkeypatch
+    ) -> None:
+        """A statvfs failure (e.g. a network share) must not block downloads."""
+        import metixel.backend.sync.google_photos as gp
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+
+        def _boom(_p):
+            raise OSError("statvfs not supported")
+
+        monkeypatch.setattr(gp.shutil, "disk_usage", _boom)
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert result.downloaded == 1
+
+
+# ---------------------------------------------------------------------------
+# The background run() loop
+# ---------------------------------------------------------------------------
+
+
+class TestRunLoop:
+    @pytest.fixture
+    def stop_after_first_sleep(self, monkeypatch):
+        """Make ``time.sleep`` flip the stop flag, so run() exits after one cycle."""
+
+        def _install(syncer) -> None:
+            import metixel.backend.sync.google_photos as gp
+
+            def _sleep(_s):
+                syncer._running = False
+
+            monkeypatch.setattr(gp.time, "sleep", _sleep)
+
+        return _install
+
+    def test_disabled_syncer_runs_no_cycles(
+        self, tmp_path: Path, album_stub, stop_after_first_sleep
+    ) -> None:
+        syncer = _make_syncer(tmp_path, FakeHttpGateway(), {"enabled": False})
+        stop_after_first_sleep(syncer)
+
+        syncer.run()  # must return, not raise
+
+        assert album_stub["calls"] == []
+
+    def test_enabled_syncer_runs_one_cycle(
+        self, tmp_path: Path, album_stub, stop_after_first_sleep
+    ) -> None:
+        syncer = _wire(tmp_path, album_stub, [_item("a")], {"enabled": True})
+        stop_after_first_sleep(syncer)
+
+        syncer.run()
+
+        assert len(album_stub["calls"]) == 1
+        assert syncer.get_last_result() is not None
+        assert syncer.get_last_result().downloaded == 1
+
+    def test_an_unreadable_album_does_not_kill_the_loop(
+        self, tmp_path: Path, album_stub, stop_after_first_sleep
+    ) -> None:
+        """A failed cycle is recorded and the loop still exits cleanly."""
+        from metixel.backend.sync.google_photos_album import SharedAlbumError
+
+        syncer = _wire(tmp_path, album_stub, [], {"enabled": True})
+        album_stub["raise"] = SharedAlbumError("Google changed the page")
+        stop_after_first_sleep(syncer)
+
+        syncer.run()  # must not propagate
+
+        result = syncer.get_last_result()
+        assert result is not None
+        assert result.success is False
+        assert "Google changed the page" in result.errors[0]
+
+
+# ---------------------------------------------------------------------------
+# Daemon wiring — the web routes must drive the daemon's syncer instance
+# ---------------------------------------------------------------------------
+
+
+class TestDaemonWiring:
+    def test_daemon_starts_and_exposes_the_shared_syncer(self, tmp_path: Path, monkeypatch) -> None:
+        """``_start_sync_engine`` must expose ``daemon.google_photos_syncer``
+        and run THAT instance — the web routes rely on the identity to share
+        the overlap guard and the cancel flag with the scheduled cycle."""
+        from unittest import mock
+
+        import metixel.backend.daemon as daemon_mod
+        from metixel.backend.sync.google_photos import GooglePhotosSyncer
+        from metixel.shared.config import Config
+
+        config_path = tmp_path / "config.json"
+        Config().save(config_path)
+        monkeypatch.setattr(daemon_mod, "IPCClient", mock.Mock())
+        monkeypatch.setenv("METIXEL_RUN_DIR", str(tmp_path / "run"))
+
+        daemon = daemon_mod.BackendDaemon(config_path)
+
+        # Capture the threads instead of running them.
+        threads: list[mock.Mock] = []
+
+        def _fake_thread(target=None, name=None, daemon=None):  # noqa: ARG001
+            t = mock.Mock()
+            t.target = target
+            t.name = name
+            threads.append(t)
+            return t
+
+        monkeypatch.setattr(daemon_mod.threading, "Thread", _fake_thread)
+
+        daemon._start_sync_engine()
+
+        gp_threads = [t for t in threads if t.name == "google-photos-syncer"]
+        assert len(gp_threads) == 1, "the Google Photos syncer thread was not started"
+        syncer = getattr(daemon, "google_photos_syncer", None)
+        assert isinstance(syncer, GooglePhotosSyncer)
+        assert gp_threads[0].target == syncer.run

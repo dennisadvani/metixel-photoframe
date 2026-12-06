@@ -185,6 +185,8 @@ run_suite "Core-experience tests (media scan, slideshow advance, rotate/show-now
     test_media.py test_rotate_show.py test_config.py || true
 run_suite "Immich sync test" \
     test_immich.py || true
+run_suite "Google Photos sync test" \
+    test_google_photos.py || true
 run_suite "MQTT / Home Assistant test" \
     test_mqtt.py || true
 #: systemd drop-in that puts the RUNNING BACKEND into network test mode.

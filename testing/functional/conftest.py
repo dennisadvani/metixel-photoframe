@@ -245,6 +245,21 @@ def immich_creds() -> dict[str, str]:
 
 
 @pytest.fixture(scope="session")
+def gphotos_creds() -> dict[str, str]:
+    """The Google Photos shared-album links from ``functional/.env``.
+
+    ``url`` is the primary test album; ``url_2`` is optional and enables the
+    strict-sync mirror test (switch albums → the first album's files must be
+    deleted).
+    """
+    env = _load_env()
+    return {
+        "url": env.get("METIXEL_TEST_GPHOTOS_ALBUM_URL", "").strip(),
+        "url_2": env.get("METIXEL_TEST_GPHOTOS_ALBUM_URL_2", "").strip(),
+    }
+
+
+@pytest.fixture(scope="session")
 def sudo_ok() -> bool:
     """Whether passwordless sudo is available on this host."""
     return _sudo_ok()

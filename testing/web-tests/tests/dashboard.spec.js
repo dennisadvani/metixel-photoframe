@@ -42,4 +42,57 @@ test.describe("dashboard", () => {
         await pause.click(); // ...then resume so the frame is left running
         expectNoErrors(errors);
     });
+
+    // The Google Photos sync-status row is stubbed (route installed BEFORE
+    // navigation, since the dashboard polls /api/google-photos/status from
+    // its first paint) so the widget's rendering is deterministic whatever
+    // the frame's real Google Photos state is.
+    test("google photos row shows the last sync result", async ({ page }) => {
+        const errors = collectErrors(page);
+        const now = Date.now() / 1000;
+        await page.route("**/api/google-photos/status", (route) =>
+            route.fulfill({
+                contentType: "application/json",
+                body: JSON.stringify({
+                    status: "ok",
+                    configured: true,
+                    last_sync: {
+                        started_at: now - 12,
+                        finished_at: now,
+                        duration_seconds: 12,
+                        album_title: "Holiday",
+                        album_pages: 1,
+                        total_remote: 42,
+                        downloaded: 42,
+                        skipped: 0,
+                        deleted: 0,
+                        errors: [],
+                        success: true,
+                    },
+                    progress: null,
+                }),
+            })
+        );
+        await goToPage(page, "dashboard");
+        await expect(page.locator("#dash-gphotos-status")).toBeVisible();
+        await expect(page.locator("#dash-gphotos-text")).toContainText("Success");
+        await expect(page.locator("#dash-gphotos-detail")).toContainText("42 in album");
+        expectNoErrors(errors);
+    });
+
+    test("google photos row stays hidden when not in use", async ({ page }) => {
+        await page.route("**/api/google-photos/status", (route) =>
+            route.fulfill({
+                contentType: "application/json",
+                body: JSON.stringify({
+                    status: "never_run",
+                    configured: false,
+                    last_sync: null,
+                    progress: null,
+                }),
+            })
+        );
+        await goToPage(page, "dashboard");
+        await expect(page.locator("#dash-gphotos-status")).toBeHidden();
+    });
 });

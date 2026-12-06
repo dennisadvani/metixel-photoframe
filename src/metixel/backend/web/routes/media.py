@@ -569,8 +569,9 @@ def delete_library_media():
             "This file is managed by a sync source and cannot be deleted here",
             403,
             hint=(
-                "Remove it from the synced Immich album, or from the picked "
-                "Google Photos selection, instead"
+                "Remove it from the synced Immich album, or from the Google "
+                "Photos shared album itself — strict sync removes it from the "
+                "frame on the next cycle"
             ),
         )
 
