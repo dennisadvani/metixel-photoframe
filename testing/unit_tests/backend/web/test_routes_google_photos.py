@@ -22,6 +22,7 @@ def fake_syncer():
     syncer = mock.MagicMock()
     syncer.is_configured.return_value = True
     syncer.get_last_result.return_value = None
+    syncer.is_syncing = False
     return syncer
 
 
@@ -172,6 +173,55 @@ class TestTestConnection:
         body = json.loads(resp.data)
         assert body["ok"] is False
         assert "404" in body["error"]
+
+
+# ---------------------------------------------------------------------------
+# POST /api/google-photos/remove-album
+# ---------------------------------------------------------------------------
+
+
+class TestRemoveAlbum:
+    def test_clears_url_and_deletes_photos(self, client, mock_state, tmp_path) -> None:
+        sync_dir = tmp_path / "gphotos"
+        sync_dir.mkdir()
+        (sync_dir / "photo.jpg").write_bytes(b"X")
+        (sync_dir / "video.mp4").write_bytes(b"Y")
+        mock_state.update_config(
+            "sync",
+            {
+                "google_photos": {
+                    "shared_album_url": "https://photos.app.goo.gl/abc",
+                    "sync_dir": str(sync_dir),
+                }
+            },
+        )
+
+        resp = client.post("/api/google-photos/remove-album", json={})
+
+        assert resp.status_code == 200
+        data = json.loads(resp.data)
+        assert data["status"] == "ok"
+        assert data["deleted_files"] == 2
+        # Photos gone, folder itself kept, URL cleared
+        assert list(sync_dir.iterdir()) == []
+        assert sync_dir.is_dir()
+        assert mock_state.config.sync["google_photos"]["shared_album_url"] == ""
+
+    def test_cancels_a_running_sync_first(self, client, fake_syncer) -> None:
+        fake_syncer.is_syncing = True
+
+        resp = client.post("/api/google-photos/remove-album", json={})
+
+        assert resp.status_code == 200
+        fake_syncer.cancel.assert_called_once()
+
+    def test_missing_folder_is_not_an_error(self, client, mock_state, tmp_path) -> None:
+        mock_state.update_config("sync", {"google_photos": {"sync_dir": str(tmp_path / "nope")}})
+
+        resp = client.post("/api/google-photos/remove-album", json={})
+
+        assert resp.status_code == 200
+        assert json.loads(resp.data)["deleted_files"] == 0
 
 
 # ---------------------------------------------------------------------------

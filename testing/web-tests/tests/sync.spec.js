@@ -255,4 +255,72 @@ test.describe("google photos card (stubbed API)", () => {
         await page.locator("#cfg-gphotos-enabled").check();
         await expect(intervalRow).toBeVisible();
     });
+
+    test("remove album button follows the album URL field", async ({ page }) => {
+        await goToPage(page, "sources");
+
+        const removeBtn = page.locator("#btn-remove-gphotos-album");
+        const urlField = page.locator("#cfg-gphotos-album-url");
+
+        // No album URL set → the button stays out of the way.
+        await urlField.fill("");
+        await expect(removeBtn).toBeHidden();
+
+        // A URL typed in reveals it.
+        await urlField.fill(GPHOTOS_TEST_URL);
+        await expect(removeBtn).toBeVisible();
+
+        // Clearing the field hides it again.
+        await urlField.fill("");
+        await expect(removeBtn).toBeHidden();
+    });
+
+    test("remove album confirms, calls the endpoint and clears the field", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        let removeCalled = 0;
+        await page.route("**/api/google-photos/remove-album", (route) => {
+            removeCalled++;
+            return fulfillJson(route, { status: "ok", deleted_files: 7 });
+        });
+
+        const urlField = page.locator("#cfg-gphotos-album-url");
+        await urlField.fill(GPHOTOS_TEST_URL);
+        await page.locator("#btn-remove-gphotos-album").click();
+
+        // The confirmation dialog gates the destructive call.
+        const modal = page.locator("#confirm-modal");
+        await expect(modal).toHaveClass(/open/);
+        await expect(page.locator("#confirm-message")).toContainText("deletes all downloaded photos");
+        await page.locator("#confirm-ok").click();
+
+        await expect(page.locator(".toast").filter({ hasText: "deleted 7 files" })).toBeVisible();
+        expect(removeCalled).toBe(1);
+        await expect(urlField).toHaveValue("");
+        await expect(page.locator("#btn-remove-gphotos-album")).toBeHidden();
+        expectNoErrors(errors);
+    });
+
+    test("remove album cancel leaves everything untouched", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        let removeCalled = 0;
+        await page.route("**/api/google-photos/remove-album", (route) => {
+            removeCalled++;
+            return fulfillJson(route, { status: "ok", deleted_files: 0 });
+        });
+
+        const urlField = page.locator("#cfg-gphotos-album-url");
+        await urlField.fill(GPHOTOS_TEST_URL);
+        await page.locator("#btn-remove-gphotos-album").click();
+
+        await page.locator("#confirm-cancel").click();
+
+        expect(removeCalled).toBe(0);
+        await expect(urlField).toHaveValue(GPHOTOS_TEST_URL);
+        await expect(page.locator("#btn-remove-gphotos-album")).toBeVisible();
+        expectNoErrors(errors);
+    });
 });

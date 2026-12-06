@@ -15,7 +15,7 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png">
     <link rel="manifest" href="/static/favicon/site.webmanifest">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@400&display=swap">
-    <link rel="stylesheet" href="/static/css/dashboard.css?v=50">
+    <link rel="stylesheet" href="/static/css/dashboard.css?v=51">
 </head>
 <body>
     <!-- Navigation Drawer Backdrop -->
@@ -633,6 +633,7 @@
                     </div>
                     <div class="flex items-center gap-3 mt-2">
                         <button id="btn-test-gphotos" class="btn--secondary btn--sm">Test Connection</button>
+                        <button id="btn-remove-gphotos-album" class="btn--danger btn--sm hidden" title="Clear the album URL and delete the downloaded photos">Remove Album</button>
                         <span id="gphotos-test-result" class="text-[0.82rem] text-text-muted"></span>
                     </div>
 
@@ -1769,6 +1770,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=83"></script>
+    <script type="module" src="/static/js/main.js?v=84"></script>
 </body>
 </html>

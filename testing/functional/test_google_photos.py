@@ -240,3 +240,23 @@ def test_gphotos_strict_mirror(gphotos_configured: dict[str, str]) -> None:
         f"album-1 files survived strict sync: {sorted(album1_files & remaining)}"
     )
     assert remaining, f"album 2 downloaded nothing: {second}"
+
+
+def test_gphotos_remove_album(gphotos_configured: dict[str, str]) -> None:
+    """Remove Album clears the link and deletes the downloaded media.
+
+    Runs last in the file: it empties the sync directory, so any test before
+    it that depends on downloaded files must not run after it.
+    """
+    _clear_gphoto_files()
+    result = _trigger_sync_and_wait()
+    assert result.get("success") is True, f"sync failed: {result}"
+    assert _gphoto_files(), "nothing downloaded — cannot test remove-album"
+
+    resp = _api_post("/api/google-photos/remove-album", {})
+    assert resp.get("status") == "ok", f"remove-album failed: {resp}"
+    assert resp.get("deleted_files", 0) >= 1, f"nothing deleted: {resp}"
+
+    assert not _gphoto_files(), "synced files survived remove-album"
+    cfg = _api_get("/api/config").get("sync", {}).get("google_photos", {})
+    assert not cfg.get("shared_album_url"), f"album URL was not cleared: {cfg!r}"

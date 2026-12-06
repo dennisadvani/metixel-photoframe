@@ -16,6 +16,7 @@ import {
     apiLastError,
     apiPost,
     apiPut,
+    confirmDialog,
     escapeHtml,
     setButtonBusy,
     setChecked,
@@ -74,6 +75,13 @@ import { loadMedia } from "./media-page.js";
     function _albumUrl() {
         var el = document.getElementById("cfg-gphotos-album-url");
         return el ? el.value.trim() : "";
+    }
+
+    /** Show the Remove Album button only while an album URL is set. */
+
+    function _toggleRemoveAlbumBtn() {
+        var btn = document.getElementById("btn-remove-gphotos-album");
+        if (btn) btn.classList.toggle("hidden", !_albumUrl());
     }
 
     /** Refresh the status card (last sync + live progress); returns the payload. */
@@ -241,6 +249,7 @@ import { loadMedia } from "./media-page.js";
         setValue("cfg-gphotos-interval", ((cfg.poll_interval_seconds || 3600) / 3600).toFixed(1));
         setChecked("cfg-gphotos-strict", cfg.strict_sync !== false);
         _toggleInterval(cfg.enabled || false);
+        _toggleRemoveAlbumBtn();
 
         // Resume polling if a sync is already running.
         var statusData = await refreshStatus();
@@ -254,6 +263,36 @@ import { loadMedia } from "./media-page.js";
 
         document.getElementById("cfg-gphotos-enabled")?.addEventListener("change", function () {
             _toggleInterval(this.checked);
+        });
+
+        document.getElementById("cfg-gphotos-album-url")?.addEventListener("input", function () {
+            _toggleRemoveAlbumBtn();
+        });
+
+        // -- Remove Album --
+        document.getElementById("btn-remove-gphotos-album")?.addEventListener("click", async function () {
+            if (!(await confirmDialog(
+                "Remove the shared album?\n\nThis clears the album URL and deletes all downloaded photos in the sync folder.",
+                { danger: true, okText: "Remove" }
+            ))) return;
+            var restore = setButtonBusy(this, "Removing…");
+            var result = await apiPost("/google-photos/remove-album", {});
+            restore();
+            if (result && result.status === "ok") {
+                var field = document.getElementById("cfg-gphotos-album-url");
+                if (field) field.value = "";
+                var resultEl = document.getElementById("gphotos-test-result");
+                if (resultEl) { resultEl.textContent = ""; resultEl.style.color = ""; }
+                _toggleRemoveAlbumBtn();
+                showToast(
+                    "Album removed — deleted " + (result.deleted_files || 0)
+                        + " file" + (result.deleted_files === 1 ? "" : "s"),
+                    "success"
+                );
+                if (typeof loadMedia === "function") loadMedia();
+            } else {
+                showToast("Failed to remove album", "error");
+            }
         });
 
         // -- Test Connection --

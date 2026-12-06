@@ -252,6 +252,11 @@ class GooglePhotosSyncer:
         """True when a readable shared-album link is set."""
         return album.is_album_url(self._shared_album_url)
 
+    @property
+    def is_syncing(self) -> bool:
+        """True while a sync cycle is in flight."""
+        return self._syncing
+
     # -- Config helpers -------------------------------------------------------
 
     def _reload_config(self) -> None:

@@ -224,6 +224,13 @@ class TestConfiguration:
         syncer = _make_syncer(tmp_path, FakeHttpGateway(), {"poll_interval_seconds": 43200})
         assert syncer._poll_interval == 43200
 
+    def test_is_syncing_tracks_the_flag(self, tmp_path: Path) -> None:
+        """The remove-album route cancels an in-flight cycle via this flag."""
+        syncer = _make_syncer(tmp_path, FakeHttpGateway())
+        assert syncer.is_syncing is False
+        syncer._syncing = True
+        assert syncer.is_syncing is True
+
     def test_config_is_not_reloaded_mid_sync(self, tmp_path: Path) -> None:
         """A dashboard poll during a sync must not switch album or folder under it."""
         syncer = _make_syncer(tmp_path, FakeHttpGateway())
