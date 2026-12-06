@@ -162,8 +162,6 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   `auto_update_hurdle`.
 - `POST /api/updates/rollback` — Flip the `live` symlink to a locally
   installed release.
-- `POST /api/updates/apt-upgrade` — Full `apt update && apt upgrade` + reboot
-  (runs detached; returns `{"status": "ok"}` immediately).
 - `GET /api/updates/releases` — Cached list of GitHub releases installable
   manually (atomic-era, >= 1.2.3); triggers a background check if not cached.
 - `PUT /api/updates/auto-update` — Configure the weekly auto-update schedule.

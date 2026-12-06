@@ -891,47 +891,6 @@ rm -f "$0"
             with self._lock:
                 self._update_in_progress = False
 
-    def apt_upgrade(self) -> dict[str, Any]:
-        """Run a full OS ``apt update && apt upgrade`` and reboot afterwards.
-
-        Runs in a detached background thread (the reboot kills this process).
-        Returns immediately with ``{"status": "ok"}``.
-        """
-        with self._lock:
-            if self._update_in_progress:
-                return {"status": "error", "message": "An update is already in progress"}
-            self._update_in_progress = True
-
-        def _run() -> None:
-            try:
-                logger.info("Starting full OS apt upgrade…")
-                # apt update first, then upgrade.  Use --no-install-recommends
-                # to keep the footprint minimal.  Non-zero exits are logged.
-                for cmd in (
-                    ["apt-get", "update"],
-                    ["apt-get", "upgrade", "-y", "--no-install-recommends"],
-                ):
-                    result = run_sudo(cmd, timeout=1800)
-                    if result.returncode != 0:
-                        tail = (result.stderr or result.stdout or "").strip()[-500:]
-                        logger.error("apt %s failed (rc=%d): %s", cmd[1], result.returncode, tail)
-                        return
-                logger.info("apt upgrade complete — rebooting system")
-                # Reboot after a short delay so the response can flush.
-                time.sleep(2)
-                run_sudo(["reboot", "now"], timeout=15)
-            except Exception:
-                logger.exception("apt upgrade failed")
-            finally:
-                with self._lock:
-                    self._update_in_progress = False
-
-        threading.Thread(target=_run, name="apt-upgrade", daemon=True).start()
-        return {
-            "status": "ok",
-            "message": "Full OS upgrade started. The system will reboot when complete.",
-        }
-
     # -- Internal: Auto-update schedule --------------------------------------
 
     def _maybe_auto_update(self) -> None:
@@ -1169,8 +1128,8 @@ rm -f "$0"
 
         Runs in a background thread (see :func:`schedule_sudo`) so the HTTP
         response that triggered it is flushed before ``metixel-backend`` —
-        this very process — is restarted.  Same pattern as ``apt_upgrade()``
-        and the reboot/shutdown routes.
+        this very process — is restarted.  Same pattern as the reboot/shutdown
+        routes.
         """
         schedule_sudo(
             ["systemctl", "restart", "metixel-backend", "metixel-cage"],

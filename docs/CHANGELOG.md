@@ -46,6 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   edge at 250% of the thumbnail's width. Clicking it (or tapping it on a phone)
   opens a large version instead.
 
+### Removed
+
+- **"Upgrade OS & Reboot" action** (Updates page) and its API endpoint
+  (`POST /api/updates/apt-upgrade`). A full OS upgrade could pull newer Mesa
+  packages that break the display stack, leaving the frontend in a restart
+  loop behind a black screen with no self-service recovery. OS updates are
+  deliberately not offered from the frame; the device stays on its validated
+  OS.
+
 ### Fixed
 
 - Image thumbnails ignored EXIF orientation, so phone photos that play upright

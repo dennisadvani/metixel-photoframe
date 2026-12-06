@@ -81,14 +81,6 @@ class TestUpdateRollback:
         mock_update_manager.rollback.assert_called_once_with("1.2.3")
 
 
-class TestUpdateAptUpgrade:
-    def test_apt_upgrade_calls_manager(self, client, mock_update_manager):
-        mock_update_manager.apt_upgrade.return_value = {"status": "ok"}
-        resp = client.post("/api/updates/apt-upgrade")
-        assert resp.status_code == 200
-        mock_update_manager.apt_upgrade.assert_called_once()
-
-
 class TestUpdateAutoUpdate:
     def test_auto_update_calls_manager(self, client, mock_update_manager):
         mock_update_manager.set_auto_update.return_value = {"status": "ok"}
