@@ -46,6 +46,89 @@ _SHADER_DIR = Path(__file__).resolve().parent / "shaders"
 GPU_TEXTURE_FORMAT_GL_RGB: int = 0
 
 
+# ---------------------------------------------------------------------------
+# pi3d / Mesa EGL compatibility
+# ---------------------------------------------------------------------------
+#
+# Mesa >= 26.2 (the v3d driver in the December 2026 Trixie image) stopped
+# advertising EGL_OPENGL_ES_BIT (OpenGL ES 1.x) on its EGLConfigs.  pi3d's
+# ``DisplayOpenGL.create_display()`` calls ``eglChooseConfig()`` with no
+# ``EGL_RENDERABLE_TYPE`` attribute, and per the EGL spec such a query defaults
+# to EGL_OPENGL_ES_BIT — so on the new Mesa it matches **zero** configs.  pi3d
+# then never assigns ``self.context`` and dies with
+# ``AttributeError: 'DisplayOpenGL' object has no attribute 'context'``, which
+# crash-loops ``metixel-cage.service``.
+#
+# The fix (the same one upstream projects such as Godot applied for the very
+# same Mesa change) is to request an explicit renderable type.  pi3d always
+# creates an OpenGL ES 2 context (``EGL_CONTEXT_CLIENT_VERSION = 2``), so we
+# append ``EGL_RENDERABLE_TYPE = EGL_OPENGL_ES2_BIT`` to any
+# ``eglChooseConfig()`` attribute list that omits it.  Configs on older Mesa
+# carry every renderable bit, so the extra filter is a no-op there: behaviour
+# is unchanged on the September image and repaired on the December one.
+
+_EGL_NONE = 0x3038
+_EGL_RENDERABLE_TYPE = 0x3040
+_EGL_OPENGL_ES2_BIT = 0x0008
+
+_egl_compat_installed = False
+
+
+def _make_egl_renderable_type_fallback(real: Any, eglint_type: Any) -> Any:
+    """Wrap pi3d's ``eglChooseConfig`` so an ES2-renderable config is requested.
+
+    *real* is pi3d's libEGL ``eglChooseConfig``; *eglint_type* is pi3d's
+    ``EGLint`` (``ctypes.c_int``), used to build the attribute array.  When the
+    caller's attribute list does not already carry ``EGL_RENDERABLE_TYPE``, an
+    ``EGL_OPENGL_ES2_BIT`` entry is inserted before the terminating
+    ``EGL_NONE``.  Anything unexpected (non-sequence attribute list, a caller
+    that already set a renderable type) is passed through untouched, so the
+    shim can never make config selection worse than the unpatched call.
+    """
+
+    def choose_config(
+        dpy: Any,
+        attrib_list: Any,
+        configs: Any,
+        config_size: Any,
+        num_config: Any,
+    ) -> Any:
+        try:
+            values = list(attrib_list)
+        except TypeError:
+            return real(dpy, attrib_list, configs, config_size, num_config)
+        if _EGL_RENDERABLE_TYPE in values:
+            return real(dpy, attrib_list, configs, config_size, num_config)
+        body = values[:-1] if values and values[-1] == _EGL_NONE else values
+        patched = [*body, _EGL_RENDERABLE_TYPE, _EGL_OPENGL_ES2_BIT, _EGL_NONE]
+        attr_array = (eglint_type * len(patched))(*patched)
+        return real(dpy, attr_array, configs, config_size, num_config)
+
+    return choose_config
+
+
+def _install_pi3d_egl_compat() -> None:
+    """Install the ``EGL_RENDERABLE_TYPE`` shim into pi3d's libEGL bindings.
+
+    Idempotent, and a no-op when pi3d is unavailable (e.g. the desktop ``tk``
+    backend), so it is safe to call from :meth:`Pi3dBackend.create` on every
+    invocation.  pi3d resolves ``openegl.eglChooseConfig`` at call time, so
+    reassigning the attribute on the shared ``libEGL`` CDLL is enough to
+    intercept every call pi3d makes.
+    """
+    global _egl_compat_installed
+    if _egl_compat_installed:
+        return
+    try:
+        from pi3d.constants import EGLint, openegl
+    except ImportError:
+        return
+    real = openegl.eglChooseConfig
+    openegl.eglChooseConfig = _make_egl_renderable_type_fallback(real, EGLint)
+    _egl_compat_installed = True
+    logger.debug("Installed pi3d EGL_RENDERABLE_TYPE compatibility shim (Mesa >= 26.2)")
+
+
 class Pi3dBackend(DisplayBackend):
     """Display backend using pi3d with Mesa EGL.
 
@@ -157,6 +240,11 @@ class Pi3dBackend(DisplayBackend):
         used (graceful degradation — never crash).
         """
         import pi3d
+
+        # Mesa >= 26.2 dropped EGL_OPENGL_ES_BIT from its EGLConfigs, which
+        # breaks pi3d's eglChooseConfig() — install the shim before any EGL
+        # context is created (see the compat section at the top of this module).
+        _install_pi3d_egl_compat()
 
         self._pi3d = pi3d
         self._fps_limit = fps_limit
