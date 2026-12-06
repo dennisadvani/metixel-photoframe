@@ -86,8 +86,15 @@ def write_runtime_state(
     seen = _last_write.setdefault(str(path), {})
 
     if not force:
+        # NOTE: use ``None`` as the never-written sentinel, NOT ``0.0``.
+        # ``time.monotonic()`` is time since boot, so a ``0.0`` default would
+        # make a first write look "recent" on a freshly booted machine
+        # (e.g. a CI runner seconds after boot, or a Pi right after power-on)
+        # and wrongly suppress it whenever ``min_interval`` exceeds the uptime.
         due = {
-            key: value for key, value in updates.items() if now - seen.get(key, 0.0) >= min_interval
+            key: value
+            for key, value in updates.items()
+            if (last := seen.get(key)) is None or now - last >= min_interval
         }
         if not due:
             return False
