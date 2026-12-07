@@ -468,10 +468,11 @@ photos were downloaded, skipped, or failed.
 
 ## 6. Google Photos Sync (detailed)
 
-The frame shows **one Google Photos album — all of it**. You share the album by
-link, paste the link into Metixel, and every sync re-reads the album: photos you
-add to it arrive by themselves, and with **Strict sync** on, photos you remove
-from it leave the frame too.
+The frame mirrors **every Google Photos album you add — all of it**. You share
+each album by link, paste the link into a row in Metixel and save it; every
+sync re-reads each album: photos you add to them arrive by themselves, and
+with **Strict sync** on, photos you remove from them leave the frame too. Each
+album lives in its own folder (`album_<album key>/`) under the sync directory.
 
 No Google account sign-in, OAuth client or token is involved — the frame never
 gets access to the rest of your library. That is also why it works the way it
@@ -498,31 +499,37 @@ link looks like `https://photos.app.goo.gl/XXXX` or
 
 ### Step 2 — Point the frame at it
 
-In the dashboard, go to **Sources → Google Photos Sync**, paste the link, and
-click **Test Connection**. Metixel reads the first page of the album and reports
-the album name and how many photos it found. On success the link is saved
-automatically.
+In the dashboard, go to **Sources → Google Photos Sync**, click **+ Add Album**,
+paste the link into the row and press **Save**. Metixel reads the first page of
+the album and reports the album name and how many photos it found; on success
+the row is saved. Repeat for as many albums as you like — each one mirrors
+into its own folder.
 
 ### Step 3 — Sync
 
 Click **Sync Now** for the first run, and turn on **Enable scheduled sync** so
-the frame re-reads the album on the interval. Large albums are fetched page by
-page; progress shows the running count.
+the frame re-reads every album on the interval. Large albums are
+fetched page by page; progress shows the running count.
 
-To make the frame show **exactly** the album — nothing more — also turn on
+To make the frame show **exactly** your albums — nothing more — also turn on
 **Strict sync**.
 
 ### Settings
 
-- **Enable scheduled sync** — re-reads the album on the interval and downloads
-  anything new. Turn it on to keep the frame up to date.
-- **Sync interval** — how often the album is re-read. Default 1 hour.
-- **Strict sync** (on by default) — the sync folder mirrors the album
+- **Enable scheduled sync** — re-reads every album on the interval and
+  downloads anything new. Turn it on to keep the frame up to date.
+- **Sync interval** — how often the albums are re-read. Default 6 hours.
+- **Strict sync** (on by default) — each album's folder mirrors its album
   exactly: files that are no longer in the album are deleted. As a safeguard,
-  nothing is deleted after a sync that could only read part of the album (the
-  status then says *Strict sync skipped this cycle*). Turn it off to keep every
-  photo the frame has downloaded, even after it leaves the album.
-- **Sync Now** — re-read the album immediately.
+  nothing is deleted after a sync that could only read part of an album (the
+  status then says *Strict sync skipped this cycle*), and album folders no row
+  references are removed. Turn it off to keep every photo the frame has
+  downloaded, even after it leaves the album.
+- **Sync Now** — re-read every album immediately.
+- **Save** (on an album row) — tests that row's share link and saves it.
+- **X** (on an album row) — for a saved album, removes it after a
+  confirmation and deletes only its downloaded photos; on an unsaved row it
+  simply discards the row.
 
 ### Troubleshooting
 
@@ -765,7 +772,9 @@ Quick fixes for common issues. See also `docs/FAQ.md` for more.
 - **Photos you upload / drop in:** the watched local folders (see **Settings →
   Local Folders**).
 - **Immich downloads:** `/opt/metixel/data/media/sync/immich/album_<id>/` on the frame.
-- **Google Photos downloads:** `/opt/metixel/data/media/sync/google_photos/` on the frame.
+- **Google Photos downloads:** `/opt/metixel/data/media/sync/google_photos/album_<album key>/`
+  on the frame — one subfolder per album, keyed on Google's immutable album id
+  (the same convention Immich uses).
 - **Optimised/thumbnail cache:** `/opt/metixel/data/cache/` — safe to clear if
   you ever need space (the frame regenerates it).
 

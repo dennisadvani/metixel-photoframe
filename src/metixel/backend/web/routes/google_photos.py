@@ -117,20 +117,32 @@ def test_connection():
     if "shared_album_url" in data and not isinstance(data["shared_album_url"], str):
         return jsonify_error("'shared_album_url' must be a string", 400)
 
-    cfg = state.config.sync.get("google_photos") or {}
-    url = str(data.get("shared_album_url", cfg.get("shared_album_url") or ""))
+    url = str(data.get("shared_album_url") or "").strip()
+    if not url:
+        # No link in the body: fall back to the first configured album row
+        # (which also covers the legacy single-link key via _parse_album_rows).
+        from metixel.backend.sync.google_photos import _parse_album_rows
+
+        rows = _parse_album_rows(state.config.sync.get("google_photos") or {})
+        url = rows[0]["url"] if rows else ""
     return jsonify(gp.probe_shared_album(url))
 
 
 @google_photos_bp.route("/remove-album", methods=["POST"])
 def remove_album():
-    """Clear the shared-album link and delete the downloaded media.
+    """Remove one shared album: its row, its folder, and nothing else.
 
-    The UI confirms before calling this: the album URL is removed from the
-    config and every file in the sync folder is deleted (the folder itself
-    is kept).  Any in-flight sync is cancelled first so it cannot re-download
-    what was just deleted.
+    The UI confirms before calling this.  The body names the album —
+    ``{"album_key": "..."}`` or ``{"url": "..."}`` — and the backend drops
+    that row from ``sync.google_photos.albums`` and deletes its
+    ``album_<album_key>/`` subfolder.  Every other album's folder, the sync
+    directory itself, and anything the syncer did not write are untouched:
+    the config holds several albums side by side and only the removed one's
+    folder may ever be deleted.  An in-flight sync is cancelled first so it
+    cannot re-download what was just deleted.
     """
+    from metixel.backend.sync.google_photos import _album_dir_name, _parse_album_rows
+
     state = current_app.config["METIXEL_STATE"]
     cfg = state.config.sync.get("google_photos") or {}
     # Same default as GooglePhotosSyncer — an empty path would resolve to the
@@ -139,30 +151,56 @@ def remove_album():
         Path(str(cfg.get("sync_dir") or "media/sync/google_photos/"))
     ).resolve()
 
+    data = get_body()
+    wanted_key = str(data.get("album_key") or "").strip()
+    wanted_url = str(data.get("url") or "").strip()
+    if not wanted_key and not wanted_url:
+        return jsonify_error(
+            "No album was specified",
+            400,
+            hint='Send {"album_key": "..."} or {"url": "..."}',
+        )
+
+    rows = _parse_album_rows(cfg)
+    target = None
+    for row in rows:
+        if (wanted_key and row["album_key"] == wanted_key) or (
+            not wanted_key and row["url"] == wanted_url
+        ):
+            target = row
+            break
+    if target is None:
+        return jsonify_error(
+            "That Google Photos album is not configured",
+            404,
+            hint="The album may already have been removed",
+        )
+
     # Stop a running cycle before touching the folder or the config.
     syncer = _get_or_create_syncer(state)
     if syncer.is_syncing:
         syncer.cancel()
 
-    # Clear the album link so scheduled syncs skip the (now unconfigured)
-    # source from the next cycle on.
-    state.update_config("sync", {"google_photos": {"shared_album_url": ""}})
+    # Drop the row so scheduled syncs stop mirroring it.
+    remaining = [r for r in rows if r is not target]
+    state.update_config("sync", {"google_photos": {"albums": remaining}})
 
-    # Delete the downloaded media (best-effort) — contents only; the sync
-    # folder itself may be watched, so it is kept.
+    # Delete this album's folder only.  A row that never resolved a key has
+    # no folder of its own yet; if one appears later, the syncer's orphan
+    # cleanup removes it because no row references it any more.
     deleted = 0
-    if sync_dir.is_dir():
-        for entry in sync_dir.iterdir():
-            try:
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry, ignore_errors=True)
-                else:
-                    entry.unlink()
-                deleted += 1
-            except OSError:
-                logger.warning("Could not delete %s while removing Google Photos album", entry)
+    if target["album_key"]:
+        folder = sync_dir / _album_dir_name(target["album_key"], target["url"])
+        if folder.is_dir() and not folder.is_symlink():
+            deleted = sum(1 for p in folder.rglob("*") if p.is_file())
+            shutil.rmtree(folder, ignore_errors=True)
 
-    logger.info("Removed Google Photos album — deleted %d item(s) from %s", deleted, sync_dir)
+    logger.info(
+        "Removed Google Photos album %s — deleted %d file(s) from %s",
+        target["title"] or target["url"],
+        deleted,
+        sync_dir,
+    )
     return jsonify({"status": "ok", "deleted_files": deleted})
 
 

@@ -1,15 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2024-2026 Metixel Photoframe Contributors
-"""Google Photos synchronization client (public shared album).
+"""Google Photos synchronization client (public shared albums).
 
-The frame shows **one Google Photos album, all of it**: the user shares the
-album by link, and every cycle re-reads that album through
+The frame mirrors **every configured Google Photos album, all of it**: the
+user saves a share link per album, and every cycle re-reads each album through
 :mod:`metixel.backend.sync.google_photos_album` and downloads what is new.
-With strict sync on, photos removed from the album are removed from the frame
-too, so the sync folder is an exact mirror of the album.
+With strict sync on, photos removed from an album are removed from the frame
+too, so each album's folder is an exact mirror of its album.
+
+Each album mirrors into its own subfolder — ``album_<album_key>/`` under the
+sync directory, the same convention Immich uses — keyed on Google's immutable
+album id so renaming the album in Google Photos never renames the folder.
+With strict sync, album folders that no configured row references (an edited
+link, a removed row, a config rollback) are cleaned up, so the frame shows
+exactly the configured albums and nothing else.
 
 No Google account access is involved — no OAuth client, no tokens — only the
-public share link.  (Google's Library API can no longer read user albums since
+public share links.  (Google's Library API can no longer read user albums since
 31 March 2025, and the Picker API only hands over a one-off snapshot of what a
 person ticks, which cannot follow an album as it changes.)  The share page is
 undocumented, so the reader is defensive and reports a clear error if Google
@@ -17,8 +24,8 @@ changes it.
 
 Everything else mirrors :mod:`metixel.backend.sync.immich` — a background
 thread on a poll interval, a sync directory under ``data/media/sync/``, live
-progress and status files for the dashboard, cancellation, and an optional
-mirror ("strict") mode.
+progress and status files for the dashboard, cancellation, an optional mirror
+("strict") mode, and per-album sub-results like Immich's album list.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import threading
 import time
@@ -60,6 +68,12 @@ _MIN_POLL_INTERVAL = 60
 _FILENAME_PREFIX = "gphoto_"
 _DIGEST_CHARS = 16
 
+#: Each album mirrors into its own ``album_<album_key>/`` subfolder under the
+#: sync directory — the same convention Immich uses.  Keyed on Google's
+#: immutable album id, so renaming the album in Google Photos never renames
+#: the folder, and a future multi-album config can hold several side by side.
+_ALBUM_DIR_PREFIX = "album_"
+
 #: ``Content-Type`` → extension for the types Google actually serves.  Anything
 #: else falls back to :mod:`mimetypes`, then to the item's media type.
 _MIME_EXTENSIONS = {
@@ -86,6 +100,54 @@ _SYNC_PROGRESS_FILE = "google_photos_sync_progress.json"
 _SYNC_CANCEL_FILE = "google_photos_sync_cancel"
 
 
+def _album_dir_name(album_key: str, album_url: str) -> str:
+    """Folder name for one album: ``album_<sanitised album_key>``.
+
+    The album key is Google's immutable album id, so renaming the album in
+    Google Photos never renames the folder (and never re-downloads it).  A
+    missing key — only possible if the share page's format changed — falls
+    back to a digest of the share URL, which is stable for the same link.
+    Keys are filesystem-safe already; sanitise anyway and cap the length.
+    """
+    key = (album_key or "").strip()
+    if not key:
+        key = hashlib.blake2s((album_url or "").encode(), digest_size=8).hexdigest()
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", key)[:80]
+    return _ALBUM_DIR_PREFIX + safe
+
+
+def _parse_album_rows(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalise ``sync.google_photos`` into a list of album rows.
+
+    Each row is ``{url, album_key, title}``.  Rows without a URL are dropped
+    (nothing to sync); malformed entries are ignored rather than crashing the
+    cycle.  The legacy single ``shared_album_url`` key is folded in as one row
+    when ``albums`` is empty, so a config that never went through the load-time
+    migration still syncs.
+    """
+    rows: list[dict[str, Any]] = []
+    raw = cfg.get("albums")
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url") or "").strip()
+            if not url:
+                continue
+            rows.append(
+                {
+                    "url": url,
+                    "album_key": str(entry.get("album_key") or "").strip(),
+                    "title": str(entry.get("title") or "").strip(),
+                }
+            )
+    if not rows:
+        legacy = str(cfg.get("shared_album_url") or "").strip()
+        if legacy:
+            rows.append({"url": legacy, "album_key": "", "title": ""})
+    return rows
+
+
 def _sync_status_path() -> Path:
     return run_path(_SYNC_STATUS_FILE)
 
@@ -102,16 +164,55 @@ def _sync_cancel_path() -> Path:
 
 
 @dataclass
+class AlbumSyncResult:
+    """Outcome of mirroring one shared album within a sync cycle."""
+
+    album_key: str = ""
+    title: str = ""
+    album_pages: int = 0
+    #: False when this album's listing stopped before Google's last page;
+    #: strict sync must then not delete anything for this album.
+    complete: bool = True
+    total_remote: int = 0
+    downloaded: int = 0
+    skipped: int = 0
+    deleted: int = 0
+    errors: list[str] = field(default_factory=list)
+    success: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "album_key": self.album_key,
+            "title": self.title,
+            "album_pages": self.album_pages,
+            "total_remote": self.total_remote,
+            "downloaded": self.downloaded,
+            "skipped": self.skipped,
+            "deleted": self.deleted,
+            "errors": self.errors,
+            "success": self.success,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AlbumSyncResult:
+        """Build from a persisted dict, ignoring unknown keys."""
+        return cls(
+            **{
+                k: v
+                for k, v in data.items()
+                if k in cls.__dataclass_fields__  # type: ignore[arg-type]
+            }
+        )
+
+
+@dataclass
 class SyncResult:
-    """Outcome of a single sync cycle (one read of the shared album)."""
+    """Outcome of a single sync cycle (one read of every configured album)."""
 
     started_at: float = 0.0
     finished_at: float = 0.0
-    album_title: str = ""
-    album_pages: int = 0
-    #: False when the album listing stopped before Google's last page; strict
-    #: sync must then not delete anything (not part of the persisted result).
-    album_complete: bool = True
+    #: One entry per configured album attempted in this cycle, in order.
+    albums: list[AlbumSyncResult] = field(default_factory=list)
     total_remote: int = 0
     downloaded: int = 0
     skipped: int = 0
@@ -128,8 +229,7 @@ class SyncResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "duration_seconds": round(self.duration_seconds, 1),
-            "album_title": self.album_title,
-            "album_pages": self.album_pages,
+            "albums": [a.to_dict() for a in self.albums],
             "total_remote": self.total_remote,
             "downloaded": self.downloaded,
             "skipped": self.skipped,
@@ -143,15 +243,20 @@ class SyncResult:
 
 
 class GooglePhotosSyncer:
-    """Mirrors a public Google Photos shared album into the sync directory.
+    """Mirrors configured Google Photos shared albums into the sync directory.
+
+    Each album's files live in ``album_<album_key>/`` under the sync directory
+    (the Immich convention), keyed on Google's immutable album id.
 
     Sync modes
     ----------
-    * **Strict sync** (``strict_sync=True``, the default): the sync directory
-      becomes an exact mirror of the album — files that are no longer in it
+    * **Strict sync** (``strict_sync=True``, the default): each album's folder
+      becomes an exact mirror of its album — files that are no longer in it
       are **deleted**, but only after a listing that reached the album's end.
-    * **Pull-only** (``strict_sync=False``): album items missing from the sync
-      directory are downloaded; everything already there is left alone.
+      Album folders that no configured row references are removed too, so the
+      frame shows exactly the configured albums.
+    * **Pull-only** (``strict_sync=False``): album items missing from an
+      album's folder are downloaded; everything already there is left alone.
     """
 
     def __init__(self, state: StateManager, http: HttpGateway | None = None) -> None:
@@ -237,20 +342,28 @@ class GooglePhotosSyncer:
                     self._last_result is None
                     or data.get("finished_at", 0) > self._last_result.finished_at
                 ):
-                    self._last_result = SyncResult(
+                    fields = SyncResult.__dataclass_fields__  # type: ignore[attr-defined]
+                    albums = [
+                        AlbumSyncResult.from_dict(a)
+                        for a in (data.get("albums") or [])
+                        if isinstance(a, dict)
+                    ]
+                    result = SyncResult(
                         **{
                             k: v
                             for k, v in data.items()
-                            if k in SyncResult.__dataclass_fields__  # type: ignore[arg-type]
+                            if k in fields and k != "albums"  # type: ignore[arg-type]
                         }
                     )
+                    result.albums = albums
+                    self._last_result = result
         except (OSError, json.JSONDecodeError, TypeError):
             pass
         return self._last_result
 
     def is_configured(self) -> bool:
-        """True when a readable shared-album link is set."""
-        return album.is_album_url(self._shared_album_url)
+        """True when at least one shared-album row is set."""
+        return bool(self._albums)
 
     @property
     def is_syncing(self) -> bool:
@@ -273,12 +386,12 @@ class GooglePhotosSyncer:
         config = self._state.config
         cfg = config.sync.get("google_photos") or {}
         self._enabled: bool = cfg.get("enabled", False)
-        self._shared_album_url: str = str(cfg.get("shared_album_url") or "").strip()
+        self._albums: list[dict[str, Any]] = _parse_album_rows(cfg)
         self._strict_sync: bool = cfg.get("strict_sync", True)
         try:
-            interval = int(cfg.get("poll_interval_seconds", 3600))
+            interval = int(cfg.get("poll_interval_seconds", 21600))
         except (TypeError, ValueError):
-            interval = 3600
+            interval = 21600
         # A zero/negative interval would re-read the album back-to-back.
         self._poll_interval: int = max(_MIN_POLL_INTERVAL, interval)
         self._sync_dir_setting: str = str(cfg.get("sync_dir") or "media/sync/google_photos/")
@@ -319,149 +432,29 @@ class GooglePhotosSyncer:
             self._clear_progress()
 
     def _do_sync(self) -> SyncResult:
-        """Read the album and download whatever is missing."""
+        """Read every configured album and download whatever is missing."""
         result = SyncResult(started_at=time.time())
         logger.info("=== Google Photos sync cycle starting ===")
-        self._write_progress("starting", 0, 0, "")
+        self._write_progress("starting", 0, 0, "", "")
 
         if not self.is_configured():
             return self._fail(result, "No Google Photos shared album link is set")
 
-        items = self._collect_album_items(result)
-        if items is None:
-            return result  # _collect_album_items already recorded why
-
-        result.total_remote = len(items)
-        if self._is_cancel_requested():
-            return self._finish(result, cancelled=True)
-
-        return self._download_all(result, items)
-
-    def _collect_album_items(self, result: SyncResult) -> list[dict[str, Any]] | None:
-        """Read the shared album page and its continuation pages.
-
-        A partial read is still useful — the items already collected are
-        downloaded and the reason the rest is missing is reported — so a
-        truncated album is an error on the result, not an abort.
-        """
-        self._write_progress("fetching_album", 0, 0, "")
-
-        def _progress(count: int, pages: int) -> None:
-            self._write_progress("fetching_album", 0, count, f"{count} photos · page {pages}")
-
-        try:
-            listing = album.fetch_album(
-                self._shared_album_url,
-                on_progress=_progress,
-                should_cancel=self._is_cancel_requested,
-            )
-        except album.SharedAlbumError as e:
-            self._fail(result, str(e))
-            return None
-        except requests.exceptions.RequestException as e:
-            self._fail(result, f"Could not read the shared album: {e}")
-            return None
-
-        result.album_title = str(listing.get("title") or "")
-        result.album_pages = int(listing.get("pages") or 0)
-        result.album_complete = bool(listing.get("complete", not listing.get("truncated")))
-        items: list[dict[str, Any]] = list(listing.get("items") or [])
-        logger.info(
-            "Shared album '%s' holds %d item(s) across %d page(s)%s",
-            result.album_title,
-            len(items),
-            result.album_pages,
-            " (truncated)" if listing.get("truncated") else "",
-        )
-        if listing.get("truncated"):
-            result.errors.append(
-                f"Only the first {len(items)} photos could be read — "
-                "the album is larger than Metixel's page limit, or Google stopped paging"
-            )
-        return items
-
-    # -- Download ------------------------------------------------------------
-
-    def _download_all(self, result: SyncResult, items: list[dict[str, Any]]) -> SyncResult:
-        """Download the missing items, then apply strict mode.
-
-        Files are matched by *stem* (``gphoto_<digest>``) rather than full
-        filename, because the real file type is only known once the download
-        responds — so the extension cannot be part of the identity of an item.
-        """
-        try:
-            self._sync_dir.mkdir(parents=True, exist_ok=True)
-            # Only files this syncer wrote are ours to match or delete: the
-            # folder is user-configurable, and strict sync must never remove
-            # someone's own uploads from it.
-            local_names = [
-                e.name
-                for e in self._sync_dir.iterdir()
-                if e.is_file() and e.name.startswith(_FILENAME_PREFIX)
-            ]
-        except OSError as e:
-            return self._fail(result, f"Local directory error: {e}")
-
-        local_by_stem: dict[str, list[str]] = {}
-        for name in local_names:
-            local_by_stem.setdefault(Path(name).stem, []).append(name)
-
-        remote_map: dict[str, dict[str, Any]] = {self._stem_for(item): item for item in items}
-        to_download = sorted(set(remote_map) - set(local_by_stem))
-        download_total = len(to_download)
-        logger.info(
-            "Google Photos: local=%d, remote=%d, to download=%d",
-            len(local_by_stem),
-            result.total_remote,
-            download_total,
-        )
-
-        downloaded = 0
-        failed = 0
-        for stem in to_download:
+        # Album keys this cycle proved belong to a configured row — the
+        # orphan-folder cleanup protects these plus every saved row's key.
+        resolved_keys: set[str] = set()
+        multi = len(self._albums) > 1
+        for index, album_row in enumerate(self._albums, start=1):
             if self._is_cancel_requested():
-                result.errors.append("Cancelled by user")
-                logger.info(
-                    "Google Photos sync cancelled — %d/%d downloaded", downloaded, download_total
-                )
                 break
-            self._write_progress("downloading", download_total, downloaded, stem)
-            try:
-                self._download_item(remote_map[stem], stem)
-                result.downloaded += 1
-                downloaded += 1
-            except Exception as e:  # noqa: BLE001 — reported, never fatal
-                failed += 1
-                logger.error("Failed to download %s: %s", stem, e)
-                result.errors.append(f"Download failed for {stem}: {e}")
-                self._write_progress("downloading", download_total, downloaded, f"{stem} — FAILED")
-
-        # "Already here" is what was found on disk — never items a cancel
-        # left unattempted.
-        result.skipped = len(remote_map) - download_total
-
-        # ── Strict (mirror) mode ──────────────────────────────────────
-        if self._strict_sync and not result.album_complete:
-            # Deleting against a partial listing would remove every photo
-            # beyond the pages that were read.
-            logger.warning("Strict sync skipped — the shared album was only partly read")
-            result.errors.append(
-                "Strict sync skipped this cycle: the album was only partly read, "
-                "so nothing was deleted"
-            )
-        elif self._strict_sync and not self._is_cancel_requested():
-            self._write_progress("cleaning", 0, 0, "")
-            for stem in sorted(set(local_by_stem) - set(remote_map)):
-                if self._is_cancel_requested():
-                    break
-                for name in local_by_stem[stem]:
-                    try:
-                        (self._sync_dir / name).unlink()
-                        logger.info("Deleted (no longer in the shared album): %s", name)
-                        result.deleted += 1
-                    except OSError as e:
-                        logger.error("Failed to delete %s: %s", name, e)
-                        result.errors.append(f"Delete failed for {name}: {e}")
+            album_result = self._sync_one_album(album_row, index, len(self._albums), resolved_keys)
+            result.albums.append(album_result)
+            result.total_remote += album_result.total_remote
+            result.downloaded += album_result.downloaded
+            result.skipped += album_result.skipped
+            result.deleted += album_result.deleted
+            prefix = f"{album_result.title or album_result.album_key}: " if multi else ""
+            result.errors.extend(prefix + e for e in album_result.errors)
 
         cancelled = self._is_cancel_requested()
         if cancelled and "Cancelled by user" not in result.errors:
@@ -470,7 +463,313 @@ class GooglePhotosSyncer:
         if result.downloaded:
             self._ensure_watch_path()
 
+        # Orphan cleanup last, and only after EVERY album was read to its end:
+        # a partly-read album means the cycle cannot prove what the frame
+        # should keep, so nothing is deleted anywhere.
+        if (
+            self._strict_sync
+            and not cancelled
+            and len(result.albums) == len(self._albums)
+            and all(a.complete for a in result.albums)
+        ):
+            self._write_progress("cleaning", 0, 0, "", "")
+            self._remove_orphan_album_dirs(resolved_keys, result)
+
         return self._finish(result, cancelled=cancelled)
+
+    def _sync_one_album(
+        self,
+        album_row: dict[str, Any],
+        index: int,
+        total: int,
+        resolved_keys: set[str],
+    ) -> AlbumSyncResult:
+        """Mirror one configured album.  Never raises — errors land on the
+        result, and one album's failure never aborts the others."""
+        url = str(album_row.get("url") or "")
+        res = AlbumSyncResult(
+            album_key=str(album_row.get("album_key") or ""),
+            title=str(album_row.get("title") or ""),
+        )
+        where = f"[album {index}/{total}]"
+        logger.info("Google Photos %s reading %s", where, url)
+
+        def _progress(count: int, pages: int) -> None:
+            self._write_progress(
+                "fetching_album", 0, count, f"{count} photos · page {pages}", res.title or url
+            )
+
+        try:
+            listing = album.fetch_album(
+                url,
+                on_progress=_progress,
+                should_cancel=self._is_cancel_requested,
+            )
+        except album.SharedAlbumError as e:
+            # Unknown completeness: the orphan cleanup must not run either.
+            res.complete = False
+            res.errors.append(str(e))
+            res.success = False
+            return res
+        except requests.exceptions.RequestException as e:
+            res.complete = False
+            res.errors.append(f"Could not read the shared album: {e}")
+            res.success = False
+            return res
+
+        res.album_key = str(listing.get("album_key") or res.album_key)
+        res.title = str(listing.get("title") or res.title)
+        res.album_pages = int(listing.get("pages") or 0)
+        res.complete = bool(listing.get("complete", not listing.get("truncated")))
+        items: list[dict[str, Any]] = list(listing.get("items") or [])
+        res.total_remote = len(items)
+        logger.info(
+            "Google Photos %s shared album '%s' holds %d item(s) across %d page(s)%s",
+            where,
+            res.title,
+            len(items),
+            res.album_pages,
+            " (truncated)" if listing.get("truncated") else "",
+        )
+        if listing.get("truncated"):
+            res.errors.append(
+                f"Only the first {len(items)} photos could be read — "
+                "the album is larger than Metixel's page limit, or Google stopped paging"
+            )
+        if self._is_cancel_requested():
+            res.success = not res.errors
+            return res
+
+        # Protect this album's folder from the orphan cleanup below — by its
+        # RESOLVED suffix, so a row whose key is still unknown (and whose
+        # folder is therefore the URL-digest fallback) is protected too.
+        resolved_keys.add(_album_dir_name(res.album_key, url)[len(_ALBUM_DIR_PREFIX) :])
+        self._remember_album_identity(album_row, res)
+
+        return self._download_album(res, items, url)
+
+    def _remember_album_identity(self, album_row: dict[str, Any], res: AlbumSyncResult) -> None:
+        """Persist the resolved album key/title onto the saved row.
+
+        The key names the album's subfolder and is what the orphan-folder
+        cleanup and remove-album match on, so a row that never went through
+        the save flow (the legacy single-link migration, a hand-edited config)
+        gets it on its first successful sync.  The write happens only when the
+        value actually changes — once per album in its lifetime, never
+        per-cycle — and a failure here is a convenience loss, not a sync
+        failure.
+        """
+        url = str(album_row.get("url") or "")
+        row_key = str(album_row.get("album_key") or "")
+        row_title = str(album_row.get("title") or "")
+        if res.album_key == row_key and (not res.title or res.title == row_title):
+            return
+        try:
+            rows = _parse_album_rows(self._state.config.sync.get("google_photos") or {})
+            changed = False
+            for row in rows:
+                if row["url"] != url:
+                    continue
+                if res.album_key:
+                    row["album_key"] = res.album_key
+                if res.title:
+                    row["title"] = res.title
+                changed = True
+            if not changed:
+                return
+            self._state.update_config("sync", {"google_photos": {"albums": rows}})
+            logger.info("Stored the resolved album key/title for %s", url)
+        except Exception:  # noqa: BLE001 — a convenience, never a sync failure
+            logger.warning("Could not store the resolved album identity for %s", url)
+
+    # -- Download ------------------------------------------------------------
+
+    def _download_album(
+        self, res: AlbumSyncResult, items: list[dict[str, Any]], url: str
+    ) -> AlbumSyncResult:
+        """Download the missing items into the album's folder, then apply strict mode.
+
+        Files are matched by *stem* (``gphoto_<digest>``) rather than full
+        filename, because the real file type is only known once the download
+        responds — so the extension cannot be part of the identity of an item.
+        """
+        album_dir = self._sync_dir / _album_dir_name(res.album_key, url)
+        remote_map: dict[str, dict[str, Any]] = {self._stem_for(item): item for item in items}
+        try:
+            self._sync_dir.mkdir(parents=True, exist_ok=True)
+            album_dir.mkdir(parents=True, exist_ok=True)
+            self._migrate_flat_files(album_dir, set(remote_map))
+            # Only files this syncer wrote are ours to match or delete: the
+            # folder is user-configurable, and strict sync must never remove
+            # someone's own uploads from it.
+            local_names = [
+                e.name
+                for e in album_dir.iterdir()
+                if e.is_file() and e.name.startswith(_FILENAME_PREFIX)
+            ]
+        except OSError as e:
+            res.errors.append(f"Local directory error: {e}")
+            res.success = False
+            return res
+
+        local_by_stem: dict[str, list[str]] = {}
+        for name in local_names:
+            local_by_stem.setdefault(Path(name).stem, []).append(name)
+
+        to_download = sorted(set(remote_map) - set(local_by_stem))
+        download_total = len(to_download)
+        logger.info(
+            "Google Photos '%s': local=%d, remote=%d, to download=%d",
+            res.title,
+            len(local_by_stem),
+            res.total_remote,
+            download_total,
+        )
+
+        downloaded = 0
+        for stem in to_download:
+            if self._is_cancel_requested():
+                res.errors.append("Cancelled by user")
+                logger.info(
+                    "Google Photos sync cancelled — %d/%d downloaded", downloaded, download_total
+                )
+                break
+            self._write_progress("downloading", download_total, downloaded, stem, res.title or url)
+            try:
+                self._download_item(remote_map[stem], stem, album_dir)
+                res.downloaded += 1
+                downloaded += 1
+            except Exception as e:  # noqa: BLE001 — reported, never fatal
+                logger.error("Failed to download %s: %s", stem, e)
+                res.errors.append(f"Download failed for {stem}: {e}")
+                self._write_progress(
+                    "downloading", download_total, downloaded, f"{stem} — FAILED", res.title or url
+                )
+
+        # "Already here" is what was found on disk — never items a cancel
+        # left unattempted.
+        res.skipped = len(remote_map) - download_total
+
+        # ── Strict (mirror) mode, scoped to this album's folder ─────────
+        if self._strict_sync and not res.complete:
+            # Deleting against a partial listing would remove every photo
+            # beyond the pages that were read.
+            logger.warning("Strict sync skipped — the shared album was only partly read")
+            res.errors.append(
+                "Strict sync skipped this cycle: the album was only partly read, "
+                "so nothing was deleted"
+            )
+        elif self._strict_sync and not self._is_cancel_requested():
+            self._write_progress("cleaning", 0, 0, "", res.title or url)
+            for stem in sorted(set(local_by_stem) - set(remote_map)):
+                if self._is_cancel_requested():
+                    break
+                for name in local_by_stem[stem]:
+                    try:
+                        (album_dir / name).unlink()
+                        logger.info("Deleted (no longer in the shared album): %s", name)
+                        res.deleted += 1
+                    except OSError as e:
+                        logger.error("Failed to delete %s: %s", name, e)
+                        res.errors.append(f"Delete failed for {name}: {e}")
+
+        res.success = not res.errors
+        return res
+
+    def _migrate_flat_files(self, album_dir: Path, stems: set[str]) -> None:
+        """Move pre-subfolder ``gphoto_*`` downloads into the album folder.
+
+        Older versions downloaded flat into the sync directory.  A flat file
+        belongs to the album whose listing contains its stem, so attribution
+        is exact even with several albums configured; moving (not
+        re-downloading) keeps an album already on the frame from being fetched
+        a second time after the upgrade.  A file already present in the album
+        folder wins — the flat copy is redundant.  Flat files matching no
+        album's listing are left in place.
+        """
+        try:
+            entries = list(self._sync_dir.iterdir())
+        except OSError:
+            return  # the caller's mkdir/scan reports directory problems
+        for entry in entries:
+            if not (entry.is_file() and entry.name.startswith(_FILENAME_PREFIX)):
+                continue
+            if entry.stem not in stems:
+                continue
+            target = album_dir / entry.name
+            try:
+                if target.exists():
+                    entry.unlink()  # the album-folder copy wins
+                else:
+                    entry.replace(target)
+                logger.info("Moved legacy flat download into the album folder: %s", entry.name)
+            except OSError as e:
+                logger.warning("Could not move %s into the album folder: %s", entry.name, e)
+
+    def _remove_orphan_album_dirs(self, resolved_keys: set[str], result: SyncResult) -> None:
+        """Delete album folders that no configured row references.
+
+        A folder survives when its key belongs to a saved row or was proven
+        this cycle.  Anything else — an edited link's
+        old album, a rolled-back config — is a remnant the frame should not
+        show.  Only folders holding nothing but this syncer's own files are
+        removed; a folder containing anything else is left in place and
+        reported, never deleted.
+        """
+        protected = {
+            _album_dir_name(key, "")[len(_ALBUM_DIR_PREFIX) :]
+            for key in {str(r.get("album_key") or "") for r in self._albums}
+        }
+        protected.discard("")
+        protected |= resolved_keys
+        try:
+            entries = sorted(self._sync_dir.iterdir())
+        except OSError as e:
+            result.errors.append(f"Could not list the sync directory: {e}")
+            return
+        for entry in entries:
+            if self._is_cancel_requested():
+                break
+            if not (entry.is_dir() and entry.name.startswith(_ALBUM_DIR_PREFIX)):
+                continue
+            if entry.name[len(_ALBUM_DIR_PREFIX) :] in protected:
+                continue
+            try:
+                children = list(entry.iterdir())
+            except OSError as e:
+                result.errors.append(f"Could not read orphan album folder {entry.name}: {e}")
+                continue
+            foreign = [
+                c
+                for c in children
+                if not (
+                    c.is_file()
+                    and (
+                        c.name.startswith(_FILENAME_PREFIX)
+                        or c.name.startswith("." + _FILENAME_PREFIX)
+                    )
+                )
+            ]
+            if foreign:
+                logger.warning(
+                    "Leaving orphan album folder in place — it holds files this "
+                    "syncer did not write: %s",
+                    entry.name,
+                )
+                continue
+            for c in children:
+                if self._is_cancel_requested():
+                    break
+                try:
+                    c.unlink()
+                    logger.info("Deleted (no configured album references it): %s", c.name)
+                    result.deleted += 1
+                except OSError as e:
+                    logger.error("Failed to delete %s: %s", c.name, e)
+                    result.errors.append(f"Delete failed for {c.name}: {e}")
+            if not self._is_cancel_requested():
+                with contextlib.suppress(OSError):
+                    entry.rmdir()
 
     def _finish(self, result: SyncResult, *, cancelled: bool = False) -> SyncResult:
         """Stamp, log and persist a completed cycle."""
@@ -501,8 +800,8 @@ class GooglePhotosSyncer:
         self._persist_result(result)
         return result
 
-    def _download_item(self, item: dict[str, Any], stem: str) -> Path:
-        """Download one album item into the sync directory as ``<stem><ext>``.
+    def _download_item(self, item: dict[str, Any], stem: str, album_dir: Path) -> Path:
+        """Download one album item into the album folder as ``<stem><ext>``.
 
         Streams to a temp file and renames atomically, so an interrupted
         download never leaves a half-written photo for the frame to render.
@@ -519,13 +818,13 @@ class GooglePhotosSyncer:
         # ``=d`` fetches the original bytes (EXIF intact); videos use ``=dv``.
         url = base_url + ("=dv" if is_video else "=d")
 
-        self._sync_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._sync_dir / f".{stem}.tmp"
+        album_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = album_dir / f".{stem}.tmp"
         self._check_disk_space(tmp_path)
 
         try:
             content_type = self._download_with_retries(url, tmp_path, stem)
-            final_path = self._sync_dir / (stem + _extension_for(content_type, is_video))
+            final_path = album_dir / (stem + _extension_for(content_type, is_video))
             os.replace(tmp_path, final_path)
             logger.info("Downloaded: %s (%d bytes)", final_path.name, final_path.stat().st_size)
             return final_path
@@ -693,7 +992,9 @@ class GooglePhotosSyncer:
         except OSError:
             logger.debug("Could not write sync status file — /run/metixel unavailable?")
 
-    def _write_progress(self, phase: str, total: int, processed: int, current_file: str) -> None:
+    def _write_progress(
+        self, phase: str, total: int, processed: int, current_file: str, album: str = ""
+    ) -> None:
         """Write a live progress snapshot for the web dashboard to poll."""
         try:
             progress_path = _sync_progress_path()
@@ -704,6 +1005,7 @@ class GooglePhotosSyncer:
                 "total": total,
                 "processed": processed,
                 "current_file": current_file,
+                "album": album,
                 "syncing": self._syncing,
                 "timestamp": time.time(),
             }
@@ -772,6 +1074,9 @@ def probe_shared_album(
         "message": message,
         "count": count,
         "title": title,
+        # The immutable album id — the UI stores it on the saved row so the
+        # folder (album_<album_key>/) and removal are deterministic.
+        "album_key": str(listing.get("album_key") or ""),
         "has_more_pages": more,
     }
 

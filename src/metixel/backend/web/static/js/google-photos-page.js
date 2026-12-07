@@ -4,11 +4,12 @@
 /**
  * Google Photos sync module (Sources page).
  *
- * Mirrors the Immich card: connection test, sync settings, manual sync with
- * live progress and status.  The frame mirrors one public shared album — the
- * user pastes the album's share link and every sync re-reads the whole album
- * (with strict sync, removed photos leave the frame too).  No Google account
- * access is involved.
+ * Mirrors every configured shared album.  The card lists one row per album —
+ * share-link input, Save, X — like the Local Folders watch paths: paste a
+ * link, press Save (which tests it against Google and persists the row), and
+ * the X removes an album plus its downloaded photos after a confirmation.
+ * The bottom Save button owns the global settings (master enable, strict
+ * sync, interval, sync directory).
  */
 
 import {
@@ -40,6 +41,10 @@ import { loadMedia } from "./media-page.js";
     var _syncStartedAt = 0;        // Date.now() at the click
     var _syncBaselineFinished = 0; // last_sync.finished_at at the click
     var SYNC_START_GRACE_MS = 30000;
+    // Saved album rows, as the backend stores them:
+    // {url, album_key, title}.  Rows the user added but never saved live
+    // only in the DOM and are not part of this model.
+    var _savedAlbums = [];
 
     // -- Polling --------------------------------------------------------------
 
@@ -72,18 +77,6 @@ import { loadMedia } from "./media-page.js";
         if (el) el.style.display = enabled ? "" : "none";
     }
 
-    function _albumUrl() {
-        var el = document.getElementById("cfg-gphotos-album-url");
-        return el ? el.value.trim() : "";
-    }
-
-    /** Show the Remove Album button only while an album URL is set. */
-
-    function _toggleRemoveAlbumBtn() {
-        var btn = document.getElementById("btn-remove-gphotos-album");
-        if (btn) btn.classList.toggle("hidden", !_albumUrl());
-    }
-
     /** Refresh the status card (last sync + live progress); returns the payload. */
 
     async function refreshStatus() {
@@ -114,6 +107,7 @@ import { loadMedia } from "./media-page.js";
                 "cancelled": "Cancelled",
                 "error": "Error",
             }[prog.phase || ""] || (prog.phase || "");
+            if (prog.album) phaseText += " — " + prog.album;
 
             var phaseEl = document.getElementById("gphotos-progress-phase");
             if (phaseEl) phaseEl.textContent = phaseText;
@@ -172,10 +166,11 @@ import { loadMedia } from "./media-page.js";
             textEl.style.color = "#f0a030";
         }
 
+        var albums = s.albums || [];
         var parts = [];
-        if (s.album_title) parts.push("“" + s.album_title + "”");
-        if (s.total_remote > 0) parts.push(s.total_remote + " in album");
-        if (s.album_pages > 1) parts.push(s.album_pages + " pages read");
+        if (albums.length === 1 && albums[0].title) parts.push("“" + albums[0].title + "”");
+        if (albums.length > 1) parts.push(albums.length + " albums");
+        if (s.total_remote > 0) parts.push(s.total_remote + " in albums");
         if (s.downloaded > 0) parts.push(s.downloaded + " downloaded");
         if (s.skipped > 0) parts.push(s.skipped + " already here");
         if (s.deleted > 0) parts.push(s.deleted + " deleted");
@@ -208,7 +203,7 @@ import { loadMedia } from "./media-page.js";
 
     // -- Actions --------------------------------------------------------------
 
-    /** Kick off a background sync of the shared album. */
+    /** Kick off a background sync of every configured album. */
 
     async function _startSync(opts) {
         var btn = document.getElementById("btn-gphotos-sync-now");
@@ -238,18 +233,228 @@ import { loadMedia } from "./media-page.js";
         return false;
     }
 
+    // -- Album rows -------------------------------------------------------------
+
+    /** Re-render the saved-album rows from the model. */
+
+    function renderAlbums() {
+        var list = document.getElementById("gphotos-albums-list");
+        if (!list) return;
+        list.innerHTML = "";
+        _savedAlbums.forEach(function (entry) {
+            addAlbumRow(entry);
+        });
+    }
+
+    /**
+     * Append one album row to the list.
+     * @param {object|null} entry - saved row {url, album_key, title},
+     *   or null for a fresh unsaved row.
+     * @param {boolean} [focus] - focus the link input (for new rows).
+     */
+
+    function _styleRemoveButton(btn, saved) {
+        btn.className = saved
+            ? "btn--danger btn--sm gphotos-album-remove"
+            : "btn--secondary btn--sm gphotos-album-remove";
+        btn.title = saved
+            ? "Remove this album and its downloaded photos"
+            : "Discard this unsaved album";
+    }
+
+    function addAlbumRow(entry, focus) {
+        var list = document.getElementById("gphotos-albums-list");
+        if (!list) return;
+
+        var row = document.createElement("div");
+        row.className = "gphotos-album-row";
+        row.style.cssText = "display:flex;gap:0.35rem;align-items:center;margin-bottom:0.35rem";
+
+        // Share-link input
+        var input = document.createElement("input");
+        input.type = "url";
+        input.value = entry ? entry.url || "" : "";
+        input.placeholder = "https://photos.app.goo.gl/…";
+        input.style.cssText = "flex:1;min-width:140px;padding:0.3rem 0.5rem;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);font-size:0.82rem";
+
+        // Save (test + persist this row)
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "btn--secondary btn--sm gphotos-album-save";
+        saveBtn.textContent = "Save";
+        saveBtn.title = "Test this share link and save the album";
+
+        // Remove — always present, but two different animals: an UNSAVED row
+        // gets a plain discard X (drops the row, no confirm, nothing on disk),
+        // a SAVED row gets the danger X that confirms and deletes the album's
+        // folder through the API.
+        var removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.innerHTML = '<span class="material-symbols-outlined" style="font-size:0.9rem;vertical-align:middle">close</span>';
+        removeBtn.className = "btn--secondary btn--sm gphotos-album-remove";
+        _styleRemoveButton(removeBtn, Boolean(entry && entry.album_key));
+
+        // Inline result / error text
+        var status = document.createElement("span");
+        status.className = "gphotos-album-status text-[0.72rem] text-text-muted";
+        status.style.cssText = "flex-shrink:1;min-width:0";
+        if (entry && entry.title) {
+            status.textContent = "“" + entry.title + "”";
+        }
+
+        row.appendChild(input);
+        row.appendChild(saveBtn);
+        row.appendChild(removeBtn);
+        row.appendChild(status);
+        list.appendChild(row);
+
+        // Remember the saved model entry so the X knows whether this row is
+        // saved (danger variant) and the bottom Save can re-send it.
+        row._albumEntry = entry || null;
+
+        saveBtn.addEventListener("click", function () {
+            _saveAlbumRow(row);
+        });
+        removeBtn.addEventListener("click", function () {
+            // Read the entry at CLICK time: saving the row upgrades it in
+            // place (row._albumEntry), and the handler must see that.
+            _removeAlbumRow(row, row._albumEntry);
+        });
+        if (focus) input.focus();
+    }
+
+    /** Test a row's share link and, on success, persist it as a saved row. */
+
+    async function _saveAlbumRow(row) {
+        var input = row.querySelector("input[type=url]");
+        var statusEl = row.querySelector(".gphotos-album-status");
+        var saveBtn = row.querySelector(".gphotos-album-save");
+        var url = (input && input.value ? input.value : "").trim();
+        if (!url) {
+            if (statusEl) {
+                statusEl.textContent = "Paste the album's share link first";
+                statusEl.style.color = "var(--danger)";
+            }
+            return;
+        }
+
+        var restore = setButtonBusy(saveBtn, "Saving…");
+        if (statusEl) {
+            statusEl.textContent = "Testing…";
+            statusEl.style.color = "";
+        }
+        // The route always answers 200 once the body is valid: an upstream
+        // failure comes back as {ok:false, error} rather than a 502 the
+        // API layer would mistake for OUR backend being down.
+        var data = await apiPost("/google-photos/test-connection", { shared_album_url: url });
+        restore();
+        if (!data || !data.ok) {
+            var msg = (data && data.error) || apiLastError() || "Request failed";
+            if (statusEl) {
+                statusEl.textContent = msg;
+                statusEl.style.color = "var(--danger)";
+            }
+            showToast("Connection failed: " + msg, "error", 6000);
+            return;
+        }
+
+        var entry = {
+            url: url,
+            album_key: data.album_key || "",
+            title: data.title || "",
+        };
+
+        // The same album pasted under a second link form would mirror twice
+        // into one folder — refuse it.
+        var duplicate = _savedAlbums.find(function (a) {
+            return a.url !== url && entry.album_key && a.album_key === entry.album_key;
+        });
+        if (duplicate) {
+            if (statusEl) {
+                statusEl.textContent = "This album is already in the list";
+                statusEl.style.color = "var(--danger)";
+            }
+            showToast("That album is already saved", "error", 5000);
+            return;
+        }
+
+        var replaced = false;
+        _savedAlbums = _savedAlbums.map(function (a) {
+            if (a.url !== url) return a;
+            replaced = true;
+            return entry;
+        });
+        if (!replaced) _savedAlbums.push(entry);
+
+        var saved = await apiPut("/config/sync", { google_photos: { albums: _savedAlbums } });
+        if (!saved) {
+            if (statusEl) {
+                statusEl.textContent = apiLastError() || "Failed to save";
+                statusEl.style.color = "var(--danger)";
+            }
+            return;
+        }
+
+        // From here on the row is saved: the X becomes the danger variant.
+        row._albumEntry = entry;
+        _styleRemoveButton(row.querySelector(".gphotos-album-remove"), true);
+        if (statusEl) {
+            statusEl.textContent = data.message || "Saved";
+            statusEl.style.color = "var(--text)";
+        }
+        showToast("Album saved!", "success");
+    }
+
+    /** Remove a row: confirm for saved albums, plain drop for unsaved ones. */
+
+    async function _removeAlbumRow(row, entry) {
+        if (!entry || !entry.album_key) {
+            // Never saved: nothing on disk, nothing to confirm.
+            row.remove();
+            return;
+        }
+        var ok = await confirmDialog(
+            "Remove “" + (entry.title || entry.url) + "”?\n\n" +
+                "This deletes the album's downloaded photos from the frame " +
+                "and removes the row. The photos stay in Google Photos.",
+            { title: "Remove album?", okText: "Remove", danger: true }
+        );
+        if (!ok) return;
+
+        var result = await apiPost("/google-photos/remove-album", { album_key: entry.album_key });
+        if (result && result.status === "ok") {
+            _savedAlbums = _savedAlbums.filter(function (a) {
+                return a.album_key !== entry.album_key;
+            });
+            row.remove();
+            showToast(
+                "Album removed — " + (result.deleted_files || 0) + " file(s) deleted",
+                "info"
+            );
+        } else {
+            showToast(
+                "Could not remove album: " +
+                    ((result && (result.error || result.message)) || apiLastError() || "unknown error"),
+                "error",
+                6000
+            );
+        }
+    }
+
     async function loadGooglePhotos() {
         var config = await apiGet("/config");
         if (!config) return;
 
         var cfg = (config.sync && config.sync.google_photos) || {};
         setChecked("cfg-gphotos-enabled", cfg.enabled || false);
-        setValue("cfg-gphotos-album-url", cfg.shared_album_url || "");
         setValue("cfg-gphotos-sync-dir", cfg.sync_dir || "media/sync/google_photos/");
-        setValue("cfg-gphotos-interval", ((cfg.poll_interval_seconds || 3600) / 3600).toFixed(1));
+        setValue("cfg-gphotos-interval", ((cfg.poll_interval_seconds || 21600) / 3600).toFixed(1));
         setChecked("cfg-gphotos-strict", cfg.strict_sync !== false);
         _toggleInterval(cfg.enabled || false);
-        _toggleRemoveAlbumBtn();
+        _savedAlbums = Array.isArray(cfg.albums)
+            ? cfg.albums.filter(function (a) { return a && a.url; })
+            : [];
+        renderAlbums();
 
         // Resume polling if a sync is already running.
         var statusData = await refreshStatus();
@@ -265,65 +470,8 @@ import { loadMedia } from "./media-page.js";
             _toggleInterval(this.checked);
         });
 
-        document.getElementById("cfg-gphotos-album-url")?.addEventListener("input", function () {
-            _toggleRemoveAlbumBtn();
-        });
-
-        // -- Remove Album --
-        document.getElementById("btn-remove-gphotos-album")?.addEventListener("click", async function () {
-            if (!(await confirmDialog(
-                "Remove the shared album?\n\nThis clears the album URL and deletes all downloaded photos in the sync folder.",
-                { danger: true, okText: "Remove" }
-            ))) return;
-            var restore = setButtonBusy(this, "Removing…");
-            var result = await apiPost("/google-photos/remove-album", {});
-            restore();
-            if (result && result.status === "ok") {
-                var field = document.getElementById("cfg-gphotos-album-url");
-                if (field) field.value = "";
-                var resultEl = document.getElementById("gphotos-test-result");
-                if (resultEl) { resultEl.textContent = ""; resultEl.style.color = ""; }
-                _toggleRemoveAlbumBtn();
-                showToast(
-                    "Album removed — deleted " + (result.deleted_files || 0)
-                        + " file" + (result.deleted_files === 1 ? "" : "s"),
-                    "success"
-                );
-                if (typeof loadMedia === "function") loadMedia();
-            } else {
-                showToast("Failed to remove album", "error");
-            }
-        });
-
-        // -- Test Connection --
-        document.getElementById("btn-test-gphotos")?.addEventListener("click", async function () {
-            var resultEl = document.getElementById("gphotos-test-result");
-            var restore = setButtonBusy(this, "Testing…");
-            if (resultEl) { resultEl.textContent = "Testing…"; resultEl.style.color = ""; }
-
-            var payload = { shared_album_url: _albumUrl() };
-            // The route always answers 200 once the body is valid: an upstream
-            // failure comes back as {ok:false, error} rather than a 502 the
-            // API layer would mistake for OUR backend being down.
-            var data = await apiPost("/google-photos/test-connection", payload);
-            restore();
-            if (!data) {
-                if (resultEl) {
-                    resultEl.textContent = apiLastError() || "Request failed";
-                    resultEl.style.color = "var(--danger)";
-                }
-                return;
-            }
-            if (data.ok) {
-                if (resultEl) { resultEl.textContent = data.message; resultEl.style.color = "var(--text)"; }
-                showToast("Shared album found!", "success");
-                // Persist the link that was just proven to work, so Sync Now
-                // works without a separate save step.
-                await apiPut("/config/sync", { google_photos: payload });
-            } else {
-                if (resultEl) { resultEl.textContent = data.error || "Unknown error"; resultEl.style.color = "var(--danger)"; }
-                showToast("Connection failed: " + (data.error || "unknown error"), "error", 6000);
-            }
+        document.getElementById("btn-add-gphotos-album")?.addEventListener("click", function () {
+            addAlbumRow(null, true);
         });
 
         // -- Save Settings --
@@ -332,11 +480,11 @@ import { loadMedia } from "./media-page.js";
             var result = await apiPut("/config/sync", {
                 google_photos: {
                     enabled: document.getElementById("cfg-gphotos-enabled").checked,
-                    shared_album_url: _albumUrl(),
                     sync_dir: document.getElementById("cfg-gphotos-sync-dir").value,
                     strict_sync: document.getElementById("cfg-gphotos-strict").checked,
                     poll_interval_seconds:
-                        Math.round(parseFloat(document.getElementById("cfg-gphotos-interval").value) * 3600) || 3600,
+                        Math.round(parseFloat(document.getElementById("cfg-gphotos-interval").value) * 3600) || 21600,
+                    albums: _savedAlbums,
                 },
             });
             restore();

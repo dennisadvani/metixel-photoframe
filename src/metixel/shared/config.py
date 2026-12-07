@@ -100,16 +100,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "google_photos": {
             "enabled": False,
-            # A public shared-album link (Google Photos → album → Share →
-            # Create link).  The frame mirrors that whole album, re-reading it
-            # every poll; it uses Google's undocumented share page, so a format
-            # change surfaces as a clear sync error.
+            # One entry per shared album:
+            #   {"url": <share link>, "album_key": <Google album id>,
+            #    "title": <album name>}
+            # ``album_key`` names the album's ``album_<album_key>/`` subfolder
+            # and is resolved from the share page when the row is saved.
+            "albums": [],
+            # Legacy single-album link — migrated into ``albums`` on load.
             "shared_album_url": "",
             # On by default: a frame that shows "the album" should drop photos
             # taken out of it.  Deletes are still skipped after a partial read.
             "strict_sync": True,
             "sync_dir": "media/sync/google_photos/",
-            "poll_interval_seconds": 3600,  # 60 minutes
+            "poll_interval_seconds": 21600,  # 6 hours
         },
         "local": {
             "enabled": True,
@@ -577,6 +580,7 @@ class Config:
             merged = deepcopy(DEFAULT_CONFIG)
             _deep_merge(merged, data)
             retired = _drop_retired_keys(merged)
+            migrated = _migrate_google_photos_albums(merged)
             logger.info("Config loaded from %s", path)
             config = cls(merged)
         else:
@@ -587,10 +591,11 @@ class Config:
             config = cls()
             config._randomise_auto_update_schedule()
             retired = False
+            migrated = False
 
         started_without_config = not path.exists()
         applied = config._apply_init_overlay(path)
-        if started_without_config or applied or retired:
+        if started_without_config or applied or retired or migrated:
             config.save(path)
         return config
 
@@ -770,6 +775,33 @@ def _drop_retired_keys(data: dict[str, Any]) -> bool:
                 del target[key]
                 removed = True
     return removed
+
+
+def _migrate_google_photos_albums(data: dict[str, Any]) -> bool:
+    """Move the legacy single ``shared_album_url`` into the ``albums`` list.
+
+    The frame used to mirror one shared album named by a single string; it now
+    mirrors a list of them.  Also drops the retired per-row ``enabled`` key —
+    the per-album toggle was removed again; the master switch gates the whole
+    source.  Returns True when a migration ran, so the caller re-saves the
+    file once and neither change is ever applied twice.
+    """
+    gp = (data.get("sync") or {}).get("google_photos")
+    if not isinstance(gp, dict):
+        return False
+    changed = False
+    albums = gp.get("albums")
+    if isinstance(albums, list):
+        for entry in albums:
+            if isinstance(entry, dict) and "enabled" in entry:
+                entry.pop("enabled")
+                changed = True
+    legacy = str(gp.get("shared_album_url") or "").strip()
+    if legacy and not (isinstance(albums, list) and albums):
+        gp["albums"] = [{"url": legacy, "album_key": "", "title": ""}]
+        gp["shared_album_url"] = ""
+        changed = True
+    return changed
 
 
 def _deep_merge(base: dict, overlay: dict) -> None:

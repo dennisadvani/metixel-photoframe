@@ -1,13 +1,14 @@
 // Sources page (Immich + Google Photos): fields load, and the Google Photos
-// card's interactive flows (Test Connection, Save, Sync Now, Cancel) are
-// exercised against STUBBED /api/google-photos/* + /api/config/sync routes,
-// so nothing here touches Google or the frame's real config.  The Immich
-// Sync Now / Fetch Albums buttons remain deliberately unclicked — they would
-// start a real download (which logs console errors on failure).
+// card's interactive flows (row Save, row X / confirm / discard, bottom Save,
+// Sync Now, Cancel) are exercised against STUBBED /api/google-photos/* +
+// /api/config/sync routes, so nothing here touches Google or the frame's real
+// config.  The Immich Sync Now / Fetch Albums buttons remain deliberately
+// unclicked — they would start a real download (console errors on failure).
 const { test, expect } = require("@playwright/test");
 const { goToPage, collectErrors, expectNoErrors } = require("./helpers");
 
 const GPHOTOS_TEST_URL = "https://photos.app.goo.gl/TestAlbum123";
+const GPHOTOS_TEST_URL_2 = "https://photos.app.goo.gl/TestAlbum456";
 
 // Fulfill a route with a JSON body (and optional status).
 function fulfillJson(route, body, status = 200) {
@@ -38,21 +39,27 @@ test.describe("sync", () => {
         const errors = collectErrors(page);
         await goToPage(page, "sources");
         for (const id of [
-            "cfg-gphotos-album-url",
-            "btn-test-gphotos",
+            "btn-add-gphotos-album",
             "cfg-gphotos-strict",
             "btn-save-gphotos",
             "btn-gphotos-sync-now",
         ]) {
             await expect(page.locator("#" + id)).toBeVisible();
         }
-        // The retired Picker mode's controls are gone for good.
+        // The album-row container is empty on a fresh frame — assert it is
+        // present rather than visible (a zero-height div reads as hidden).
+        await expect(page.locator("#gphotos-albums-list")).toBeAttached();
+        // The retired Picker mode's controls are gone for good, as is the
+        // single-album link field the row list replaced.
         for (const id of [
             "cfg-gphotos-mode",
             "cfg-gphotos-client-id",
             "cfg-gphotos-client-secret",
             "cfg-gphotos-refresh-token",
             "btn-gphotos-pick",
+            "cfg-gphotos-album-url",
+            "btn-test-gphotos",
+            "btn-remove-gphotos-album",
         ]) {
             await expect(page.locator("#" + id)).toHaveCount(0);
         }
@@ -69,7 +76,39 @@ test.describe("sync", () => {
 // ---------------------------------------------------------------------------
 
 test.describe("google photos card (stubbed API)", () => {
-    test("test connection shows the album and persists the proven link", async ({ page }) => {
+    // The card renders the frame's SAVED album rows on load, so stub the
+    // config READ too: the tests start from an empty list no matter what the
+    // frame's real config holds.  ("**/api/config" does not match
+    // "/api/config/sync" — the glob must cover the whole URL.)
+    test.beforeEach(async ({ page }) => {
+        await page.route("**/api/config", async (route) => {
+            const response = await route.fetch();
+            const body = await response.json();
+            body.sync = body.sync || {};
+            body.sync.google_photos = {
+                ...(body.sync.google_photos || {}),
+                albums: [],
+            };
+            await route.fulfill({ response, body: JSON.stringify(body) });
+        });
+    });
+
+    test("add album shows an empty row with Save and a plain discard X", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        await page.locator("#btn-add-gphotos-album").click();
+
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row");
+        await expect(row).toHaveCount(1);
+        await expect(row.locator("input[type=url]")).toBeVisible();
+        await expect(row.locator(".gphotos-album-save")).toHaveText("Save");
+        // Unsaved: the X is the plain discard variant, not the danger one.
+        await expect(row.locator(".gphotos-album-remove")).toHaveClass(/btn--secondary/);
+        expectNoErrors(errors);
+    });
+
+    test("row save tests the link and persists the row", async ({ page }) => {
         const errors = collectErrors(page);
         await goToPage(page, "sources");
 
@@ -80,6 +119,7 @@ test.describe("google photos card (stubbed API)", () => {
                 message: "Read “Holiday” — 42 photo(s) on the first page",
                 count: 42,
                 title: "Holiday",
+                album_key: "KEY1",
                 has_more_pages: false,
             })
         );
@@ -88,17 +128,27 @@ test.describe("google photos card (stubbed API)", () => {
             return fulfillJson(route, { status: "ok" });
         });
 
-        await page.locator("#cfg-gphotos-album-url").fill(GPHOTOS_TEST_URL);
-        await page.locator("#btn-test-gphotos").click();
+        await page.locator("#btn-add-gphotos-album").click();
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+        await row.locator(".gphotos-album-save").click();
 
-        await expect(page.locator("#gphotos-test-result")).toContainText("42 photo(s)");
-        await expect(page.locator(".toast").filter({ hasText: "Shared album found!" })).toBeVisible();
-        // A proven link is auto-saved so Sync Now works without a second step.
-        expect(saved).toEqual([{ google_photos: { shared_album_url: GPHOTOS_TEST_URL } }]);
+        await expect(row.locator(".gphotos-album-status")).toContainText("42 photo(s)");
+        await expect(page.locator(".toast").filter({ hasText: "Album saved!" })).toBeVisible();
+        // The X turns into the danger variant once the row is saved.
+        await expect(row.locator(".gphotos-album-remove")).toHaveClass(/btn--danger/);
+        expect(saved).toHaveLength(1);
+        expect(saved[0].google_photos.albums).toEqual([
+            {
+                url: GPHOTOS_TEST_URL,
+                album_key: "KEY1",
+                title: "Holiday",
+            },
+        ]);
         expectNoErrors(errors);
     });
 
-    test("test connection failure is shown and nothing is saved", async ({ page }) => {
+    test("row save failure shows the error and saves nothing", async ({ page }) => {
         const errors = collectErrors(page);
         await goToPage(page, "sources");
 
@@ -111,16 +161,148 @@ test.describe("google photos card (stubbed API)", () => {
             return fulfillJson(route, { status: "ok" });
         });
 
-        await page.locator("#cfg-gphotos-album-url").fill(GPHOTOS_TEST_URL);
-        await page.locator("#btn-test-gphotos").click();
+        await page.locator("#btn-add-gphotos-album").click();
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+        await row.locator(".gphotos-album-save").click();
 
-        await expect(page.locator("#gphotos-test-result")).toContainText("Album not found");
+        await expect(row.locator(".gphotos-album-status")).toContainText("Album not found");
         await expect(page.locator(".toast--error")).toContainText("Connection failed");
         expect(configSaved).toBe(false);
         expectNoErrors(errors);
     });
 
-    test("save sends the full google_photos payload", async ({ page }) => {
+    test("row save refuses the same album under a second link", async ({ page }) => {
+        await goToPage(page, "sources");
+
+        const saved = [];
+        // Both links resolve to the same album id.
+        await page.route("**/api/google-photos/test-connection", (route) =>
+            fulfillJson(route, {
+                ok: true,
+                message: "Read “Holiday”",
+                count: 1,
+                title: "Holiday",
+                album_key: "KEY1",
+            })
+        );
+        await page.route("**/api/config/sync", (route) => {
+            saved.push(route.request().postDataJSON());
+            return fulfillJson(route, { status: "ok" });
+        });
+
+        await page.locator("#btn-add-gphotos-album").click();
+        const row1 = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row1.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+        await row1.locator(".gphotos-album-save").click();
+        await expect(row1.locator(".gphotos-album-remove")).toHaveClass(/btn--danger/);
+
+        await page.locator("#btn-add-gphotos-album").click();
+        const row2 = page.locator("#gphotos-albums-list .gphotos-album-row").nth(1);
+        await row2.locator("input[type=url]").fill(GPHOTOS_TEST_URL_2);
+        await row2.locator(".gphotos-album-save").click();
+
+        await expect(row2.locator(".gphotos-album-status")).toContainText("already in the list");
+        expect(saved).toHaveLength(1); // only the first row was persisted
+    });
+
+    test("remove album confirms, calls the endpoint and drops the row", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        await page.route("**/api/google-photos/test-connection", (route) =>
+            fulfillJson(route, {
+                ok: true,
+                message: "Read “Holiday”",
+                count: 1,
+                title: "Holiday",
+                album_key: "KEY1",
+            })
+        );
+        await page.route("**/api/config/sync", (route) => fulfillJson(route, { status: "ok" }));
+
+        let removeBody = null;
+        await page.route("**/api/google-photos/remove-album", (route) => {
+            removeBody = route.request().postDataJSON();
+            return fulfillJson(route, { status: "ok", deleted_files: 7 });
+        });
+
+        await page.locator("#btn-add-gphotos-album").click();
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+        await row.locator(".gphotos-album-save").click();
+        await expect(row.locator(".gphotos-album-remove")).toHaveClass(/btn--danger/);
+
+        await row.locator(".gphotos-album-remove").click();
+
+        // The confirmation dialog gates the destructive call.
+        const modal = page.locator("#confirm-modal");
+        await expect(modal).toHaveClass(/open/);
+        await expect(page.locator("#confirm-message")).toContainText("downloaded photos");
+        await page.locator("#confirm-ok").click();
+
+        await expect(page.locator(".toast").filter({ hasText: "7 file(s) deleted" })).toBeVisible();
+        expect(removeBody).toEqual({ album_key: "KEY1" });
+        await expect(page.locator("#gphotos-albums-list .gphotos-album-row")).toHaveCount(0);
+        expectNoErrors(errors);
+    });
+
+    test("remove album cancel leaves the row untouched", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        await page.route("**/api/google-photos/test-connection", (route) =>
+            fulfillJson(route, {
+                ok: true,
+                message: "Read “Holiday”",
+                count: 1,
+                title: "Holiday",
+                album_key: "KEY1",
+            })
+        );
+        await page.route("**/api/config/sync", (route) => fulfillJson(route, { status: "ok" }));
+        let removeCalled = 0;
+        await page.route("**/api/google-photos/remove-album", (route) => {
+            removeCalled++;
+            return fulfillJson(route, { status: "ok", deleted_files: 0 });
+        });
+
+        await page.locator("#btn-add-gphotos-album").click();
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+        await row.locator(".gphotos-album-save").click();
+
+        await row.locator(".gphotos-album-remove").click();
+        await page.locator("#confirm-cancel").click();
+
+        expect(removeCalled).toBe(0);
+        await expect(page.locator("#gphotos-albums-list .gphotos-album-row")).toHaveCount(1);
+        expectNoErrors(errors);
+    });
+
+    test("unsaved row's X discards it without confirm or API call", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        let removeCalled = 0;
+        await page.route("**/api/google-photos/remove-album", (route) => {
+            removeCalled++;
+            return fulfillJson(route, { status: "ok", deleted_files: 0 });
+        });
+
+        await page.locator("#btn-add-gphotos-album").click();
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+
+        await row.locator(".gphotos-album-remove").click();
+
+        expect(removeCalled).toBe(0);
+        await expect(page.locator("#confirm-modal")).not.toHaveClass(/open/);
+        await expect(page.locator("#gphotos-albums-list .gphotos-album-row")).toHaveCount(0);
+        expectNoErrors(errors);
+    });
+
+    test("bottom save sends the global settings", async ({ page }) => {
         await goToPage(page, "sources");
 
         const saved = [];
@@ -128,23 +310,39 @@ test.describe("google photos card (stubbed API)", () => {
             saved.push(route.request().postDataJSON());
             return fulfillJson(route, { status: "ok" });
         });
+        await page.route("**/api/google-photos/test-connection", (route) =>
+            fulfillJson(route, {
+                ok: true,
+                message: "Read “Holiday”",
+                count: 1,
+                title: "Holiday",
+                album_key: "KEY1",
+            })
+        );
+
+        // One saved row, re-sent unchanged by the bottom save.
+        await page.locator("#btn-add-gphotos-album").click();
+        const row = page.locator("#gphotos-albums-list .gphotos-album-row").first();
+        await row.locator("input[type=url]").fill(GPHOTOS_TEST_URL);
+        await row.locator(".gphotos-album-save").click();
 
         await page.locator("#cfg-gphotos-enabled").check();
-        await page.locator("#cfg-gphotos-album-url").fill(GPHOTOS_TEST_URL);
         await page.locator("#cfg-gphotos-sync-dir").fill("media/sync/google_photos/");
         await page.locator("#cfg-gphotos-interval").fill("2.5");
         await page.locator("#cfg-gphotos-strict").check();
         await page.locator("#btn-save-gphotos").click();
 
         await expect(page.locator(".toast").filter({ hasText: "settings saved" })).toBeVisible();
-        expect(saved).toHaveLength(1);
-        expect(saved[0].google_photos).toEqual({
-            enabled: true,
-            shared_album_url: GPHOTOS_TEST_URL,
-            sync_dir: "media/sync/google_photos/",
-            strict_sync: true,
-            poll_interval_seconds: 9000, // 2.5 h
-        });
+        // Two PUTs: the row save above, then the bottom save.
+        expect(saved).toHaveLength(2);
+        const gp = saved[1].google_photos;
+        expect(gp.enabled).toBe(true);
+        expect(gp.sync_dir).toBe("media/sync/google_photos/");
+        expect(gp.strict_sync).toBe(true);
+        expect(gp.poll_interval_seconds).toBe(9000); // 2.5 h
+        expect(gp.albums).toEqual([
+            { url: GPHOTOS_TEST_URL, album_key: "KEY1", title: "Holiday" },
+        ]);
     });
 
     test("sync now shows live progress, cancel stops it, result renders", async ({ page }) => {
@@ -175,6 +373,7 @@ test.describe("google photos card (stubbed API)", () => {
                         total: 10,
                         processed: 3,
                         current_file: "gphoto_abc123",
+                        album: "Holiday",
                         syncing: true,
                         timestamp: now,
                     },
@@ -187,8 +386,19 @@ test.describe("google photos card (stubbed API)", () => {
                     started_at: now - 8,
                     finished_at: now,
                     duration_seconds: 8,
-                    album_title: "Holiday",
-                    album_pages: 1,
+                    albums: [
+                        {
+                            album_key: "KEY1",
+                            title: "Holiday",
+                            album_pages: 1,
+                            total_remote: 10,
+                            downloaded: 3,
+                            skipped: 7,
+                            deleted: 0,
+                            errors: [],
+                            success: true,
+                        },
+                    ],
                     total_remote: 10,
                     downloaded: 3,
                     skipped: 7,
@@ -196,16 +406,25 @@ test.describe("google photos card (stubbed API)", () => {
                     errors: ["Cancelled by user"],
                     success: false,
                 },
-                progress: { phase: "cancelled", total: 0, processed: 0, current_file: "", syncing: false, timestamp: now },
+                progress: {
+                    phase: "cancelled",
+                    total: 0,
+                    processed: 0,
+                    current_file: "",
+                    album: "",
+                    syncing: false,
+                    timestamp: now,
+                },
             });
         });
 
         await page.locator("#btn-gphotos-sync-now").click();
         await expect(page.locator(".toast").filter({ hasText: "Sync started" })).toBeVisible();
 
-        // Live progress: phase, counter, current file, and the Cancel button.
+        // Live progress: phase (with the album), counter, current file, and
+        // the Cancel button.
         await expect(page.locator("#gphotos-progress")).toBeVisible();
-        await expect(page.locator("#gphotos-progress-phase")).toHaveText("Downloading");
+        await expect(page.locator("#gphotos-progress-phase")).toHaveText("Downloading — Holiday");
         await expect(page.locator("#gphotos-progress-count")).toHaveText("3 / 10");
         await expect(page.locator("#gphotos-current-file")).toHaveText("gphoto_abc123");
         await expect(page.locator("#btn-gphotos-cancel-sync")).toBeVisible();
@@ -233,7 +452,7 @@ test.describe("google photos card (stubbed API)", () => {
                 {
                     status: "error",
                     error: "No Google Photos shared album link is set",
-                    hint: "Paste the album's share link, then test the connection",
+                    hint: "Paste the album's share link, then save the row",
                 },
                 400
             )
@@ -254,73 +473,5 @@ test.describe("google photos card (stubbed API)", () => {
         await expect(intervalRow).toBeHidden();
         await page.locator("#cfg-gphotos-enabled").check();
         await expect(intervalRow).toBeVisible();
-    });
-
-    test("remove album button follows the album URL field", async ({ page }) => {
-        await goToPage(page, "sources");
-
-        const removeBtn = page.locator("#btn-remove-gphotos-album");
-        const urlField = page.locator("#cfg-gphotos-album-url");
-
-        // No album URL set → the button stays out of the way.
-        await urlField.fill("");
-        await expect(removeBtn).toBeHidden();
-
-        // A URL typed in reveals it.
-        await urlField.fill(GPHOTOS_TEST_URL);
-        await expect(removeBtn).toBeVisible();
-
-        // Clearing the field hides it again.
-        await urlField.fill("");
-        await expect(removeBtn).toBeHidden();
-    });
-
-    test("remove album confirms, calls the endpoint and clears the field", async ({ page }) => {
-        const errors = collectErrors(page);
-        await goToPage(page, "sources");
-
-        let removeCalled = 0;
-        await page.route("**/api/google-photos/remove-album", (route) => {
-            removeCalled++;
-            return fulfillJson(route, { status: "ok", deleted_files: 7 });
-        });
-
-        const urlField = page.locator("#cfg-gphotos-album-url");
-        await urlField.fill(GPHOTOS_TEST_URL);
-        await page.locator("#btn-remove-gphotos-album").click();
-
-        // The confirmation dialog gates the destructive call.
-        const modal = page.locator("#confirm-modal");
-        await expect(modal).toHaveClass(/open/);
-        await expect(page.locator("#confirm-message")).toContainText("deletes all downloaded photos");
-        await page.locator("#confirm-ok").click();
-
-        await expect(page.locator(".toast").filter({ hasText: "deleted 7 files" })).toBeVisible();
-        expect(removeCalled).toBe(1);
-        await expect(urlField).toHaveValue("");
-        await expect(page.locator("#btn-remove-gphotos-album")).toBeHidden();
-        expectNoErrors(errors);
-    });
-
-    test("remove album cancel leaves everything untouched", async ({ page }) => {
-        const errors = collectErrors(page);
-        await goToPage(page, "sources");
-
-        let removeCalled = 0;
-        await page.route("**/api/google-photos/remove-album", (route) => {
-            removeCalled++;
-            return fulfillJson(route, { status: "ok", deleted_files: 0 });
-        });
-
-        const urlField = page.locator("#cfg-gphotos-album-url");
-        await urlField.fill(GPHOTOS_TEST_URL);
-        await page.locator("#btn-remove-gphotos-album").click();
-
-        await page.locator("#confirm-cancel").click();
-
-        expect(removeCalled).toBe(0);
-        await expect(urlField).toHaveValue(GPHOTOS_TEST_URL);
-        await expect(page.locator("#btn-remove-gphotos-album")).toBeVisible();
-        expectNoErrors(errors);
     });
 });

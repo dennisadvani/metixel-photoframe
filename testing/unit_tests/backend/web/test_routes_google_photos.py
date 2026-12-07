@@ -181,47 +181,120 @@ class TestTestConnection:
 
 
 class TestRemoveAlbum:
-    def test_clears_url_and_deletes_photos(self, client, mock_state, tmp_path) -> None:
+    @staticmethod
+    def _two_albums(sync_dir) -> dict:
+        """Two configured albums, each with its own folder of downloads."""
+        for key in ("KEY1", "KEY2"):
+            d = sync_dir / f"album_{key}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"gphoto_{key}.jpg").write_bytes(b"X")
+        return {
+            "albums": [
+                {"url": "https://photos.app.goo.gl/one", "album_key": "KEY1", "title": "Holiday"},
+                {"url": "https://photos.app.goo.gl/two", "album_key": "KEY2", "title": "Wedding"},
+            ],
+            "sync_dir": str(sync_dir),
+        }
+
+    def test_removes_only_the_named_album(self, client, mock_state, tmp_path) -> None:
         sync_dir = tmp_path / "gphotos"
         sync_dir.mkdir()
-        (sync_dir / "photo.jpg").write_bytes(b"X")
-        (sync_dir / "video.mp4").write_bytes(b"Y")
+        mock_state.update_config("sync", {"google_photos": self._two_albums(sync_dir)})
+
+        resp = client.post("/api/google-photos/remove-album", json={"album_key": "KEY1"})
+
+        assert resp.status_code == 200
+        data = json.loads(resp.data)
+        assert data["status"] == "ok"
+        assert data["deleted_files"] == 1  # the one file in KEY1's folder
+        # KEY1's row and folder are gone; KEY2 is untouched.
+        assert not (sync_dir / "album_KEY1").exists()
+        assert (sync_dir / "album_KEY2" / "gphoto_KEY2.jpg").exists()
+        rows = mock_state.config.sync["google_photos"]["albums"]
+        assert [r["album_key"] for r in rows] == ["KEY2"]
+        assert sync_dir.is_dir()
+
+    def test_accepts_a_url_instead_of_a_key(self, client, mock_state, tmp_path) -> None:
+        sync_dir = tmp_path / "gphotos"
+        sync_dir.mkdir()
+        mock_state.update_config("sync", {"google_photos": self._two_albums(sync_dir)})
+
+        resp = client.post(
+            "/api/google-photos/remove-album", json={"url": "https://photos.app.goo.gl/two"}
+        )
+
+        assert resp.status_code == 200
+        rows = mock_state.config.sync["google_photos"]["albums"]
+        assert [r["album_key"] for r in rows] == ["KEY1"]
+        assert (sync_dir / "album_KEY1").is_dir()
+        assert not (sync_dir / "album_KEY2").exists()
+
+    def test_leaves_user_files_alone(self, client, mock_state, tmp_path) -> None:
+        """The sync dir is user-configurable: user files, user folders and
+        non-album directories must survive the album removal untouched."""
+        sync_dir = tmp_path / "gphotos"
+        sync_dir.mkdir()
+        mock_state.update_config("sync", {"google_photos": self._two_albums(sync_dir)})
+        user_dir = sync_dir / "my-photos"
+        user_dir.mkdir()
+        (user_dir / "holiday.jpg").write_bytes(b"mine")
+        (sync_dir / "IMG_4521.jpg").write_bytes(b"mine")
+
+        resp = client.post("/api/google-photos/remove-album", json={"album_key": "KEY1"})
+
+        assert resp.status_code == 200
+        assert json.loads(resp.data)["deleted_files"] == 1
+        assert (sync_dir / "IMG_4521.jpg").read_bytes() == b"mine"
+        assert (user_dir / "holiday.jpg").read_bytes() == b"mine"
+        assert (sync_dir / "album_KEY2").is_dir()
+
+    def test_requires_an_identifier(self, client, mock_state, tmp_path) -> None:
+        mock_state.update_config("sync", {"google_photos": self._two_albums(tmp_path / "gphotos")})
+
+        resp = client.post("/api/google-photos/remove-album", json={})
+
+        assert resp.status_code == 400
+        assert mock_state.config.sync["google_photos"]["albums"]  # nothing removed
+
+    def test_unknown_album_is_a_404(self, client, mock_state, tmp_path) -> None:
+        mock_state.update_config("sync", {"google_photos": self._two_albums(tmp_path / "gphotos")})
+
+        resp = client.post("/api/google-photos/remove-album", json={"album_key": "NOPE"})
+
+        assert resp.status_code == 404
+        assert len(mock_state.config.sync["google_photos"]["albums"]) == 2
+
+    def test_row_without_a_key_just_drops_the_row(self, client, mock_state, tmp_path) -> None:
+        """A row that never resolved a key has no folder of its own; removing
+        it is config-only and never an error."""
+        sync_dir = tmp_path / "gphotos"
+        sync_dir.mkdir()
         mock_state.update_config(
             "sync",
             {
                 "google_photos": {
-                    "shared_album_url": "https://photos.app.goo.gl/abc",
+                    "albums": [{"url": "https://photos.app.goo.gl/x", "album_key": ""}],
                     "sync_dir": str(sync_dir),
                 }
             },
         )
 
-        resp = client.post("/api/google-photos/remove-album", json={})
-
-        assert resp.status_code == 200
-        data = json.loads(resp.data)
-        assert data["status"] == "ok"
-        assert data["deleted_files"] == 2
-        # Photos gone, folder itself kept, URL cleared
-        assert list(sync_dir.iterdir()) == []
-        assert sync_dir.is_dir()
-        assert mock_state.config.sync["google_photos"]["shared_album_url"] == ""
-
-    def test_cancels_a_running_sync_first(self, client, fake_syncer) -> None:
-        fake_syncer.is_syncing = True
-
-        resp = client.post("/api/google-photos/remove-album", json={})
-
-        assert resp.status_code == 200
-        fake_syncer.cancel.assert_called_once()
-
-    def test_missing_folder_is_not_an_error(self, client, mock_state, tmp_path) -> None:
-        mock_state.update_config("sync", {"google_photos": {"sync_dir": str(tmp_path / "nope")}})
-
-        resp = client.post("/api/google-photos/remove-album", json={})
+        resp = client.post(
+            "/api/google-photos/remove-album", json={"url": "https://photos.app.goo.gl/x"}
+        )
 
         assert resp.status_code == 200
         assert json.loads(resp.data)["deleted_files"] == 0
+        assert mock_state.config.sync["google_photos"]["albums"] == []
+
+    def test_cancels_a_running_sync_first(self, client, fake_syncer, mock_state, tmp_path) -> None:
+        fake_syncer.is_syncing = True
+        mock_state.update_config("sync", {"google_photos": self._two_albums(tmp_path / "gphotos")})
+
+        resp = client.post("/api/google-photos/remove-album", json={"album_key": "KEY1"})
+
+        assert resp.status_code == 200
+        fake_syncer.cancel.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

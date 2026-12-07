@@ -10,11 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - **Google Photos sync** — a second sync source alongside Immich, on the
-  Sources page. Paste a Google Photos album's share link and the frame mirrors
-  that whole album into `media/sync/google_photos/`, re-reading it on the poll
-  interval like Immich, so photos added to the album arrive on their own. With
-  strict sync on (the default), photos removed from the album leave the frame too — but never
-  after a sync that could only read part of the album.
+  Sources page. Add as many shared albums as you like: paste a Google Photos
+  album's share link into a row and press **Save**; the frame mirrors each
+  whole album into its own `media/sync/google_photos/album_<album key>/`
+  subfolder, keyed on Google's immutable album id (the Immich convention), so
+  renaming the album never renames the folder — re-reading every album
+  on the poll interval, so photos you add arrive on their own. With strict
+  sync on (the default), photos removed from an album leave the frame too — but
+  never after a sync that could only read part of it; album folders no row
+  references (an edited link, a removed row) are removed as well. Upgrades from
+  the earlier flat layout move existing downloads into the album folder instead
+  of re-fetching them. The **X** on a row removes one album after a
+  confirmation — its row and its folder, never the others — and discards an
+  unsaved row outright. The single-link config of the first release migrates
+  into a one-row list automatically.
 
   No Google account access is involved. Google retired the Library API's read
   scopes on 31 March 2025, so the album's public share page is read instead

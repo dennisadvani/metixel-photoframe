@@ -281,32 +281,53 @@ saved_count, error_count}` with HTTP 201 when anything was saved, else 400.
   "timeout" | "error">, "error": "..."}`.
 
 ### Google Photos
-The frame mirrors one public shared album, set by
-`sync.google_photos.shared_album_url` (a `photos.app.goo.gl/…` or
-`photos.google.com/share/…` link).  There is no Google account access: Google's
-Library API can no longer read user albums (March 2025), so the album's public
-share page is read instead.  That page is **undocumented** and can change
-without notice; a format change shows up as a clear sync error.
+The frame mirrors every configured shared album, set by
+`sync.google_photos.albums` — a list of
+`{"url", "album_key", "title"}` rows, each a
+`photos.app.goo.gl/…` or `photos.google.com/share/…` link.  `album_key` and
+`title` are resolved from the share page when a row is saved (and written back
+after the first sync of a row that lacked them); `album_key` names the
+album's `album_<album_key>/` subfolder.  The legacy single
+`shared_album_url` key is migrated into a one-row list on load.  There is no
+Google account access: Google's Library API can no longer read user albums
+(March 2025), so the album's public share page is read instead.  That page is
+**undocumented** and can change without notice; a format change shows up as a
+clear sync error.
 
-- `POST /api/google-photos/sync` — Re-read the album and download what is new
-  (runs in the background; poll `GET /api/google-photos/status`).  `400` when
-  no album link is set
+- `POST /api/google-photos/sync` — Re-read every album and download
+  what is new (runs in the background; poll `GET /api/google-photos/status`).
+  `400` when no album row is set
 - `GET /api/google-photos/status` — `{"status", "configured", "last_sync",
   "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
-  carries `album_title`, `album_pages`, `total_remote`, `downloaded`,
-  `skipped`, `deleted` and `errors`
+  carries an `albums` array (one entry per album: `album_key`, `title`,
+  `album_pages`, `total_remote`, `downloaded`, `skipped`, `deleted`, `errors`,
+  `success`) plus aggregate `total_remote`, `downloaded`, `skipped`, `deleted`
+  and `errors`
 - `POST /api/google-photos/cancel` — Cancel the running sync (finishes the
   current download, then aborts)
-- `POST /api/google-photos/test-connection` — Read the album's first page.
-  Body (optional, the configured link is used when omitted):
+- `POST /api/google-photos/test-connection` — Read an album's first page.
+  Body (optional, the first configured row's link is used when omitted):
   `{"shared_album_url": "https://photos.app.goo.gl/..."}`.  Answers
   `{"ok": true, "message": "...", "count": N, "title": "...",
-  "has_more_pages": bool}` or `{"ok": false, "error": "..."}` — always HTTP
-  `200` once the body is valid
+  "album_key": "...", "has_more_pages": bool}` or
+  `{"ok": false, "error": "..."}` — always HTTP `200` once the body is valid
 
-With `sync.google_photos.strict_sync` on (the default), files no longer in the album are
-deleted so the sync folder is an exact mirror — but never after a sync that
-could only read part of the album.
+Each album mirrors into `album_<album_key>/` under the sync directory — the
+Immich convention — keyed on Google's immutable album id, so renaming the
+album never renames the folder.  With `sync.google_photos.strict_sync` on (the
+default), files no longer in an album are deleted from its folder so the frame
+shows exactly the configured albums — but never after a sync that could only
+read part of an album, and album folders that no row references (an edited
+link, a removed row) are removed too.  Upgrades from the older flat layout
+move existing `gphoto_*` files into the album folder instead of re-downloading
+them.
+
+- `POST /api/google-photos/remove-album` — Remove one album: the body names it
+  (`{"album_key": "..."}` or `{"url": "..."}`), and the backend drops that row
+  from `sync.google_photos.albums` and deletes its `album_<album_key>/`
+  subfolder.  Every other album's folder, the sync directory itself, and
+  anything the syncer did not write are untouched.  Cancels an in-flight sync
+  first.  Answers `{"status": "ok", "deleted_files": N}`
 
 ### Messages
 - `GET /api/messages/persistent` — Current list of persistent on-screen messages

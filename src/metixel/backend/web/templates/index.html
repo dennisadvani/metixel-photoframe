@@ -619,22 +619,13 @@
 
                     <div class="mt-5 border-t border-border/60"></div>
 
-                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Shared Album Link</div>
-                    <p class="text-text-muted text-[0.76rem] leading-relaxed mb-4">The frame shows one Google Photos album &mdash; all of it. Share the album by link and paste the link below; every sync re-reads the album, so photos you add to it appear on the frame (and, with Strict Sync on, photos you remove leave it). No Google account access is needed.</p>
+                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Shared Albums</div>
+                    <p class="text-text-muted text-[0.76rem] leading-relaxed mb-4">The frame mirrors every album below &mdash; all of it. Share an album by link, paste it into a row and press <em>Save</em>; every sync re-reads each album, so photos you add appear on the frame (and, with Strict Sync on, photos you remove leave it). No Google account access is needed.</p>
                     <p class="text-[0.76rem] leading-relaxed mb-4" style="border-left:3px solid #f0a030;padding:0.6rem 0.8rem;background:var(--bg);border-radius:4px;color:var(--text-secondary)"><strong style="color:#f0a030">Good to know.</strong> Google offers no API for shared albums, so the frame reads the album&rsquo;s public web page the way a browser does. That means: <strong>it can stop working without warning</strong> if Google changes that page (the sync then reports a clear error until Metixel is updated); the album must be <strong>shared by link, so anyone with the link can see the photos</strong>; <strong>videos may fail to download</strong>; and very large albums are paged in, up to 200 pages / 50,000 photos.</p>
-                    <div class="setting-row">
-                        <div class="setting-label">
-                            <span class="text-[0.85rem] font-medium text-text-secondary">Album URL</span>
-                            <span class="text-[0.72rem] text-text-muted leading-snug">In Google Photos open the album &rarr; <em>Share</em> &rarr; <em>Create link</em>, then paste it here. Both <code>photos.app.goo.gl/&hellip;</code> and <code>photos.google.com/share/&hellip;</code> links work.</span>
-                        </div>
-                        <div class="setting-control">
-                            <input type="url" id="cfg-gphotos-album-url" class="input-premium w-56" placeholder="https://photos.app.goo.gl/…">
-                        </div>
-                    </div>
+                    <div id="gphotos-albums-list"></div>
                     <div class="flex items-center gap-3 mt-2">
-                        <button id="btn-test-gphotos" class="btn--secondary btn--sm">Test Connection</button>
-                        <button id="btn-remove-gphotos-album" class="btn--danger btn--sm hidden" title="Clear the album URL and delete the downloaded photos">Remove Album</button>
-                        <span id="gphotos-test-result" class="text-[0.82rem] text-text-muted"></span>
+                        <button id="btn-add-gphotos-album" class="btn--secondary btn--sm">+ Add Album</button>
+                        <span class="text-[0.72rem] text-text-muted">Paste a share link into a row, then Save. The X removes an album and its downloaded photos.</span>
                     </div>
 
                     <div class="mt-5 border-t border-border/60"></div>
@@ -666,7 +657,7 @@
                             <span class="text-[0.85rem] font-medium text-text-secondary">Poll Interval</span>
                         </div>
                         <div class="setting-control">
-                            <input type="number" id="cfg-gphotos-interval" min="0.5" max="24" step="0.5" value="1"
+                            <input type="number" id="cfg-gphotos-interval" min="0.5" max="24" step="0.5" value="6"
                                    class="input-premium w-24 text-right">
                             <span class="text-[0.72rem] text-text-muted">hours</span>
                         </div>
@@ -1764,6 +1755,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=85"></script>
+    <script type="module" src="/static/js/main.js?v=86"></script>
 </body>
 </html>

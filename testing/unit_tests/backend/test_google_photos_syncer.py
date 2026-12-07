@@ -19,6 +19,16 @@ import pytest
 
 ALBUM_URL = "https://photos.google.com/share/SHARE123?key=KEY456"
 
+#: The album_key the ``album_stub`` fixture reports, so downloads land under
+#: ``album_AF1QipAlbum/``.
+STUB_ALBUM_KEY = "AF1QipAlbum"
+
+
+def _album_dir(syncer) -> Path:
+    """The per-album subfolder the syncer writes into."""
+    sync_dir: Path = syncer._sync_dir
+    return sync_dir / f"album_{STUB_ALBUM_KEY}"
+
 
 class FakeResponse:
     """Implements the ``HttpResponse`` port surface."""
@@ -109,7 +119,10 @@ def _make_syncer(tmp_path: Path, http: FakeHttpGateway, cfg: dict | None = None)
 
     config = Config()
     overrides: dict[str, Any] = dict(cfg or {})
-    overrides.setdefault("shared_album_url", ALBUM_URL)
+    overrides.setdefault(
+        "albums",
+        [{"url": ALBUM_URL, "album_key": STUB_ALBUM_KEY, "title": "Holiday"}],
+    )
     overrides.setdefault("sync_dir", str(tmp_path / "gphotos"))
     config.update("sync", {"google_photos": overrides})
     config_path = tmp_path / "config.json"
@@ -142,7 +155,9 @@ def album_stub(monkeypatch):
     """Replace the album reader with a canned listing.
 
     Returns a ``listing`` dict the test can edit before syncing: ``items``,
-    ``pages``, ``truncated``, ``complete``, or ``raise`` (an exception).
+    ``pages``, ``truncated``, ``complete``, ``album_key``, or ``raise`` (an
+    exception).  ``by_url`` maps a share URL to its own listing overrides for
+    multi-album tests; URLs without an entry get the default listing.
     """
     import metixel.backend.sync.google_photos as gp
 
@@ -151,21 +166,23 @@ def album_stub(monkeypatch):
 
     def _fetch_album(url, **kwargs):
         calls.append(url)
-        if listing.get("raise"):
-            raise listing["raise"]
+        per_url = dict(listing.get("by_url", {}).get(url, {}))
+        merged = {**listing, **per_url}
+        if merged.get("raise"):
+            raise merged["raise"]
         on_progress = kwargs.get("on_progress")
         if on_progress:
-            on_progress(len(listing["items"]), listing["pages"])
+            on_progress(len(merged["items"]), merged["pages"])
         payload = {
             "url": url,
-            "title": "Holiday",
-            "album_key": "AF1QipAlbum",
-            "pages": listing["pages"],
-            "truncated": listing["truncated"],
-            "items": list(listing["items"]),
+            "title": merged.get("title", "Holiday"),
+            "album_key": merged.get("album_key", STUB_ALBUM_KEY),
+            "pages": merged["pages"],
+            "truncated": merged["truncated"],
+            "items": list(merged["items"]),
         }
-        if "complete" in listing:
-            payload["complete"] = listing["complete"]
+        if "complete" in merged:
+            payload["complete"] = merged["complete"]
         return payload
 
     monkeypatch.setattr(gp.album, "fetch_album", _fetch_album)
@@ -196,19 +213,30 @@ def _wire(tmp_path: Path, album_stub, items: list[dict], cfg: dict | None = None
 
 
 class TestConfiguration:
-    def test_configured_by_album_url_alone(self, tmp_path: Path) -> None:
+    def test_configured_by_album_rows(self, tmp_path: Path) -> None:
         assert _make_syncer(tmp_path, FakeHttpGateway()).is_configured() is True
 
     def test_short_links_count_as_configured(self, tmp_path: Path) -> None:
         syncer = _make_syncer(
-            tmp_path, FakeHttpGateway(), {"shared_album_url": "https://photos.app.goo.gl/abc"}
+            tmp_path,
+            FakeHttpGateway(),
+            {"albums": [{"url": "https://photos.app.goo.gl/abc"}]},
         )
         assert syncer.is_configured() is True
 
-    @pytest.mark.parametrize("url", ["", "https://example.com/album", "not a url"])
-    def test_missing_or_bad_url_is_not_configured(self, tmp_path: Path, url: str) -> None:
-        syncer = _make_syncer(tmp_path, FakeHttpGateway(), {"shared_album_url": url})
+    @pytest.mark.parametrize("albums", [[], [{"url": ""}], [{}]])
+    def test_rows_without_a_url_are_not_configured(self, tmp_path: Path, albums) -> None:
+        """A row with no link has nothing to sync and is dropped at parse time."""
+        syncer = _make_syncer(tmp_path, FakeHttpGateway(), {"albums": albums})
         assert syncer.is_configured() is False
+
+    def test_legacy_single_url_still_configures(self, tmp_path: Path) -> None:
+        """A config that never went through the load-time migration syncs."""
+        syncer = _make_syncer(
+            tmp_path, FakeHttpGateway(), {"albums": [], "shared_album_url": ALBUM_URL}
+        )
+        assert syncer.is_configured() is True
+        assert [a["url"] for a in syncer._albums] == [ALBUM_URL]
 
     def test_sync_dir_defaults_under_the_data_tree(self, tmp_path: Path) -> None:
         syncer = _make_syncer(tmp_path, FakeHttpGateway(), {"sync_dir": ""})
@@ -239,7 +267,7 @@ class TestConfiguration:
             "sync",
             {
                 "google_photos": {
-                    "shared_album_url": "https://photos.app.goo.gl/other",
+                    "albums": [{"url": "https://photos.app.goo.gl/other"}],
                     "sync_dir": str(tmp_path / "elsewhere"),
                 }
             },
@@ -247,12 +275,12 @@ class TestConfiguration:
 
         syncer._syncing = True
         syncer._reload_config()
-        assert syncer._shared_album_url == ALBUM_URL
+        assert [a["url"] for a in syncer._albums] == [ALBUM_URL]
         assert syncer._sync_dir == original_dir
 
         syncer._syncing = False
         syncer._reload_config()
-        assert syncer._shared_album_url == "https://photos.app.goo.gl/other"
+        assert [a["url"] for a in syncer._albums] == ["https://photos.app.goo.gl/other"]
 
 
 # ---------------------------------------------------------------------------
@@ -319,12 +347,12 @@ class TestSyncCycle:
         assert result.success is True
         assert result.total_remote == 2
         assert result.downloaded == 2
-        assert result.album_title == "Holiday"
+        assert result.albums[0].title == "Holiday"
         assert album_stub["calls"] == [ALBUM_URL]
-        files = sorted(p.name for p in syncer._sync_dir.iterdir())
+        files = sorted(p.name for p in _album_dir(syncer).iterdir())
         assert len(files) == 2
         assert all(f.startswith("gphoto_") and f.endswith(".jpg") for f in files)
-        assert (syncer._sync_dir / files[0]).read_bytes().startswith(b"bytes-")
+        assert (_album_dir(syncer) / files[0]).read_bytes().startswith(b"bytes-")
 
     def test_downloads_send_no_credentials(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("a")])
@@ -349,7 +377,7 @@ class TestSyncCycle:
         result = grown.sync_once()
 
         assert result.downloaded == 2
-        assert len(list(grown._sync_dir.iterdir())) == 3
+        assert len(list(_album_dir(grown).iterdir())) == 3
 
     def test_videos_use_the_video_download_suffix(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("v", video=True)])
@@ -358,7 +386,7 @@ class TestSyncCycle:
 
         assert result.downloaded == 1
         assert any(url.endswith("=dv") for _m, url, _p in syncer._http.calls)
-        assert [p.suffix for p in syncer._sync_dir.iterdir()] == [".mp4"]
+        assert [p.suffix for p in _album_dir(syncer).iterdir()] == [".mp4"]
 
     def test_result_is_persisted_for_the_dashboard(
         self, tmp_path: Path, album_stub, runtime_dir: Path
@@ -369,7 +397,7 @@ class TestSyncCycle:
         status_file = runtime_dir / "google_photos_sync_status.json"
         saved = json.loads(status_file.read_text())
         assert saved["downloaded"] == 1
-        assert saved["album_title"] == "Holiday"
+        assert saved["albums"][0]["title"] == "Holiday"
         # And it survives a fresh syncer instance.
         reloaded = _make_syncer(tmp_path, FakeHttpGateway())
         assert reloaded.get_last_result().downloaded == 1
@@ -406,11 +434,11 @@ class TestSyncCycle:
 
         assert result.downloaded == 0
         assert any("instead of media" in e for e in result.errors)
-        assert list(syncer._sync_dir.iterdir()) == []
+        assert list(_album_dir(syncer).iterdir()) == []
 
     def test_unconfigured_sync_does_not_call_google(self, tmp_path: Path, album_stub) -> None:
         http = FakeHttpGateway()  # every route raises if called
-        syncer = _make_syncer(tmp_path, http, {"shared_album_url": ""})
+        syncer = _make_syncer(tmp_path, http, {"albums": []})
 
         result = syncer.sync_once()
 
@@ -439,7 +467,7 @@ class TestSyncCycle:
         result = syncer.sync_once()
 
         assert result.downloaded == 2
-        assert result.album_pages == 200
+        assert result.albums[0].album_pages == 200
         assert any("could be read" in e for e in result.errors)
         assert result.success is False
 
@@ -484,23 +512,25 @@ class TestSyncCycle:
 class TestStrictSync:
     def test_strict_sync_mirrors_the_album(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": True})
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        removed_from_album = syncer._sync_dir / "gphoto_gone.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        removed_from_album = album_dir / "gphoto_gone.jpg"
         removed_from_album.write_bytes(b"old")
 
         result = syncer.sync_once()
 
         assert result.deleted == 1
         assert not removed_from_album.exists()
-        assert len(list(syncer._sync_dir.iterdir())) == 1
+        assert len(list(album_dir.iterdir())) == 1
 
     def test_strict_sync_leaves_files_it_did_not_write(self, tmp_path: Path, album_stub) -> None:
         """The folder is user-configurable — their own uploads are never ours to delete."""
         syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": True})
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        own_upload = syncer._sync_dir / "IMG_4521.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        own_upload = album_dir / "IMG_4521.jpg"
         own_upload.write_bytes(b"mine")
-        gone_from_album = syncer._sync_dir / "gphoto_gone.jpg"
+        gone_from_album = album_dir / "gphoto_gone.jpg"
         gone_from_album.write_bytes(b"old")
 
         result = syncer.sync_once()
@@ -511,8 +541,9 @@ class TestStrictSync:
 
     def test_strict_sync_is_the_default(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("a")])
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        gone_from_album = syncer._sync_dir / "gphoto_stale.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        gone_from_album = album_dir / "gphoto_stale.jpg"
         gone_from_album.write_bytes(b"old")
 
         result = syncer.sync_once()
@@ -522,8 +553,9 @@ class TestStrictSync:
 
     def test_pull_only_keeps_files_removed_from_the_album(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": False})
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        stray = syncer._sync_dir / "gphoto_stale.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        stray = album_dir / "gphoto_stale.jpg"
         stray.write_bytes(b"old")
 
         result = syncer.sync_once()
@@ -536,8 +568,9 @@ class TestStrictSync:
     ) -> None:
         """A partly-read album must not look like the photos beyond it were removed."""
         syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": True}, complete=False)
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        beyond_page_one = syncer._sync_dir / "gphoto_on_a_later_page.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        beyond_page_one = album_dir / "gphoto_on_a_later_page.jpg"
         beyond_page_one.write_bytes(b"keep")
 
         result = syncer.sync_once()
@@ -549,8 +582,9 @@ class TestStrictSync:
 
     def test_strict_sync_skips_a_truncated_album_too(self, tmp_path: Path, album_stub) -> None:
         syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": True}, truncated=True)
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        stray = syncer._sync_dir / "gphoto_later.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        stray = album_dir / "gphoto_later.jpg"
         stray.write_bytes(b"keep")
 
         result = syncer.sync_once()
@@ -561,8 +595,9 @@ class TestStrictSync:
     def test_cancelled_sync_deletes_nothing(self, tmp_path: Path, album_stub) -> None:
         item = _item("a")
         syncer = _wire(tmp_path, album_stub, [item], {"strict_sync": True})
-        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
-        stray = syncer._sync_dir / "gphoto_gone.jpg"
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        stray = album_dir / "gphoto_gone.jpg"
         stray.write_bytes(b"old")
 
         def _responder(_params):
@@ -575,6 +610,292 @@ class TestStrictSync:
 
         assert result.deleted == 0
         assert stray.exists()
+
+
+# ---------------------------------------------------------------------------
+# Album subfolder layout (album_<album_key>/), flat-layout migration, and
+# stale-album cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestAlbumSubfolders:
+    def test_files_land_in_an_album_subfolder(self, tmp_path: Path, album_stub) -> None:
+        """Downloads go into album_<album_key>/, never flat into the sync dir."""
+        from metixel.backend.sync.google_photos import _FILENAME_PREFIX
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        album_dir = _album_dir(syncer)
+        assert album_dir.is_dir()
+        files = list(album_dir.iterdir())
+        assert len(files) == 1
+        assert files[0].name.startswith(_FILENAME_PREFIX)
+        # Nothing flat at the sync-dir root any more.
+        assert [e.name for e in syncer._sync_dir.iterdir() if e.is_file()] == []
+
+    def test_album_dir_name_comes_from_the_album_key(self) -> None:
+        from metixel.backend.sync.google_photos import _album_dir_name
+
+        assert _album_dir_name("AF1QipAlbum", ALBUM_URL) == "album_AF1QipAlbum"
+
+    def test_album_dir_name_sanitises_unsafe_characters(self) -> None:
+        from metixel.backend.sync.google_photos import _album_dir_name
+
+        assert _album_dir_name("AF1Qip/x:y z", ALBUM_URL) == "album_AF1Qip_x_y_z"
+        # Length is capped so a pathological key can't exceed filesystem limits.
+        assert len(_album_dir_name("k" * 500, ALBUM_URL)) <= len("album_") + 80
+
+    def test_missing_album_key_falls_back_to_a_url_digest(self, tmp_path: Path, album_stub) -> None:
+        """If neither the share page nor the saved row carries the album key,
+        the folder name stays stable (a digest of the share URL) instead of
+        collapsing to 'album_'."""
+        import hashlib
+
+        album_stub["album_key"] = ""
+        syncer = _wire(
+            tmp_path,
+            album_stub,
+            [_item("a")],
+            {"albums": [{"url": ALBUM_URL, "album_key": ""}]},
+        )
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        digest = hashlib.blake2s(ALBUM_URL.encode(), digest_size=8).hexdigest()
+        assert (syncer._sync_dir / f"album_{digest}").is_dir()
+
+    def test_legacy_flat_files_are_moved_not_redownloaded(self, tmp_path: Path, album_stub) -> None:
+        """Upgrading from the flat layout must not re-fetch an album already on
+        the frame — the old files are moved into the album folder."""
+        from metixel.backend.sync.google_photos import GooglePhotosSyncer
+
+        item = _item("a")
+        syncer = _wire(tmp_path, album_stub, [item])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        legacy = syncer._sync_dir / (GooglePhotosSyncer._stem_for(item) + ".jpg")
+        legacy.write_bytes(b"bytes-old")
+
+        result = syncer.sync_once()
+
+        assert result.downloaded == 0  # moved, not re-fetched
+        assert result.skipped == 1
+        assert not legacy.exists()
+        moved = _album_dir(syncer) / legacy.name
+        assert moved.read_bytes() == b"bytes-old"
+
+    def test_row_without_a_key_gets_it_after_the_first_sync(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """The legacy/migrated row has no album key; the first successful sync
+        resolves it and stores it (once) so the folder and removal are
+        deterministic afterwards."""
+        syncer = _wire(
+            tmp_path,
+            album_stub,
+            [_item("a")],
+            {"albums": [{"url": ALBUM_URL, "album_key": ""}]},
+        )
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        rows = syncer._state.config.sync["google_photos"]["albums"]
+        assert rows[0]["album_key"] == STUB_ALBUM_KEY
+        assert rows[0]["title"] == "Holiday"
+        # The folder follows the resolved key.
+        assert (syncer._sync_dir / f"album_{STUB_ALBUM_KEY}").is_dir()
+
+    def test_migration_leaves_user_files_at_the_root_alone(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        item = _item("a")
+        syncer = _wire(tmp_path, album_stub, [item])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        own_upload = syncer._sync_dir / "IMG_4521.jpg"
+        own_upload.write_bytes(b"mine")
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert own_upload.exists()
+        assert own_upload.read_bytes() == b"mine"
+
+
+class TestStaleAlbumFolders:
+    """One album is configured at a time — an album folder left behind by a
+    previously configured share link must not linger on the frame."""
+
+    @staticmethod
+    def _plant_stale_album(syncer) -> tuple[Path, Path]:
+        stale_dir = syncer._sync_dir / "album_OLDKEY123"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        old_file = stale_dir / "gphoto_oldalbum.jpg"
+        old_file.write_bytes(b"old")
+        return stale_dir, old_file
+
+    def test_strict_sync_removes_a_previous_albums_folder(self, tmp_path: Path, album_stub) -> None:
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        stale_dir, old_file = self._plant_stale_album(syncer)
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert result.deleted == 1
+        assert not stale_dir.exists()
+        assert not old_file.exists()
+
+    def test_pull_only_keeps_stale_album_folders(self, tmp_path: Path, album_stub) -> None:
+        syncer = _wire(tmp_path, album_stub, [_item("a")], {"strict_sync": False})
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        stale_dir, old_file = self._plant_stale_album(syncer)
+
+        result = syncer.sync_once()
+
+        assert result.deleted == 0
+        assert old_file.exists()
+        assert stale_dir.is_dir()
+
+    def test_partial_listing_keeps_stale_album_folders(self, tmp_path: Path, album_stub) -> None:
+        """Deleting anything after a partly-read album is never safe."""
+        syncer = _wire(tmp_path, album_stub, [_item("a")], complete=False)
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        stale_dir, old_file = self._plant_stale_album(syncer)
+
+        result = syncer.sync_once()
+
+        assert result.deleted == 0
+        assert old_file.exists()
+        assert stale_dir.is_dir()
+
+    def test_cancelled_sync_keeps_stale_album_folders(self, tmp_path: Path, album_stub) -> None:
+        item = _item("a")
+        syncer = _wire(tmp_path, album_stub, [item])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        stale_dir, old_file = self._plant_stale_album(syncer)
+
+        def _responder(_params):
+            syncer.cancel()
+            return FakeResponse(iter_chunks=(b"bytes",), headers={"Content-Type": "image/jpeg"})
+
+        syncer._http.route("GET", _media_url(item), _responder)
+
+        result = syncer.sync_once()
+
+        assert result.deleted == 0
+        assert old_file.exists()
+        assert stale_dir.is_dir()
+
+    def test_stale_folder_holding_foreign_files_is_left_alone(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """Only folders holding nothing but this syncer's files are removed."""
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        stale_dir, old_file = self._plant_stale_album(syncer)
+        (stale_dir / "my_own_upload.jpg").write_bytes(b"mine")
+
+        result = syncer.sync_once()
+
+        assert result.deleted == 0
+        assert old_file.exists()
+        assert stale_dir.is_dir()
+
+    def test_non_album_directories_are_never_touched(self, tmp_path: Path, album_stub) -> None:
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        user_dir = syncer._sync_dir / "holiday-photos"
+        user_dir.mkdir()
+        (user_dir / "gphoto_lookalike.jpg").write_bytes(b"theirs")
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert (user_dir / "gphoto_lookalike.jpg").exists()
+
+    def test_partial_listing_blocks_orphan_cleanup(self, tmp_path: Path, album_stub) -> None:
+        """A partly-read album means the cycle cannot prove what to keep —
+        nothing anywhere is deleted."""
+        syncer = _wire(tmp_path, album_stub, [_item("a")], truncated=True)
+        orphan = syncer._sync_dir / "album_ORPHANKEY"
+        orphan.mkdir(parents=True)
+        (orphan / "gphoto_old.jpg").write_bytes(b"old")
+
+        result = syncer.sync_once()
+
+        assert result.success is False  # truncation is reported
+        assert orphan.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Multiple albums in one cycle
+# ---------------------------------------------------------------------------
+
+SECOND_URL = "https://photos.app.goo.gl/SecondAlbum"
+
+
+class TestMultiAlbum:
+    def _wire_two(self, tmp_path: Path, album_stub, cfg_albums: list | None = None):
+        album_stub["by_url"] = {
+            ALBUM_URL: {"items": [_item("a")], "album_key": "KEY1", "title": "Holiday"},
+            SECOND_URL: {"items": [_item("b")], "album_key": "KEY2", "title": "Wedding"},
+        }
+        http = FakeHttpGateway()
+        for key in ("a", "b"):
+            item = _item(key)
+            http.route(
+                "GET",
+                _media_url(item),
+                FakeResponse(
+                    iter_chunks=(b"bytes-", item["media_key"].encode()),
+                    headers={"Content-Type": "image/jpeg"},
+                ),
+            )
+        return _make_syncer(
+            tmp_path,
+            http,
+            {
+                "albums": cfg_albums
+                or [
+                    {"url": ALBUM_URL, "album_key": "KEY1", "title": "Holiday"},
+                    {"url": SECOND_URL, "album_key": "KEY2", "title": "Wedding"},
+                ]
+            },
+        )
+
+    def test_each_album_mirrors_into_its_own_folder(self, tmp_path: Path, album_stub) -> None:
+        from metixel.backend.sync.google_photos import GooglePhotosSyncer
+
+        syncer = self._wire_two(tmp_path, album_stub)
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert result.downloaded == 2
+        assert [a.title for a in result.albums] == ["Holiday", "Wedding"]
+        stem_a = GooglePhotosSyncer._stem_for(_item("a")) + ".jpg"
+        stem_b = GooglePhotosSyncer._stem_for(_item("b")) + ".jpg"
+        assert (syncer._sync_dir / "album_KEY1" / stem_a).exists()
+        assert (syncer._sync_dir / "album_KEY2" / stem_b).exists()
+
+    def test_a_failed_album_does_not_abort_the_others(self, tmp_path: Path, album_stub) -> None:
+        from metixel.backend.sync.google_photos_album import SharedAlbumError
+
+        syncer = self._wire_two(tmp_path, album_stub)
+        album_stub["by_url"][ALBUM_URL]["raise"] = SharedAlbumError("No photos found")
+
+        result = syncer.sync_once()
+
+        assert result.success is False
+        assert result.downloaded == 1  # the Wedding album still synced
+        assert result.albums[0].success is False
+        assert result.albums[1].success is True
+        # Errors are attributed to their album when several are in play.
+        assert any("Holiday: No photos found" in e for e in result.errors)
 
 
 # ---------------------------------------------------------------------------
@@ -777,7 +1098,7 @@ class TestDiskSpaceGuard:
 
         assert result.success is False
         assert any("Insufficient disk space" in e for e in result.errors)
-        assert list(syncer._sync_dir.iterdir()) == []
+        assert list(_album_dir(syncer).iterdir()) == []
 
     def test_unreadable_filesystem_proceeds_anyway(
         self, tmp_path: Path, album_stub, monkeypatch

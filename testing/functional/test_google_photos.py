@@ -20,16 +20,27 @@ the suite skips (it cannot run without a real album).
 
 The ``/api/google-photos/*`` endpoints use the RUNNING backend's config (not
 the ``.env`` value directly), so the tests configure the backend via
-``PUT /api/config/sync`` first and restore the original settings after.
+``PUT /api/config/sync`` first, snapshot the sync directory before the
+destructive cycles run, and restore both on teardown — the test albums may BE
+the frame's real albums, and a suite that finished with album rows whose media
+was deleted would leave the Sources card listing albums the media library does
+not have.
+
+Every cycle also asserts the MEDIA LIBRARY agrees with the sync directory:
+the suite deletes and restores whole folder contents, and the dashboard must
+never be left showing something the disk does not have (or hiding something
+it does).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import shutil
+import tempfile
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -87,20 +98,92 @@ def _sync_dir() -> Path:
 
 
 def _gphoto_files() -> set[str]:
-    """Names of the files the syncer has written (``gphoto_*``) right now."""
+    """Syncer-written files (``gphoto_*``) as paths relative to the sync dir.
+
+    Files live in ``album_<album_key>/`` subfolders, so the search is
+    recursive and the returned names carry their subfolder.
+    """
     d = _sync_dir()
     if not d.exists():
         return set()
-    return {e.name for e in d.iterdir() if e.is_file() and e.name.startswith("gphoto_")}
+    return {str(e.relative_to(d)) for e in d.rglob("gphoto_*") if e.is_file()}
 
 
 def _clear_gphoto_files() -> None:
     """Delete everything a previous sync downloaded, for a clean cycle."""
-    for name in _gphoto_files():
+    for rel in _gphoto_files():
         try:
-            (_sync_dir() / name).unlink()
+            (_sync_dir() / rel).unlink()
         except OSError as e:  # pragma: no cover — best-effort cleanup
-            logger.warning("Could not remove %s: %s", name, e)
+            logger.warning("Could not remove %s: %s", rel, e)
+    # Remove the (now empty) album subfolders too.
+    d = _sync_dir()
+    if d.exists():
+        for entry in sorted(d.iterdir(), reverse=True):
+            if entry.is_dir() and entry.name.startswith("album_"):
+                try:
+                    entry.rmdir()  # only succeeds when empty
+                except OSError:
+                    logger.warning("Could not remove album folder %s", entry)
+
+
+def _snapshot_sync_dir(dest: Path) -> None:
+    """Copy the sync directory's current contents into ``dest``.
+
+    The cycles are destructive by design (strict sync deletes, remove-album
+    deletes), so teardown needs the pre-run state to put back.
+    """
+    d = _sync_dir()
+    if d.exists():
+        shutil.copytree(d, dest, dirs_exist_ok=True)
+
+
+def _restore_sync_dir(snapshot: Path) -> None:
+    """Put the pre-run sync directory contents back (best effort)."""
+    try:
+        if snapshot.exists() and any(snapshot.iterdir()):
+            d = _sync_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(snapshot, d, dirs_exist_ok=True)
+    except OSError as e:  # pragma: no cover — cleanup must not mask results
+        logger.warning("Could not restore the Google Photos sync dir: %s", e)
+
+
+def _library_gphoto_files() -> set[str]:
+    """gphoto_* paths the MEDIA LIBRARY currently exposes.
+
+    What the dashboard's Media page shows: ``/api/media/list`` scans the
+    watch paths, and the sync directory is one of them, so the returned
+    paths carry the same ``album_<key>/<file>`` form as ``_gphoto_files()``.
+    """
+    found: set[str] = set()
+    offset = 0
+    while True:
+        resp = _api_get(f"/api/media/list?limit=200&offset={offset}&name=gphoto")
+        for item in resp.get("items", []):
+            if str(item.get("name") or "").startswith("gphoto_"):
+                found.add(str(item.get("path") or item.get("name") or ""))
+        if not resp.get("has_more"):
+            return found
+        offset += 200
+
+
+def _wait_for_library(want: Callable[[set[str]], bool], timeout: int = 150) -> set[str]:
+    """Poll the media library until ``want(names)`` holds; fail otherwise.
+
+    The list endpoint caches its filesystem scan for ~60 s, so a sync
+    directory that just changed can take a minute to reach the UI — poll
+    instead of racing the cache.
+    """
+    deadline = time.monotonic() + timeout
+    names: set[str] = set()
+    while True:
+        names = _library_gphoto_files()
+        if want(names):
+            return names
+        if time.monotonic() >= deadline:
+            pytest.fail(f"media library never matched — last seen: {sorted(names)[:8]}")
+        time.sleep(5)
 
 
 def _wait_for_sync_done(timeout: int = _SYNC_WAIT) -> dict:
@@ -134,28 +217,47 @@ def _trigger_sync_and_wait() -> dict:
 def gphotos_configured(gphotos_creds: dict[str, str]) -> Iterator[dict[str, str]]:
     """Configure the running backend's Google Photos settings from ``.env``.
 
-    Saves the original ``sync.google_photos`` config, points the frame at the
-    test album, and restores the original on teardown.  Also deletes any
-    ``gphoto_*`` files the sync test downloaded so the pipeline isn't left
-    processing a backlog of test media.
+    Saves the original ``sync.google_photos`` config and a snapshot of the
+    sync directory, points the frame at the test album, and restores both on
+    teardown.  The cycles are destructive and the test albums may be the
+    frame's REAL albums, so without the snapshot the suite would finish with
+    album rows whose media was deleted: the Sources card listing albums the
+    media library does not have.  Also deletes any ``gphoto_*`` files the sync
+    test downloaded so the pipeline isn't left processing a backlog of test
+    media.
     """
     if not gphotos_creds["url"]:
         pytest.skip("METIXEL_TEST_GPHOTOS_ALBUM_URL not set in functional/.env")
 
     original = _api_get("/api/config/sync").get("google_photos", {})
+    snapshot = Path(tempfile.mkdtemp(prefix="metixel-gphotos-snapshot-"))
 
     try:
+        _snapshot_sync_dir(snapshot)
         _api_put(
             "/api/config/sync",
-            {"google_photos": {"shared_album_url": gphotos_creds["url"], "enabled": True}},
+            {
+                "google_photos": {
+                    "albums": [{"url": gphotos_creds["url"]}],
+                    "enabled": True,
+                }
+            },
         )
         yield gphotos_creds
     finally:
         _api_put("/api/config/sync", {"google_photos": original})
         _clear_gphoto_files()
+        _restore_sync_dir(snapshot)
+        shutil.rmtree(snapshot, ignore_errors=True)
         # The sync dir is a watch path, so the deletions leave the pipeline
         # briefly busy; don't hand the next suite a rebuilding frame.
         wait_for_pipeline_idle()
+        # Leaving-the-frame gate: the media library must agree with the
+        # restored sync directory exactly.  A mismatch means the suite
+        # finished in an unexpected state — album rows the Media page cannot
+        # back with files, or library entries with no files behind them —
+        # and that has to fail the run, not pass silently.
+        _wait_for_library(lambda names: names == _gphoto_files())
 
 
 # ---------------------------------------------------------------------------
@@ -201,15 +303,22 @@ def test_gphotos_sync_downloads_album(gphotos_configured: dict[str, str]) -> Non
     assert result.get("downloaded", 0) >= 1, f"nothing downloaded: {result}"
     assert not result.get("errors"), f"sync reported errors: {result}"
 
-    # The files must be on disk with the syncer's deterministic naming.
+    # The files must be on disk, inside the album's own subfolder, with the
+    # syncer's deterministic naming.
     files = _gphoto_files()
     assert files, f"no gphoto_* files in {_sync_dir()}"
     assert len(files) >= result.get("downloaded", 1)
+    assert all(Path(f).parent.name.startswith("album_") for f in files), (
+        f"downloads are not in album_* subfolders: {sorted(files)}"
+    )
+    # …and in the MEDIA LIBRARY — the disk and what the Media page shows must
+    # agree, or the suite is testing a state the dashboard cannot display.
+    _wait_for_library(lambda names: names == files)
 
 
 def test_gphotos_strict_mirror(gphotos_configured: dict[str, str]) -> None:
     """Strict sync must mirror the album: switching to a second album deletes
-    the first album's files.
+    the first album's files and its ``album_*`` folder.
 
     This is the automated stand-in for "remove a photo from the album" —
     which would need a hand-edit in the Google Photos UI mid-run.  Both
@@ -228,7 +337,7 @@ def test_gphotos_strict_mirror(gphotos_configured: dict[str, str]) -> None:
     # Point the frame at the second album and sync again.
     _api_put(
         "/api/config/sync",
-        {"google_photos": {"shared_album_url": gphotos_configured["url_2"]}},
+        {"google_photos": {"albums": [{"url": gphotos_configured["url_2"]}]}},
     )
     second = _trigger_sync_and_wait()
     assert second.get("success") is True, f"album-2 sync failed: {second}"
@@ -240,23 +349,37 @@ def test_gphotos_strict_mirror(gphotos_configured: dict[str, str]) -> None:
         f"album-1 files survived strict sync: {sorted(album1_files & remaining)}"
     )
     assert remaining, f"album 2 downloaded nothing: {second}"
+    # Album 1's own subfolder must be removed too, not left empty behind.
+    sync_dir = _sync_dir()
+    for rel_dir in {Path(f).parent for f in album1_files}:
+        assert not (sync_dir / rel_dir).exists(), f"stale album folder survived: {rel_dir}"
+    # The library must mirror the switch as well: album 1's entries gone,
+    # album 2's present — nothing stale left for the Media page to show.
+    _wait_for_library(lambda names: names == remaining)
 
 
 def test_gphotos_remove_album(gphotos_configured: dict[str, str]) -> None:
-    """Remove Album clears the link and deletes the downloaded media.
+    """Remove Album drops the row and deletes only that album's media.
 
-    Runs last in the file: it empties the sync directory, so any test before
-    it that depends on downloaded files must not run after it.
+    Runs last in the file: it empties the configured albums, so any test
+    before it that depends on downloaded files must not run after it.
     """
     _clear_gphoto_files()
     result = _trigger_sync_and_wait()
     assert result.get("success") is True, f"sync failed: {result}"
     assert _gphoto_files(), "nothing downloaded — cannot test remove-album"
 
-    resp = _api_post("/api/google-photos/remove-album", {})
+    # The first successful sync wrote the resolved album key back onto the
+    # row; removal is addressed by it.
+    rows = _api_get("/api/config").get("sync", {}).get("google_photos", {}).get("albums", [])
+    assert rows and rows[0].get("album_key"), f"album key was not written back: {rows!r}"
+
+    resp = _api_post("/api/google-photos/remove-album", {"album_key": rows[0]["album_key"]})
     assert resp.get("status") == "ok", f"remove-album failed: {resp}"
     assert resp.get("deleted_files", 0) >= 1, f"nothing deleted: {resp}"
 
     assert not _gphoto_files(), "synced files survived remove-album"
+    # Removal must reach the library too — no orphan entries on the Media page.
+    _wait_for_library(lambda names: not names)
     cfg = _api_get("/api/config").get("sync", {}).get("google_photos", {})
-    assert not cfg.get("shared_album_url"), f"album URL was not cleared: {cfg!r}"
+    assert not cfg.get("albums"), f"album row was not removed: {cfg!r}"

@@ -815,12 +815,109 @@ class TestRetiredKeys:
         gp = config.sync["google_photos"]
         for key in ("mode", "client_id", "client_secret", "refresh_token"):
             assert key not in gp
-        assert gp["shared_album_url"] == "https://photos.app.goo.gl/abc"
         assert gp["enabled"] is True
+        # The legacy single link is migrated into the albums list, not kept.
+        assert gp["shared_album_url"] == ""
+        assert gp["albums"] == [
+            {"url": "https://photos.app.goo.gl/abc", "album_key": "", "title": ""}
+        ]
         # The secrets are gone from disk too, not just from memory.
         on_disk = path.read_text()
         assert "s3cret" not in on_disk
         assert "1//token" not in on_disk
+
+    def test_legacy_album_url_migrates_once(self, tmp_path: Path) -> None:
+        """The single shared_album_url becomes one row of the albums list, and
+        a second load leaves it alone."""
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {"sync": {"google_photos": {"shared_album_url": "https://photos.app.goo.gl/x"}}}
+            )
+        )
+
+        first = Config.load(path)
+        gp = first.sync["google_photos"]
+        assert gp["shared_album_url"] == ""
+        assert [row["url"] for row in gp["albums"]] == ["https://photos.app.goo.gl/x"]
+
+        # Reloading the saved file must not migrate anything twice.
+        second = Config.load(path)
+        gp2 = second.sync["google_photos"]
+        assert len(gp2["albums"]) == 1
+        assert gp2["shared_album_url"] == ""
+
+    def test_existing_albums_list_is_not_overwritten_by_migration(self, tmp_path: Path) -> None:
+        """A config that already has rows keeps them even if a stale legacy
+        key lingers."""
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "sync": {
+                        "google_photos": {
+                            "albums": [{"url": "https://photos.app.goo.gl/a"}],
+                            "shared_album_url": "https://photos.app.goo.gl/legacy",
+                        }
+                    }
+                }
+            )
+        )
+
+        config = Config.load(path)
+        gp = config.sync["google_photos"]
+        assert [row["url"] for row in gp["albums"]] == ["https://photos.app.goo.gl/a"]
+
+    def test_retired_row_enabled_key_is_stripped_once(self, tmp_path: Path) -> None:
+        """Rows saved by the removed per-album toggle carry an ``enabled``
+        key that nothing reads any more; loading drops it and re-saves, so
+        config.json stops carrying a dead key — and a second load changes
+        nothing."""
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "sync": {
+                        "google_photos": {
+                            "albums": [
+                                {
+                                    "url": "https://photos.app.goo.gl/a",
+                                    "album_key": "KEY1",
+                                    "title": "Holiday",
+                                    "enabled": True,
+                                }
+                            ]
+                        }
+                    }
+                }
+            )
+        )
+
+        config = Config.load(path)
+        row = config.sync["google_photos"]["albums"][0]
+        assert "enabled" not in row
+        assert row["url"] == "https://photos.app.goo.gl/a"
+
+        # The re-save must have cleaned the file, not just memory.
+        on_disk = json.loads(path.read_text())
+        assert "enabled" not in on_disk["sync"]["google_photos"]["albums"][0]
+
+        # A second load finds nothing to do.
+        mtime = path.stat().st_mtime_ns
+        Config.load(path)
+        assert path.stat().st_mtime_ns == mtime
 
     def test_clean_config_is_not_rewritten(self, tmp_path: Path) -> None:
         from metixel.shared.config import Config
