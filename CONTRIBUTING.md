@@ -234,8 +234,10 @@ method with a mock, never a bare `# type: ignore`.
 
 The `testing/web-tests/` folder is a **Playwright end-to-end suite** for the
 web dashboard. It runs headless Chromium from your workstation and talks to
-a **live frame's Flask backend** over the LAN (an iptables `REDIRECT` rule
-forwards **port 80** to Flask on 8080 — there is no nginx) — no Pi-side tooling required.
+a **live frame's Flask backend** over the LAN (by default an iptables
+`REDIRECT` rule forwards **port 80** to Flask on 8080; when the frame has
+HTTPS enabled, nginx proxies 80/443 to the same backend) — no Pi-side
+tooling required.
 
 **One-time setup:**
 

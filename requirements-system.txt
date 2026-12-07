@@ -43,6 +43,12 @@ i2c-tools
 # Networking
 git
 samba
+# nginx-light: minimal reverse proxy that terminates TLS for the web dashboard
+# (System → Security → HTTPS).  Installed on every device so toggling HTTPS in
+# the UI never needs apt; the SERVICE only runs while HTTPS is enabled —
+# scripts/nginx_apply.sh stops + disables it otherwise, so devices that never
+# use HTTPS pay no runtime memory.
+nginx-light
 # smbclient provides the SMB client CLI. The frame only needs the SERVER to
 # serve the media share, but the functional suite verifies the device-password
 # flow with `smbclient -L` (proving Samba actually accepts the new credential,

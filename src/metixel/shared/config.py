@@ -97,6 +97,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "strict_sync": False,
             "sync_dir": "media/sync/immich/",
             "poll_interval_seconds": 3600,  # 60 minutes
+            # Name of an uploaded CA certificate (System → Security → HTTPS →
+            # Trusted CA Certificates) used to verify this server's TLS cert —
+            # lets a self-signed Immich instance be trusted.  Empty = system
+            # default verification.
+            "ssl_ca_cert": "",
         },
         "google_photos": {
             "enabled": False,
@@ -113,6 +118,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "strict_sync": True,
             "sync_dir": "media/sync/google_photos/",
             "poll_interval_seconds": 21600,  # 6 hours
+            # See ``sync.immich.ssl_ca_cert`` — same semantics, applied to
+            # Google Photos share-page reads and media downloads.
+            "ssl_ca_cert": "",
         },
         "local": {
             "enabled": True,
@@ -149,6 +157,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # On-screen PIN unlock timeout in minutes.  Capped at 1440 (24h) —
         # anything higher defeats the PIN's purpose.  Default 60.
         "screen_pin_timeout_minutes": 60,
+        # ── HTTPS (nginx reverse proxy) ─────────────────────────────────
+        # When enabled, nginx-light terminates TLS in front of Flask:
+        # port 80 AND 443 both listen (no redirect by default), both
+        # proxying to 127.0.0.1:<port> above.  Host state (site config,
+        # symlinks, service, the 80→8080 iptables rule) is converged by
+        # scripts/nginx_apply.sh — invoked by scripts/reconcile.sh on every
+        # install/update and by the backend when these values change.
+        "https_enabled": False,
+        # Redirect plain HTTP (port 80) to HTTPS (port 443).  Off by
+        # default: both ports stay open simultaneously.
+        "redirect_http_to_https": False,
+        # Server certificate + key, relative to the data dir (absolute
+        # paths also accepted).  Auto-generated as a self-signed cert for
+        # ``ssl_cert_cn`` when missing and HTTPS is enabled.
+        "ssl_cert_path": "certs/server.crt",
+        "ssl_key_path": "certs/server.key",
+        # Common Name for the auto-generated self-signed certificate.  SANs
+        # additionally cover localhost, 127.0.0.1, the hostname and the
+        # current LAN address.
+        "ssl_cert_cn": "metixel.local",
     },
     "mqtt": {
         "enabled": False,
@@ -529,11 +557,19 @@ class Config:
         to ``HH:MM``; an invalid value (e.g. ``""`` from an empty form field)
         is dropped with a warning so a bad schedule can never be persisted
         and crash the daemon on the next boot.
+
+        ``web.port`` and the ``web.ssl_*_path`` keys are validated the same
+        way: they feed a root-executed nginx config and filesystem writes,
+        so an out-of-range port or an escaping/absolute certificate path is
+        replaced by the current (or default) value with a warning — the raw
+        value never reaches disk.
         """
         if section not in self._data:
             raise KeyError(f"Unknown config section: {section}")
         if section == "display":
             values = _sanitise_display_schedule(dict(values), self._data[section])
+        if section == "web":
+            values = _sanitise_web_section(dict(values), self._data[section])
         _deep_merge(self._data[section], values)
         logger.debug("Config section '%s' updated: %s", section, values)
 
@@ -543,6 +579,9 @@ class Config:
         display = self._data.get("display")
         if isinstance(display, dict):
             _sanitise_display_schedule(display, DEFAULT_CONFIG["display"])
+        web = self._data.get("web")
+        if isinstance(web, dict):
+            _sanitise_web_section(web, DEFAULT_CONFIG["web"])
         logger.debug("Config fully replaced")
 
     # -- Persistence ---------------------------------------------------------
@@ -746,6 +785,76 @@ def _sanitise_display_schedule(values: dict[str, Any], current: dict[str, Any]) 
             fallback,
         )
         values[key] = fallback
+    return values
+
+
+def _valid_port(value: Any) -> int | None:
+    """Return *value* as a TCP port in 1-65535, or ``None`` if invalid."""
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _valid_rel_path(value: Any) -> str | None:
+    """Return *value* as a safe data-dir-relative path, or ``None``.
+
+    Certificate/key paths feed filesystem writes (and, via
+    ``scripts/nginx_apply.sh``, a root-executed nginx config), so anything
+    absolute or containing a ``..`` component is rejected — the configured
+    paths must stay inside the data directory.  The check is deliberately
+    the same substring test the shell script applies, so the API never
+    accepts a path the converger would then reject.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.startswith("/") or ".." in raw:
+        return None
+    return raw
+
+
+def _sanitise_web_section(values: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Validate security-sensitive ``web`` keys in *values*, in place.
+
+    ``port`` must be a valid TCP port and ``ssl_cert_path`` / ``ssl_key_path``
+    must be data-dir-relative paths.  An invalid entry is replaced by the
+    value already in *current* when that is valid, otherwise by the built-in
+    default — so a hostile or malformed ``PUT /api/config/web`` can never
+    persist a value that escapes the data directory or breaks the generated
+    nginx config.  Returns *values* for convenience.
+    """
+    web_defaults = DEFAULT_CONFIG.get("web", {})
+
+    if "port" in values:
+        port = _valid_port(values["port"])
+        if port is None:
+            fallback = _valid_port(current.get("port")) or int(web_defaults.get("port", 8080))
+            logger.warning("Ignoring invalid web.port=%r — keeping %s", values["port"], fallback)
+            values["port"] = fallback
+        else:
+            # Normalise valid values (e.g. "9443" → 9443) so the stored
+            # config always holds an int the server can bind.
+            values["port"] = port
+
+    for key in ("ssl_cert_path", "ssl_key_path"):
+        if key not in values:
+            continue
+        path = _valid_rel_path(values[key])
+        if path is None:
+            kept = _valid_rel_path(current.get(key)) or str(web_defaults.get(key, ""))
+            logger.warning(
+                "Ignoring invalid %s=%r (must be a relative path inside the data "
+                "directory) — keeping %s",
+                key,
+                values[key],
+                kept,
+            )
+            values[key] = kept
+
     return values
 
 

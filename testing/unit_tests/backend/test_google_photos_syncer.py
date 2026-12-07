@@ -77,12 +77,14 @@ class FakeHttpGateway:
     def route(self, method: str, url: str, response: Any) -> None:
         self._routes[(method, url)] = response
 
-    def get(self, url, *, headers=None, params=None, stream: bool = False, timeout=None):
+    def get(
+        self, url, *, headers=None, params=None, stream: bool = False, timeout=None, verify=None
+    ):
         self.calls.append(("GET", url, params))
         self.headers_seen.append(dict(headers or {}))
         return self._resolve("GET", url, params)
 
-    def post(self, url, *, headers=None, json=None, timeout=None):
+    def post(self, url, *, headers=None, json=None, timeout=None, verify=None):
         self.calls.append(("POST", url, json))
         return self._resolve("POST", url, json)
 
@@ -1002,7 +1004,9 @@ class FlakyDownloadGateway:
         self._final = final
         self.attempts = 0
 
-    def get(self, url, *, headers=None, params=None, stream: bool = False, timeout=None):
+    def get(
+        self, url, *, headers=None, params=None, stream: bool = False, timeout=None, verify=None
+    ):
         self.attempts += 1
         if self.attempts <= len(self._fail_with):
             raise self._fail_with[self.attempts - 1]

@@ -261,6 +261,47 @@ saved_count, error_count}` with HTTP 201 when anything was saved, else 400.
 - `POST /api/ddc/refresh` — Invalidate caches and re-probe the monitor
 - `POST /api/ddc/reset` — Restore the monitor to factory defaults (VCP 0x04)
 
+### HTTPS & Certificates
+Inbound TLS for the dashboard (nginx reverse proxy) plus the outbound CA
+trust store.  Host state is converged by `scripts/nginx_apply.sh` — on every
+install/update via `reconcile.sh`, and immediately when any of these
+endpoints changes a setting.  All routes sit behind the normal web-password
+auth gate.
+
+- `GET /api/ssl/status` — `{https_enabled, redirect_http_to_https, cert_cn,
+  nginx: {installed, active, site_enabled}, cert: <info>|null}`.  Cert info:
+  `subject`, `common_name`, `issuer`, `not_before`, `not_after`, `days_left`,
+  `expired`, `self_signed`, `san`, `warnings`, `key_matches`.
+- `POST /api/ssl/enable` — Enable HTTPS.  Body (optional):
+  `{"redirect_http_to_https": bool}`.  Generates a self-signed certificate
+  first when none exists (a failed generation leaves the config untouched),
+  then converges nginx + the iptables redirect.  `500` with
+  `{"status": "partial", ...}` when the config saved but nginx could not be
+  applied (e.g. nginx-light missing).
+- `POST /api/ssl/disable` — Stop nginx, restore the plain 80→8080 redirect.
+- `POST /api/ssl/redirect` — Toggle the HTTP→HTTPS redirect (requires HTTPS
+  enabled).  Body: `{"enabled": bool}`.
+- `POST /api/ssl/generate` — (Re)generate the self-signed certificate.
+  Body (optional): `{"cn": "metixel.local"}` — persisted to
+  `web.ssl_cert_cn`.  Reloads nginx when HTTPS is enabled.
+- `POST /api/ssl/upload-cert` — Install a server certificate + key.
+  Multipart (`cert` + `key` file parts) or JSON (`cert_pem` + `key_pem`).
+  The pair is validated (must match; encrypted keys rejected); expiry and
+  self-signed status come back as non-fatal `warnings`.  `400` on rejection.
+- `GET /api/ssl/ca-list` — `{"ca_certs": [{name, subject, issuer, not_after,
+  days_left, expired, self_signed, san, warnings, file}]}`.
+- `POST /api/ssl/ca-upload` — Upload a CA certificate for outbound trust.
+  Multipart (`file` part, optional `name` form field — the file stem is the
+  default name) or JSON (`{"name": "...", "pem": "..."}`).  Re-uploading a
+  name replaces the certificate.
+- `DELETE /api/ssl/ca/<name>` — Remove a CA certificate.  Sources still
+  selecting it fall back to system verification; the reset sources are
+  reported in `{"status": "ok", "cleared_references": ["immich", ...]}`.
+
+The per-source selections live in `sync.immich.ssl_ca_cert` and
+`sync.google_photos.ssl_ca_cert` (a CA name, empty = system default) and are
+saved through the normal `PUT /api/config/sync`.
+
 ### Immich
 - `GET /api/immich/albums` — List albums from the configured server
   (`{id, name, assetCount}`)
@@ -275,10 +316,12 @@ saved_count, error_count}` with HTTP 201 when anything was saved, else 400.
 - `POST /api/immich/cancel` — Cancel the running sync (finishes the current
   download, then aborts)
 - `POST /api/immich/test-connection` — Probe a server URL + API key.  Body:
-  `{"server_url": "...", "api_key": "..."}`.  Always returns HTTP `200`
-  once the body is valid — the outcome is in the body: `{"ok": true, ...}`
-  or `{"ok": false, "status": <upstream HTTP code | "connection_error" |
-  "timeout" | "error">, "error": "..."}`.
+  `{"server_url": "...", "api_key": "...", "ssl_ca_cert": "..."}`
+  (`ssl_ca_cert` optional — name of an uploaded CA certificate for
+  self-signed / private-CA servers; see *HTTPS & Certificates*).  Always
+  returns HTTP `200` once the body is valid — the outcome is in the body:
+  `{"ok": true, ...}` or `{"ok": false, "status": <upstream HTTP code |
+  "connection_error" | "timeout" | "error">, "error": "..."}`.
 
 ### Google Photos
 The frame mirrors every configured shared album, set by
@@ -307,9 +350,10 @@ clear sync error.
   current download, then aborts)
 - `POST /api/google-photos/test-connection` — Read an album's first page.
   Body (optional, the first configured row's link is used when omitted):
-  `{"shared_album_url": "https://photos.app.goo.gl/..."}`.  Answers
-  `{"ok": true, "message": "...", "count": N, "title": "...",
-  "album_key": "...", "has_more_pages": bool}` or
+  `{"shared_album_url": "https://photos.app.goo.gl/...", "ssl_ca_cert":
+  "..."}` (`ssl_ca_cert` optional — defaults to the source's saved
+  selection).  Answers `{"ok": true, "message": "...", "count": N,
+  "title": "...", "album_key": "...", "has_more_pages": bool}` or
   `{"ok": false, "error": "..."}` — always HTTP `200` once the body is valid
 
 Each album mirrors into `album_<album_key>/` under the sync directory — the

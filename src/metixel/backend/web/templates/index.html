@@ -514,6 +514,17 @@
                             <input type="password" id="cfg-immich-key" class="input-premium w-56" placeholder="••••••••">
                         </div>
                     </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">CA Certificate</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">For servers with a self-signed or private-CA certificate. Upload it under System &rarr; Security &rarr; HTTPS &amp; Certificates, then select it here.</span>
+                        </div>
+                        <div class="setting-control">
+                            <select id="cfg-immich-ca-cert" class="select-premium input-premium w-56">
+                                <option value="">System default</option>
+                            </select>
+                        </div>
+                    </div>
                     <div class="flex items-center gap-3 mt-2">
                         <button id="btn-test-immich" class="btn--secondary btn--sm">Test Connection</button>
                         <span id="immich-test-result" class="text-[0.82rem] text-text-muted"></span>
@@ -669,6 +680,17 @@
                         </div>
                         <div class="setting-control">
                             <input type="checkbox" id="cfg-gphotos-strict" class="checkbox-premium">
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">CA Certificate</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">For endpoints with a self-signed or private-CA certificate. Upload it under System &rarr; Security &rarr; HTTPS &amp; Certificates, then select it here. Usually left on System default.</span>
+                        </div>
+                        <div class="setting-control">
+                            <select id="cfg-gphotos-ca-cert" class="select-premium input-premium w-56">
+                                <option value="">System default</option>
+                            </select>
                         </div>
                     </div>
                     <div class="flex items-center gap-3 mt-4 justify-end">
@@ -1584,6 +1606,99 @@
                     </div>
                 </div>
 
+ <div id="card-https" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
+                    <div class="flex items-center gap-2.5">
+                        <span class="w-1 h-[1.1em] bg-primary rounded-sm" aria-hidden="true"></span>
+                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">HTTPS &amp; Certificates</h2>
+                        <span class="text-[0.65rem] uppercase tracking-[0.14em] text-text-muted ml-auto">Security</span>
+                    </div>
+                    <div class="mt-5 border-t border-border/60"></div>
+                    <p class="text-text-muted text-[0.76rem] leading-relaxed mb-4">Serve the dashboard over HTTPS using nginx as a low-footprint reverse proxy. Ports <strong>80 and 443</strong> both listen; a self-signed certificate is generated automatically unless you upload your own.</p>
+
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Enable HTTPS</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">nginx terminates TLS on port 443 and proxies to the dashboard. Requires the nginx service (installed with Metixel; starts only while HTTPS is on).</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="checkbox" id="cfg-https-enabled" class="checkbox-premium">
+                        </div>
+                    </div>
+                    <div class="setting-row" id="https-redirect-row" style="display:none">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Redirect HTTP &rarr; HTTPS</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Off (default): port 80 keeps serving plain HTTP alongside HTTPS. On: port 80 answers with a 301 redirect to HTTPS.</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="checkbox" id="cfg-https-redirect" class="checkbox-premium">
+                        </div>
+                    </div>
+                    <div id="https-status" class="text-[0.82rem] text-text-muted mt-2">Loading&hellip;</div>
+
+                    <div class="mt-5 border-t border-border/60"></div>
+                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Server Certificate</div>
+                    <div id="https-cert-info" class="text-[0.82rem] text-text-secondary mb-3">Loading&hellip;</div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Certificate file</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">PEM-encoded (<code>.crt</code> / <code>.pem</code>). The pair is validated server-side &mdash; certificate and key must match.</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="file" id="file-https-cert" class="input-premium w-56" accept=".crt,.cer,.pem">
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Private key file</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Unencrypted PEM key (<code>.key</code>). Encrypted keys are rejected.</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="file" id="file-https-key" class="input-premium w-56" accept=".key,.pem">
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 flex-wrap justify-end">
+                        <button id="btn-https-generate" class="btn--secondary btn--sm">Generate Self-Signed</button>
+                        <button id="btn-https-upload" class="btn--primary btn--sm">Install Certificate</button>
+                    </div>
+                    <details class="mt-3">
+                        <summary class="text-[0.78rem] text-text-muted" style="cursor:pointer">Or paste PEM text</summary>
+                        <div class="mt-2 flex flex-col gap-2">
+                            <textarea id="https-cert-pem" class="input-premium" rows="4" placeholder="-----BEGIN CERTIFICATE-----" style="font-family:monospace;font-size:0.72rem"></textarea>
+                            <textarea id="https-key-pem" class="input-premium" rows="4" placeholder="-----BEGIN PRIVATE KEY----- (or RSA / EC variant)" style="font-family:monospace;font-size:0.72rem"></textarea>
+                            <div class="flex justify-end">
+                                <button id="btn-https-upload-pem" class="btn--sm btn--primary">Install Pasted Certificate</button>
+                            </div>
+                        </div>
+                    </details>
+
+                    <div class="mt-5 border-t border-border/60"></div>
+                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Trusted CA Certificates</div>
+                    <p class="text-text-muted text-[0.76rem] leading-relaxed mb-3">Upload a server&rsquo;s CA certificate here when it uses a self-signed or private-CA certificate (e.g. a local Immich instance), then select it under <strong>Sources</strong> in that source&rsquo;s settings. Upload once, select per source.</p>
+                    <div id="https-ca-list" class="mb-3"></div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">CA certificate file</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">The file name (without extension) becomes its name in the source dropdowns.</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="file" id="file-https-ca" class="input-premium w-56" accept=".pem,.crt,.cer">
+                        </div>
+                    </div>
+                    <div class="flex justify-end">
+                        <button id="btn-https-ca-upload" class="btn--secondary btn--sm">Upload CA Certificate</button>
+                    </div>
+                    <details class="mt-3">
+                        <summary class="text-[0.78rem] text-text-muted" style="cursor:pointer">Or paste PEM text</summary>
+                        <div class="mt-2 flex flex-col gap-2">
+                            <input type="text" id="https-ca-name" class="input-premium" placeholder="Name (e.g. immich-ca)" autocomplete="off">
+                            <textarea id="https-ca-pem" class="input-premium" rows="4" placeholder="-----BEGIN CERTIFICATE-----" style="font-family:monospace;font-size:0.72rem"></textarea>
+                            <div class="flex justify-end">
+                                <button id="btn-https-ca-upload-pem" class="btn--sm btn--primary">Install Pasted CA</button>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+
  <div id="card-mqtt" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
                     <div class="flex items-center gap-2.5">
                         <span class="w-1 h-[1.1em] bg-primary rounded-sm" aria-hidden="true"></span>
@@ -1755,6 +1870,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=86"></script>
+    <script type="module" src="/static/js/main.js?v=87"></script>
 </body>
 </html>

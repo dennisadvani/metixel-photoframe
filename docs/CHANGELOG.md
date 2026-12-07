@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **HTTPS for the web dashboard + trusted CA certificates for sync
+  sources** (System → Security → **HTTPS & Certificates**). Two flavours of
+  TLS, both configured entirely from the web UI:
+
+  *Inbound — the dashboard itself.* Enabling HTTPS starts a minimal
+  **nginx reverse proxy** (`nginx-light`) in front of Flask: ports **80 and
+  443 both listen** at the same time, and an optional (off by default)
+  redirect sends plain HTTP to HTTPS. A **self-signed certificate is
+  generated automatically** on first enable (CN `metixel.local`, SANs for
+  localhost / loopback / the hostname / the current LAN address), or you can
+  **upload your own** certificate + key — as files or pasted PEM. Uploads
+  are validated server-side: the pair must match, encrypted keys are
+  rejected, and expiry / self-signed status are reported as warnings. The
+  whole nginx host state (site config, symlinks, service, and the 80→8080
+  iptables redirect, which is removed while nginx owns port 80 and restored
+  when HTTPS is off) is converged by `scripts/nginx_apply.sh` — invoked by
+  `reconcile.sh` on every install/update and by the backend the moment a
+  setting changes. nginx is installed with Metixel but **only runs while
+  HTTPS is enabled**, so devices that never use it pay no memory.
+
+  *Outbound — trusting your servers.* Upload a server's **CA certificate**
+  once in the same card, then select it per source: the Immich and Google
+  Photos cards each gained a **CA Certificate** dropdown (used by both the
+  connection test and every sync request). This lets the frame talk to an
+  Immich instance — or any HTTPS endpoint — with a self-signed or
+  private-CA certificate. Removing a CA resets any source selecting it to
+  system verification and says so.
+
+  New config keys: `web.https_enabled`, `web.redirect_http_to_https`,
+  `web.ssl_cert_path`, `web.ssl_key_path`, `web.ssl_cert_cn`,
+  `sync.immich.ssl_ca_cert`, `sync.google_photos.ssl_ca_cert`. New API:
+  `/api/ssl/*`. New system dependency: `nginx-light`; new Python
+  dependency: `cryptography` (auto-installed on update).
+
 - **Google Photos sync** — a second sync source alongside Immich, on the
   Sources page. Add as many shared albums as you like: paste a Google Photos
   album's share link into a row and press **Save**; the frame mirrors each

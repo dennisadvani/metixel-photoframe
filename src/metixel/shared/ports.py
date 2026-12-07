@@ -72,6 +72,7 @@ class HttpGateway(Protocol):
         params: Mapping[str, Any] | None = None,
         stream: bool = False,
         timeout: Any = None,
+        verify: Any = None,
     ) -> HttpResponse: ...
 
     def post(
@@ -81,6 +82,7 @@ class HttpGateway(Protocol):
         headers: Mapping[str, str] | None = None,
         json: Any = None,
         timeout: Any = None,
+        verify: Any = None,
     ) -> HttpResponse: ...
 
 

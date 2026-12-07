@@ -993,6 +993,80 @@ business logic and giving tests a single seam to inject fakes
 
 ---
 
+### 6.8 HTTPS / TLS (dashboard proxy + outbound trust)
+
+Two independent TLS concerns, both configured entirely from the web UI
+(System → Security → **HTTPS & Certificates**):
+
+**Inbound — the dashboard itself.** Flask keeps listening on `:8080` exactly
+as before. When `web.https_enabled` is set, a minimal **nginx reverse proxy**
+(`nginx-light`) fronts it: ports **80 and 443 both listen**, both proxying to
+`127.0.0.1:8080`, with an optional (off by default) 80→443 redirect
+(`web.redirect_http_to_https`). A self-signed certificate is generated on
+first enable (`web.ssl_cert_cn`, default `metixel.local`; SANs cover
+localhost / loopback / hostname / current LAN IP) unless the user uploads
+their own pair (`web.ssl_cert_path` / `web.ssl_key_path`, under the data dir).
+
+**Untrusted config, validated at three layers.** `web.port`,
+`web.ssl_cert_path` and `web.ssl_key_path` are consumed by a *root*-executed
+path (`nginx_apply.sh` renders them into `/etc/nginx`, and the cert/key paths
+feed file writes), and `config.json` can be hand-edited or written through
+the open-by-default config API. So they are validated before ever reaching
+those sinks: (1) `Config.update`/`Config.replace` sanitise the `web` section
+(`_sanitise_web_section` — a port must be 1-65535, a cert/key path must be
+relative and free of `..`, invalid values fall back to the previous/default
+with a warning); (2) `SSLManager._safe_cert_key_path` re-checks the same rule
+when resolving paths; (3) `nginx_apply.sh` re-validates `web.port` and both
+paths and **exits 1** rather than interpolate a hostile value into the nginx
+config. The three use one consistent rule (substring `..`/leading `/`) so the
+API never accepts a path the converger would then reject.
+
+```
+                 ┌───────────── metixel-backend (Flask :8080) ─────────────┐
+Browser ──:80──▶ │ nginx :80  ─┐                                           │
+        ──:443─▶ │ nginx :443 ─┴─▶ proxy_pass 127.0.0.1:8080 (TLS off)     │
+                 └──────────────────────────────────────────────────────────┘
+   nginx terminates TLS; Flask never sees a certificate.  The OTA health
+   gate keeps probing Flask on :8080 directly, so updates are unaffected.
+```
+
+**Ownership of the host state.** The nginx site config, the site symlinks,
+the nginx service, and the 80→8080 iptables redirect are converged by
+**`scripts/nginx_apply.sh` — the single definition** of that state (AGENTS.md
+rule 16 sub-owner). Two callers, one implementation:
+
+- `scripts/reconcile.sh` §11 invokes it on **every** fresh install and OTA,
+  as root, so a device always matches its `config.json`;
+- the backend invokes the **same script** at runtime — via
+  `sudo -n systemd-run` (escaping the hardened `ProtectSystem=full` namespace,
+  the mechanism the device-password and dependency self-heal paths use) — the
+  moment a setting changes through `/api/ssl/*`.
+
+The redirect's correct state depends on `web.https_enabled`: **present** when
+HTTPS is off (Flask is reached directly on :80, the pre-HTTPS behaviour),
+**removed** when it is on (nginx owns :80). It used to be asserted
+unconditionally by `reconcile.sh` §4; that block moved into the script so the
+two states cannot fight on every update. nginx is installed with Metixel but
+**only runs while HTTPS is enabled**, so devices that never use it pay no
+runtime memory.
+
+**Outbound — trusting your servers.** `backend/ssl_manager.py` also owns a
+user-uploaded **CA trust store** (`data/certs/ca/*.pem`). Each sync source
+selects one by name (`sync.immich.ssl_ca_cert`,
+`sync.google_photos.ssl_ca_cert`; empty = system trust), resolved to a path
+at request time and passed as `verify=` through the `HttpGateway` port — so a
+self-signed Immich instance (or any private-CA endpoint) verifies cleanly.
+Uploads are validated once in one place and selected per source, matching the
+"upload in one part of the UI, select in the relevant part" model.
+
+**Certificate crypto** (`cryptography`) is imported **lazily** inside
+`ssl_manager.py`: a missing install degrades the feature with a clear error
+instead of crashing the backend at import time — which also keeps
+`reconcile.sh`'s root entry point (`python3 -m metixel.backend.ssl_manager`)
+importable before pip dependencies are guaranteed.
+
+---
+
 ## Appendix A: Key Technical Constraints
 
 | Constraint | Pi Zero 2 W — 512MB (untested) | Mitigation |

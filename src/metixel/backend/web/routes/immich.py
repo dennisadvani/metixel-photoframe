@@ -218,7 +218,11 @@ def test_connection():
     """Test the Immich server connection and API key.
 
     Body (JSON):
-        ``{"server_url": "...", "api_key": "..."}``
+        ``{"server_url": "...", "api_key": "...", "ssl_ca_cert": "..."}``
+
+    ``ssl_ca_cert`` is optional — the name of an uploaded CA certificate
+    (System → Security → HTTPS) to verify the server's TLS cert with, for
+    self-signed / private-CA Immich instances.
 
     The HTTP status is always 200 once the request body is valid — this is a
     diagnostic probe of an *upstream* server, so its failures are reported in
@@ -228,9 +232,12 @@ def test_connection():
     """
     import requests as req_lib
 
+    from metixel.backend.ssl_manager import resolve_ca_path
+
     data = get_body()
     server_url = data.get("server_url", "")
     api_key = data.get("api_key", "")
+    ssl_ca_cert = data.get("ssl_ca_cert", "")
     if not isinstance(server_url, str) or not isinstance(api_key, str):
         return jsonify_error("'server_url' and 'api_key' must be strings", 400)
     server_url = server_url.rstrip("/")
@@ -240,12 +247,23 @@ def test_connection():
 
     headers = {"Accept": "application/json", "x-api-key": api_key}
 
+    # Optional CA certificate for self-signed / private-CA servers.
+    verify_kwargs: dict = {}
+    if isinstance(ssl_ca_cert, str) and ssl_ca_cert:
+        ca_path = resolve_ca_path(ssl_ca_cert)
+        if ca_path is None:
+            return jsonify_error(
+                f"CA certificate '{ssl_ca_cert}' is no longer available — re-select it", 400
+            )
+        verify_kwargs["verify"] = ca_path
+
     try:
         # Try the /api/albums endpoint as a connectivity check
         resp = req_lib.get(
             f"{server_url}/api/albums",
             headers=headers,
             timeout=(10, 15),
+            **verify_kwargs,
         )
         if resp.status_code == 401 or resp.status_code == 403:
             return jsonify(

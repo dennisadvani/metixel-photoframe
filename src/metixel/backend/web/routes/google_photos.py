@@ -104,7 +104,12 @@ def test_connection():
 
     Body (JSON, optional — the configured link is used when omitted)::
 
-        {"shared_album_url": "https://photos.app.goo.gl/..."}
+        {"shared_album_url": "https://photos.app.goo.gl/...",
+         "ssl_ca_cert": "<name>"}
+
+    ``ssl_ca_cert`` optionally names an uploaded CA certificate (System →
+    Security → HTTPS) for private-CA endpoints; when omitted the source's
+    saved selection is used.
 
     As with the Immich probe the HTTP status stays 200 once the body is valid:
     upstream failures come back as ``{"ok": false, "error": ...}`` so the
@@ -125,7 +130,17 @@ def test_connection():
 
         rows = _parse_album_rows(state.config.sync.get("google_photos") or {})
         url = rows[0]["url"] if rows else ""
-    return jsonify(gp.probe_shared_album(url))
+
+    raw_ca = data.get("ssl_ca_cert")
+    if raw_ca is None:
+        # Key omitted entirely: default to the source's saved selection.
+        raw_ca = (state.config.sync.get("google_photos") or {}).get("ssl_ca_cert")
+    # An explicit "" (the "System default" option in the UI) means system
+    # trust — only an OMITTED key falls back to the saved selection, so the
+    # test button honours what the dropdown currently shows.
+    ca_cert = raw_ca if isinstance(raw_ca, str) else ""
+
+    return jsonify(gp.probe_shared_album(url, ssl_ca_cert=ca_cert or None))
 
 
 @google_photos_bp.route("/remove-album", methods=["POST"])

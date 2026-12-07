@@ -85,7 +85,7 @@ UI, so there are no screen-PIN web tests.)
 
 ## Options
 
-- `METIXEL_URL` — the frame's dashboard URL (default `http://192.168.222.122` — an iptables `REDIRECT` rule forwards port 80 to Flask on 8080; there is no nginx).
+- `METIXEL_URL` — the frame's dashboard URL (default `http://192.168.222.122` — by default an iptables `REDIRECT` rule forwards port 80 to Flask on 8080; if the frame has HTTPS enabled, nginx proxies 80/443 to the same backend).
 - `METIXEL_HOST` — the frame's SSH host for the auth global setup (defaults to the `METIXEL_URL` host).
 - `METIXEL_SSH_USER` — SSH user for the auth global setup (default `pi`).
 - `npx playwright test tests/walk.spec.js` — just the regression net.

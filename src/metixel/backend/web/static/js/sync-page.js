@@ -24,6 +24,7 @@ import {
 import { loadMedia } from "./media-page.js";
 import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings-page.js";
 import { loadGooglePhotos } from "./google-photos-page.js";
+import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
 
     // -- Watch-folder creation ---------------------------------------------
 
@@ -204,6 +205,8 @@ import { loadGooglePhotos } from "./google-photos-page.js";
         setValue("cfg-immich-sync-dir", imm.sync_dir || "media/sync/immich/");
         setValue("cfg-immich-interval", ((imm.poll_interval_seconds || 3600) / 3600).toFixed(1));
         setChecked("cfg-immich-strict", imm.strict_sync === true);
+        // CA certificate dropdown (uploaded under System → Security → HTTPS).
+        loadCaOptions("cfg-immich-ca-cert", imm.ssl_ca_cert || "");
         _toggleImmichInterval(imm.enabled || false);
         // ── Local watch folders (Sources page) ──────────────────────────────
         // The Local Folders card (watch paths) lives on this page.  Render the
@@ -271,9 +274,13 @@ import { loadGooglePhotos } from "./google-photos-page.js";
             document.getElementById("btn-test-immich")?.addEventListener("click", async () => {
                 var resultEl = document.getElementById("immich-test-result");
                 if (resultEl) resultEl.textContent = "Testing…";
+                // Let the CA dropdown finish populating so the probe uses the
+                // selected CA instead of a transient empty value.
+                await whenCaOptionsReady("cfg-immich-ca-cert");
                 var data = await apiPost("/immich/test-connection", {
                     server_url: document.getElementById("cfg-immich-url").value,
                     api_key: document.getElementById("cfg-immich-key").value,
+                    ssl_ca_cert: document.getElementById("cfg-immich-ca-cert")?.value || "",
                 });
                 // The route always answers 200 once the body is valid: an
                 // upstream failure (bad key, unreachable host, timeout) comes
@@ -345,6 +352,9 @@ import { loadGooglePhotos } from "./google-photos-page.js";
 
             // -- Save Immich Settings --
             document.getElementById("btn-save-immich")?.addEventListener("click", async () => {
+                // Wait for the CA dropdown to populate — saving before it
+                // resolves would collect "" and wipe the saved selection.
+                await whenCaOptionsReady("cfg-immich-ca-cert");
                 var result = await apiPut("/config/sync", {
                     immich: {
                         enabled: document.getElementById("cfg-immich-enabled").checked,
@@ -353,6 +363,7 @@ import { loadGooglePhotos } from "./google-photos-page.js";
                         sync_dir: document.getElementById("cfg-immich-sync-dir").value,
                         strict_sync: document.getElementById("cfg-immich-strict").checked,
                         poll_interval_seconds: Math.round(parseFloat(document.getElementById("cfg-immich-interval").value) * 3600) || 3600,
+                        ssl_ca_cert: document.getElementById("cfg-immich-ca-cert")?.value || "",
                     },
                 });
                 if (result) {

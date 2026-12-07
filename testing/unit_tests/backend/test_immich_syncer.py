@@ -67,11 +67,12 @@ class FakeHttpGateway:
         params=None,
         stream: bool = False,
         timeout=None,
+        verify=None,
     ):
         self.calls.append(("GET", url, params))
         return self._resolve("GET", url, params)
 
-    def post(self, url, *, headers=None, json=None, timeout=None):
+    def post(self, url, *, headers=None, json=None, timeout=None, verify=None):
         self.calls.append(("POST", url, json))
         return self._resolve("POST", url, json)
 

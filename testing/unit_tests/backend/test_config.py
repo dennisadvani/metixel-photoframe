@@ -784,6 +784,110 @@ class TestScheduleTimeValidation:
         assert values == {"schedule_on_time": ""}
 
 
+# ── Web section security validation ─────────────────────────────────────
+
+
+class TestWebSectionSanitisation:
+    """``web.port`` and the ``web.ssl_*_path`` keys feed a root-executed
+    nginx config and filesystem writes, so a malformed or hostile
+    ``PUT /api/config/web`` must never persist them — an invalid value is
+    replaced by the previous (or default) one with a warning."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "8080; ssl_certificate /etc/shadow;",
+            "abc",
+            "",
+            None,
+            70000,
+            0,
+            -1,
+            ["8080"],
+            {"p": 8080},
+        ],
+    )
+    def test_invalid_port_never_persisted(self, raw):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update("web", {"port": raw})
+        # Invalid with nothing to fall back to → built-in default.
+        assert config.web["port"] == 8080
+        # Invalid with a valid previous value → that value is kept.
+        config.update("web", {"port": 9443})
+        config.update("web", {"port": raw})
+        assert config.web["port"] == 9443
+
+    def test_valid_port_passes_through(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update("web", {"port": 8443})
+        assert config.web["port"] == 8443
+        # Numeric strings are normalised to int.
+        config.update("web", {"port": "9443"})
+        assert config.web["port"] == 9443
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "/etc/passwd",
+            "../outside.pem",
+            "certs/../../evil.pem",
+            "a/..",
+            "",
+            "   ",
+            None,
+            42,
+            ["certs/x.pem"],
+            {"p": "certs/x.pem"},
+        ],
+    )
+    def test_unsafe_cert_paths_never_persisted(self, raw):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update("web", {"ssl_cert_path": "certs/mine.crt", "ssl_key_path": "certs/mine.key"})
+        config.update("web", {"ssl_cert_path": raw})
+        assert config.web["ssl_cert_path"] == "certs/mine.crt"
+        config.update("web", {"ssl_key_path": raw})
+        assert config.web["ssl_key_path"] == "certs/mine.key"
+
+    def test_valid_relative_paths_pass_through(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update(
+            "web", {"ssl_cert_path": "certs/sub/my cert.crt", "ssl_key_path": "certs/k.pem"}
+        )
+        assert config.web["ssl_cert_path"] == "certs/sub/my cert.crt"
+        assert config.web["ssl_key_path"] == "certs/k.pem"
+
+    def test_replace_sanitises_web_section(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        data = config.to_dict()
+        data["web"]["port"] = "8080; evil"
+        data["web"]["ssl_cert_path"] = "/etc/ssl/evil.pem"
+        config.replace(data)
+        assert config.web["port"] == 8080
+        assert config.web["ssl_cert_path"] == "certs/server.crt"
+
+    def test_unrelated_web_keys_untouched(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update(
+            "web",
+            {"https_enabled": True, "redirect_http_to_https": True, "ssl_cert_cn": "frame.local"},
+        )
+        assert config.web["https_enabled"] is True
+        assert config.web["redirect_http_to_https"] is True
+        assert config.web["ssl_cert_cn"] == "frame.local"
+
+
 class TestRetiredKeys:
     """Settings dropped from the schema are removed from config files on load."""
 

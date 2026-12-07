@@ -26,6 +26,7 @@ from typing import Any
 
 import requests
 
+from metixel.backend.ssl_manager import resolve_ca_path
 from metixel.backend.state import StateManager
 from metixel.shared.adapters import RequestsHttpGateway
 from metixel.shared.paths import resolve_install_path, run_path
@@ -281,6 +282,12 @@ class ImmichSyncer:
         self._album_name: str = immich_cfg.get("album_name", "")
         self._strict_sync: bool = immich_cfg.get("strict_sync", False)
         self._poll_interval: int = immich_cfg.get("poll_interval_seconds", 3600)
+
+        # Optional CA certificate (uploaded via System → Security → HTTPS)
+        # for servers with a self-signed / private-CA certificate.  None =
+        # system trust.  Resolved per reload so a changed selection applies
+        # to the next request without a restart.
+        self._ssl_verify: str | None = resolve_ca_path(immich_cfg.get("ssl_ca_cert"))
 
         sync_dir = immich_cfg.get("sync_dir", "media/sync/immich/")
         self._sync_dir = resolve_install_path(Path(sync_dir))
@@ -665,6 +672,17 @@ class ImmichSyncer:
             headers["Content-Type"] = content_type
         return headers
 
+    def _verify_kwargs(self) -> dict[str, Any]:
+        """TLS verification kwargs for every request to this server.
+
+        Empty when no CA certificate is selected (system trust — and, crucially,
+        so the port fakes in tests are never called with an unexpected kwarg);
+        ``{"verify": <path>}`` when the user selected an uploaded CA cert.
+        """
+        if self._ssl_verify:
+            return {"verify": self._ssl_verify}
+        return {}
+
     def _resolve_album_id(self, album_name: str) -> str | None:
         """Query ``GET /api/albums`` and find the album by name.
 
@@ -677,6 +695,7 @@ class ImmichSyncer:
             url,
             headers=self._get_headers(),
             timeout=_REQUEST_TIMEOUT,
+            **self._verify_kwargs(),
         )
         resp.raise_for_status()
         albums: list[dict[str, Any]] = resp.json()
@@ -701,6 +720,7 @@ class ImmichSyncer:
             url,
             headers=self._get_headers(),
             timeout=_REQUEST_TIMEOUT,
+            **self._verify_kwargs(),
         )
         resp.raise_for_status()
         return resp.json()  # type: ignore[no-any-return]
@@ -727,6 +747,7 @@ class ImmichSyncer:
                 headers=headers,
                 json=payload,
                 timeout=_REQUEST_TIMEOUT,
+                **self._verify_kwargs(),
             )
             resp.raise_for_status()
             data = resp.json()
@@ -801,6 +822,7 @@ class ImmichSyncer:
                     headers=headers,
                     stream=True,
                     timeout=_REQUEST_TIMEOUT,
+                    **self._verify_kwargs(),
                 ) as r:
                     r.raise_for_status()
                     with open(tmp_path, "wb") as f:

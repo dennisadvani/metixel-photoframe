@@ -46,6 +46,7 @@ from typing import Any
 
 import requests
 
+from metixel.backend.ssl_manager import resolve_ca_path
 from metixel.backend.state import StateManager
 from metixel.backend.sync import google_photos_album as album
 from metixel.shared.adapters import RequestsHttpGateway
@@ -396,6 +397,10 @@ class GooglePhotosSyncer:
         self._poll_interval: int = max(_MIN_POLL_INTERVAL, interval)
         self._sync_dir_setting: str = str(cfg.get("sync_dir") or "media/sync/google_photos/")
         self._sync_dir = resolve_install_path(Path(self._sync_dir_setting))
+        # Optional CA certificate (uploaded via System → Security → HTTPS)
+        # for endpoints with a self-signed / private-CA certificate.
+        # None = system trust.
+        self._ssl_verify: str | None = resolve_ca_path(cfg.get("ssl_ca_cert"))
 
     # -- Sync logic -----------------------------------------------------------
 
@@ -500,8 +505,11 @@ class GooglePhotosSyncer:
             )
 
         try:
+            get_text, post_form = album.make_default_transport(self._ssl_verify)
             listing = album.fetch_album(
                 url,
+                get_text=get_text,
+                post_form=post_form,
                 on_progress=_progress,
                 should_cancel=self._is_cancel_requested,
             )
@@ -832,6 +840,17 @@ class GooglePhotosSyncer:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
 
+    def _verify_kwargs(self) -> dict[str, Any]:
+        """TLS verification kwargs for media downloads.
+
+        Empty when no CA certificate is selected (system trust — and so the
+        port fakes in tests are never called with an unexpected kwarg);
+        ``{"verify": <path>}`` when the user selected an uploaded CA cert.
+        """
+        if getattr(self, "_ssl_verify", None):
+            return {"verify": self._ssl_verify}
+        return {}
+
     def _download_with_retries(self, url: str, tmp_path: Path, stem: str) -> str:
         """Stream *url* into *tmp_path*; returns the response ``Content-Type``.
 
@@ -846,6 +865,7 @@ class GooglePhotosSyncer:
                     headers=headers,
                     stream=True,
                     timeout=_REQUEST_TIMEOUT,
+                    **self._verify_kwargs(),
                 ) as r:
                     if r.status_code in (401, 403):
                         raise RuntimeError(
@@ -1029,12 +1049,17 @@ def probe_shared_album(
     *,
     get_text: Any = None,
     post_form: Any = None,
+    ssl_ca_cert: str | None = None,
 ) -> dict[str, Any]:
     """Check that a shared-album URL can be read, without syncing it.
 
     Only the album page itself is read (no continuation pages), so this stays
     quick on a huge album.  It always answers rather than raising, so an
     upstream failure never looks like the dashboard's own backend failing.
+
+    ``ssl_ca_cert`` optionally names an uploaded CA certificate to verify the
+    endpoint with (self-signed / private-CA setups); it is ignored when the
+    caller already supplied explicit ``get_text``/``post_form`` callables.
     """
     url = (url or "").strip()
     if not url:
@@ -1047,6 +1072,15 @@ def probe_shared_album(
                 "https://photos.google.com/share/… or https://photos.app.goo.gl/…"
             ),
         }
+
+    if get_text is None and post_form is None and ssl_ca_cert:
+        ca_path = resolve_ca_path(ssl_ca_cert)
+        if ca_path is None:
+            return {
+                "ok": False,
+                "error": f"CA certificate '{ssl_ca_cert}' is no longer available — re-select it",
+            }
+        get_text, post_form = album.make_default_transport(ca_path)
 
     try:
         listing = album.fetch_album(url, max_pages=1, get_text=get_text, post_form=post_form)

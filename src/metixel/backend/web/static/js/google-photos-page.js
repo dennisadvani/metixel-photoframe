@@ -27,6 +27,7 @@ import {
 } from "./core.js";
 
 import { loadMedia } from "./media-page.js";
+import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
 
     var _bound = false;
     var _syncPollTimer = null;
@@ -346,7 +347,13 @@ import { loadMedia } from "./media-page.js";
         // The route always answers 200 once the body is valid: an upstream
         // failure comes back as {ok:false, error} rather than a 502 the
         // API layer would mistake for OUR backend being down.
-        var data = await apiPost("/google-photos/test-connection", { shared_album_url: url });
+        // Let the CA dropdown finish populating so the probe uses the
+        // selected CA instead of a transient empty value.
+        await whenCaOptionsReady("cfg-gphotos-ca-cert");
+        var data = await apiPost("/google-photos/test-connection", {
+            shared_album_url: url,
+            ssl_ca_cert: document.getElementById("cfg-gphotos-ca-cert")?.value || "",
+        });
         restore();
         if (!data || !data.ok) {
             var msg = (data && data.error) || apiLastError() || "Request failed";
@@ -450,6 +457,8 @@ import { loadMedia } from "./media-page.js";
         setValue("cfg-gphotos-sync-dir", cfg.sync_dir || "media/sync/google_photos/");
         setValue("cfg-gphotos-interval", ((cfg.poll_interval_seconds || 21600) / 3600).toFixed(1));
         setChecked("cfg-gphotos-strict", cfg.strict_sync !== false);
+        // CA certificate dropdown (uploaded under System → Security → HTTPS).
+        loadCaOptions("cfg-gphotos-ca-cert", cfg.ssl_ca_cert || "");
         _toggleInterval(cfg.enabled || false);
         _savedAlbums = Array.isArray(cfg.albums)
             ? cfg.albums.filter(function (a) { return a && a.url; })
@@ -477,6 +486,9 @@ import { loadMedia } from "./media-page.js";
         // -- Save Settings --
         document.getElementById("btn-save-gphotos")?.addEventListener("click", async function () {
             var restore = setButtonBusy(this, "Saving…");
+            // Wait for the CA dropdown to populate — saving before it
+            // resolves would collect "" and wipe the saved selection.
+            await whenCaOptionsReady("cfg-gphotos-ca-cert");
             var result = await apiPut("/config/sync", {
                 google_photos: {
                     enabled: document.getElementById("cfg-gphotos-enabled").checked,
@@ -485,6 +497,7 @@ import { loadMedia } from "./media-page.js";
                     poll_interval_seconds:
                         Math.round(parseFloat(document.getElementById("cfg-gphotos-interval").value) * 3600) || 21600,
                     albums: _savedAlbums,
+                    ssl_ca_cert: document.getElementById("cfg-gphotos-ca-cert")?.value || "",
                 },
             });
             restore();

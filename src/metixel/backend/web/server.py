@@ -265,6 +265,7 @@ def create_app(
     from metixel.backend.web.routes.network import network_bp
     from metixel.backend.web.routes.processing import processing_bp
     from metixel.backend.web.routes.security import security_bp
+    from metixel.backend.web.routes.ssl import ssl_bp
     from metixel.backend.web.routes.system import system_bp
     from metixel.backend.web.routes.time import time_bp
     from metixel.backend.web.routes.updates import updates_bp
@@ -287,6 +288,7 @@ def create_app(
     app.register_blueprint(messages_bp, url_prefix="/api")
     app.register_blueprint(network_bp, url_prefix="/api")
     app.register_blueprint(security_bp, url_prefix="/api")
+    app.register_blueprint(ssl_bp, url_prefix="/api/ssl")
     app.register_blueprint(updates_bp, url_prefix="/api/updates")
     app.register_blueprint(processing_bp, url_prefix="/api/processing")
 

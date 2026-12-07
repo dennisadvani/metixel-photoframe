@@ -620,3 +620,47 @@ class TestNtpServerValidation:
         resp = client.post("/api/time/ntp", json={"enabled": True, "servers": ["x.example"]})
         assert resp.status_code == 500
         assert created and not Path(created[0]).exists()
+
+
+# ---------------------------------------------------------------------------
+# PUT /api/config/web — security-sensitive key sanitisation
+# ---------------------------------------------------------------------------
+
+
+class TestPutWebConfigSecurity:
+    """``web.port`` and the ``web.ssl_*_path`` keys feed a root-executed
+    nginx config and filesystem writes, so hostile or malformed values must
+    never persist — even through the open-by-default config API."""
+
+    def test_hostile_port_is_never_persisted(self, client, mock_state):
+        resp = client.put(
+            "/api/config/web",
+            json={"port": "8080; ssl_certificate /etc/shadow;"},
+        )
+        assert resp.status_code == 200
+        assert mock_state.config.web["port"] == 8080
+
+    def test_unsafe_cert_paths_are_never_persisted(self, client, mock_state):
+        resp = client.put(
+            "/api/config/web",
+            json={"ssl_cert_path": "/etc/evil.pem", "ssl_key_path": "../evil.key"},
+        )
+        assert resp.status_code == 200
+        w = mock_state.config.web
+        assert w["ssl_cert_path"] == "certs/server.crt"
+        assert w["ssl_key_path"] == "certs/server.key"
+
+    def test_valid_web_keys_still_work(self, client, mock_state):
+        resp = client.put(
+            "/api/config/web",
+            json={
+                "https_enabled": True,
+                "redirect_http_to_https": True,
+                "ssl_cert_cn": "frame.test",
+            },
+        )
+        assert resp.status_code == 200
+        w = mock_state.config.web
+        assert w["https_enabled"] is True
+        assert w["redirect_http_to_https"] is True
+        assert w["ssl_cert_cn"] == "frame.test"

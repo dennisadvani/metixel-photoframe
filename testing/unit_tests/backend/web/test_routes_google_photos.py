@@ -154,6 +154,49 @@ class TestTestConnection:
         assert resp.status_code == 400
         assert probe == []
 
+    def test_explicit_empty_ca_overrides_the_saved_selection(
+        self, client, mock_state, monkeypatch
+    ) -> None:
+        """The UI's "System default" option posts ``ssl_ca_cert: ""`` — that
+        must mean system trust, NOT "fall back to the saved selection".
+        Only an OMITTED key falls back."""
+        import metixel.backend.sync.google_photos as gp
+
+        mock_state.update_config("sync", {"google_photos": {"ssl_ca_cert": "my-ca"}})
+        seen: list = []
+
+        def _probe(url, **kwargs):
+            seen.append(kwargs.get("ssl_ca_cert"))
+            return {"ok": True, "message": "ok", "count": 0}
+
+        monkeypatch.setattr(gp, "probe_shared_album", _probe)
+        client.post(
+            "/api/google-photos/test-connection",
+            json={"shared_album_url": "https://photos.app.goo.gl/abc", "ssl_ca_cert": ""},
+        )
+
+        assert seen == [None]
+
+    def test_omitted_ca_falls_back_to_the_saved_selection(
+        self, client, mock_state, monkeypatch
+    ) -> None:
+        import metixel.backend.sync.google_photos as gp
+
+        mock_state.update_config("sync", {"google_photos": {"ssl_ca_cert": "my-ca"}})
+        seen: list = []
+
+        def _probe(url, **kwargs):
+            seen.append(kwargs.get("ssl_ca_cert"))
+            return {"ok": True, "message": "ok", "count": 0}
+
+        monkeypatch.setattr(gp, "probe_shared_album", _probe)
+        client.post(
+            "/api/google-photos/test-connection",
+            json={"shared_album_url": "https://photos.app.goo.gl/abc"},
+        )
+
+        assert seen == ["my-ca"]
+
     def test_upstream_failure_is_reported_in_the_body(self, client, monkeypatch) -> None:
         """A Google-side failure must not surface as our own HTTP error."""
         import metixel.backend.sync.google_photos as gp

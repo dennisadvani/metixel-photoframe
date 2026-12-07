@@ -363,6 +363,9 @@ networks, or forget a saved network.
 ### Advanced page
 
 - **System** — Pi model, OS, kernel, Python, GPU memory, and hostname.
+- **HTTPS & Certificates** — serve the dashboard over HTTPS (nginx reverse
+  proxy) and trust self-signed sync servers (see
+  [section 10](#10-https--certificates)).
 - **Updates** — check for and install updates (see [section 9](#9-ota-updates)).
 - **Keyboard / Remote Control** — map a remote (see [section 8](#8-keyboard--remote-control)).
 - **MQTT / Home Assistant** — connect the frame to your smart-home hub (see [section 7](#7-mqtt--home-assistant-detailed)).
@@ -738,7 +741,60 @@ the frame's data lives in `/opt/metixel/data/`, so it moves with the card.
 
 ---
 
-## 10. Everyday Use & Care
+## 10. HTTPS & Certificates
+
+Two independent TLS features, both under **System → Security → HTTPS &
+Certificates**:
+
+### Serving the dashboard over HTTPS
+
+Turning on **Enable HTTPS** starts a minimal nginx reverse proxy in front of
+the dashboard:
+
+- **Ports 80 and 443 both stay open.** By default port 80 keeps serving plain
+  HTTP alongside HTTPS; tick **Redirect HTTP → HTTPS** if you would rather
+  have port 80 answer with a redirect to `https://`. (With the redirect on,
+  some phones/laptops may briefly report the network as "captive portal" —
+  their probes expect a plain page on port 80 and get a redirect instead.
+  Harmless; the dashboard itself works.)
+- **A certificate is needed.** If you don't upload one, Metixel generates a
+  **self-signed certificate** automatically (common name `metixel.local`,
+  valid for localhost and the frame's addresses). Browsers will show a
+  security warning for self-signed certificates — that's expected; accept it
+  once per device, or upload a certificate from your own CA (or a free
+  internal ACME) instead. Note the generated certificate also embeds the
+  frame's **current** LAN address — if the frame later gets a new DHCP
+  address, browsers may warn again until you press **Generate Self-Signed**.
+- **Uploading your own:** choose the certificate file (`.crt`/`.pem`) and the
+  private key file (`.key`), then **Install Certificate** — or paste the PEM
+  text instead. The pair is validated on the frame: certificate and key must
+  match, encrypted keys are rejected, and an expired or self-signed
+  certificate is flagged with a warning (but still installable).
+- **Generate Self-Signed** replaces the current certificate with a fresh one
+  (e.g. after changing the common name).
+- nginx is installed with Metixel but **only runs while HTTPS is enabled** —
+  disabling HTTPS stops it and restores the plain port-80 behaviour. The
+  whole setup survives updates and reboots.
+
+### Trusting your own servers (CA certificates)
+
+If your **Immich** server (or any HTTPS endpoint the frame talks to) uses a
+**self-signed or private-CA certificate**, the frame would normally refuse
+the connection. Fix:
+
+1. Upload the server's **CA certificate** here (the `.pem`/`.crt` that signed
+   it — not the server's own certificate). The file name becomes its name.
+2. Go to **Sources**, open the Immich (or Google Photos) card, and pick that
+   name from the **CA Certificate** dropdown. **Test Connection** and every
+   sync then verify against it.
+
+Uploading happens in one place; selecting happens per source. Removing a CA
+here resets any source that selected it to normal system verification and
+tells you which ones.
+
+---
+
+## 11. Everyday Use & Care
 
 - **Pause / resume:** use the pause/play button on the dashboard, the on-screen
   remote, or an MQTT command.
@@ -751,7 +807,7 @@ the frame's data lives in `/opt/metixel/data/`, so it moves with the card.
 
 ---
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 Quick fixes for common issues. See also `docs/FAQ.md` for more.
 
@@ -777,6 +833,8 @@ Quick fixes for common issues. See also `docs/FAQ.md` for more.
   (the same convention Immich uses).
 - **Optimised/thumbnail cache:** `/opt/metixel/data/cache/` — safe to clear if
   you ever need space (the frame regenerates it).
+- **HTTPS certificate + uploaded CA certificates:** `/opt/metixel/data/certs/`
+  (see [section 10](#10-https--certificates)) — persist across updates.
 
 For advanced setup, hardware notes, and developer docs, see `docs/INSTALLATION.md`
 and `docs/WIDGET_DEV.md`.

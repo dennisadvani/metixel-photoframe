@@ -76,6 +76,13 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 ## Web Dashboard (port 8080)
 
 - **Vanilla JS SPA** — no React/Angular dependency
+- **HTTPS & certificates** — optional TLS via a minimal nginx reverse proxy
+  (System → Security → HTTPS & Certificates): ports 80 and 443 both listen,
+  optional HTTP→HTTPS redirect (off by default), auto-generated self-signed
+  certificate or your own uploaded pair (file or pasted PEM, validated
+  server-side). nginx only runs while HTTPS is enabled. Uploaded **CA
+  certificates** can be trusted per sync source (Immich / Google Photos) to
+  reach servers with self-signed or private-CA certificates
 - **Configuration** — all settings exposed with per-section save buttons
 - **Media library** — thumbnail grid browser with video duration badges and transcode status
 - **Media upload** — upload photos/videos from any browser (phone gallery picker on iOS/Android, drag & drop on desktop); files land in `media/my_media/` and reach the slideshow within ~30s

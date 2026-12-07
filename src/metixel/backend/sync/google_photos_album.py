@@ -24,6 +24,7 @@ should produce a clear sync error, never a crash or a silent empty album.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import random
@@ -340,17 +341,26 @@ GetText = Callable[[str], tuple[str, int, str]]
 PostForm = Callable[[str, dict[str, str]], tuple[int, str]]
 
 
-def _default_get_text(url: str) -> tuple[str, int, str]:
+def _default_get_text(url: str, *, verify: str | None = None) -> tuple[str, int, str]:
+    kwargs: dict[str, Any] = {}
+    if verify:
+        kwargs["verify"] = verify
     resp = requests.get(
         url,
         headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
         timeout=_REQUEST_TIMEOUT,
         allow_redirects=True,
+        **kwargs,
     )
     return resp.url, resp.status_code, resp.text
 
 
-def _default_post_form(url: str, data: dict[str, str]) -> tuple[int, str]:
+def _default_post_form(
+    url: str, data: dict[str, str], *, verify: str | None = None
+) -> tuple[int, str]:
+    kwargs: dict[str, Any] = {}
+    if verify:
+        kwargs["verify"] = verify
     resp = requests.post(
         url,
         data=data,
@@ -361,6 +371,7 @@ def _default_post_form(url: str, data: dict[str, str]) -> tuple[int, str]:
         },
         timeout=_REQUEST_TIMEOUT,
         stream=True,
+        **kwargs,
     )
     # Cap what is read: the loop below trusts this body enough to parse it.
     chunks: list[bytes] = []
@@ -377,6 +388,22 @@ def _default_post_form(url: str, data: dict[str, str]) -> tuple[int, str]:
         chunks.append(chunk)
     resp.close()
     return resp.status_code, b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def make_default_transport(verify: str | None = None) -> tuple[GetText, PostForm]:
+    """Return ``(get_text, post_form)`` callables for :func:`fetch_album`.
+
+    ``verify`` is a path to a CA bundle — a user-uploaded CA certificate
+    (System → Security → HTTPS) that lets a private-CA endpoint be trusted.
+    ``None`` keeps requests' default system-trust verification, and the plain
+    defaults are returned unchanged so existing callers/tests are untouched.
+    """
+    if not verify:
+        return _default_get_text, _default_post_form
+    return (
+        functools.partial(_default_get_text, verify=verify),  # type: ignore[return-value]
+        functools.partial(_default_post_form, verify=verify),  # type: ignore[return-value]
+    )
 
 
 def _retry_wait(attempt: int) -> float:
