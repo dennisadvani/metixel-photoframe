@@ -27,3 +27,11 @@ Flask>=3.0
 watchdog>=3.0
 paho-mqtt>=1.6
 requests>=2.31
+# X.509 certificate generation + inspection for the HTTPS dashboard, plus
+# outbound TLS trust (custom CA certs for Immich / Google Photos).  Runtime
+# dep (requirements-pip.txt) imported by backend/ssl_manager.py and the SSL
+# tests.  It is imported lazily at runtime so a missing install degrades
+# gracefully, but mypy resolves imports statically — without it mirrored here,
+# the type check fails with import-not-found on the cryptography imports and a
+# cascade of no-any-return where those (now Any) results are returned.
+cryptography>=41.0
