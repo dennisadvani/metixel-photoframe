@@ -6,6 +6,12 @@ Covers the ``--passwd-file`` capability probe and the inline-argv fallback for
 nmcli builds (e.g. 1.52.x) that reject ``--passwd-file`` — which previously
 made every captive-portal reconnect fail with ``Option '--passwd-file' is
 unknown``.
+
+Also covers ``connect_to_network()``'s explicit-profile rescue path: the
+one-shot ``nmcli device wifi connect`` fails on some stacks (e.g. Broadcom
+brcmfmac reporting generic association failures as "Secrets were required,
+but not provided" with a correct PSK in the profile), and the explicit
+WPA2-PSK profile path is the strictly more deterministic retry.
 """
 
 from __future__ import annotations
@@ -314,3 +320,161 @@ class TestTerseSplit:
         monkeypatch.setattr(nm.subprocess, "run", run)
         assert nm.forget_network("Home:Net") is True
         assert ["sudo", "nmcli", "connection", "delete", "1111-2222"] in calls
+
+
+def _drive_connect(
+    monkeypatch: pytest.MonkeyPatch,
+    one_shot_rc: int,
+    one_shot_stderr: str,
+    password: str = "secret",
+    profile_result: tuple[bool, str] = (True, "Connected to MyNet"),
+) -> tuple[list[tuple[str, str]], bool, str]:
+    """Drive ``connect_to_network`` with a faked one-shot result and a faked
+    explicit-profile rescue.  Returns ``(profile_calls, success, message)``
+    where ``profile_calls`` records each ``(ssid, password)`` handed to the
+    rescue path."""
+    profile_calls: list[tuple[str, str]] = []
+
+    def fake_one_shot(
+        args: list[str], _password: str, _timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["sudo", "nmcli", *args],
+            returncode=one_shot_rc,
+            stdout="",
+            stderr=one_shot_stderr,
+        )
+
+    def fake_profile(ssid: str, pw: str) -> tuple[bool, str]:
+        profile_calls.append((ssid, pw))
+        return profile_result
+
+    monkeypatch.setattr(nm, "is_ap_mode_active", lambda: False)
+    monkeypatch.setattr(nm, "_nmcli_with_password", fake_one_shot)
+    monkeypatch.setattr(nm, "_connect_with_profile", fake_profile)
+    success, msg = nm.connect_to_network("MyNet", password)
+    return profile_calls, success, msg
+
+
+class TestConnectProfileFallbackGate:
+    """``connect_to_network`` must retry the one-shot ``device wifi connect``
+    failure via the explicit WPA2-PSK profile path for ANY failure that has a
+    password — not only the historical ``key-mgmt`` trigger.  On the Pi's
+    Broadcom brcmfmac stack a failed association surfaces as the generic
+    "Secrets were required, but not provided" even though the profile holds
+    the correct PSK, and the explicit-profile path connects to the same BSS.
+    The single exception is a genuinely missing SSID, where a retry can only
+    fail again."""
+
+    def test_secrets_failure_retries_via_profile(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The real-world failure that motivated widening the gate.
+        calls, success, msg = _drive_connect(
+            monkeypatch,
+            one_shot_rc=4,
+            one_shot_stderr=(
+                "Warning: password for '802-11-wireless-security.psk' not given "
+                "in 'passwd-file' and nmcli cannot ask without '--ask' option.\n"
+                "Error: Connection activation failed: Secrets were required, but not provided."
+            ),
+        )
+        assert calls == [("MyNet", "secret")]
+        assert success is True
+        assert msg == "Connected to MyNet"
+
+    def test_key_mgmt_failure_still_retries(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Regression guard: the original trigger must keep working.
+        calls, success, _ = _drive_connect(
+            monkeypatch,
+            one_shot_rc=1,
+            one_shot_stderr="Error: 802-11-wireless-security.key-mgmt: property is missing.",
+        )
+        assert calls == [("MyNet", "secret")]
+        assert success is True
+
+    def test_generic_failure_retries_via_profile(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Any other failure with a password now retries too.
+        calls, success, _ = _drive_connect(
+            monkeypatch,
+            one_shot_rc=1,
+            one_shot_stderr="Error: some unrelated activation failure",
+        )
+        assert calls == [("MyNet", "secret")]
+        assert success is True
+
+    def test_missing_ssid_does_not_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The network is genuinely gone — retrying can only fail again, and
+        # the friendly "not found" message must survive.
+        calls, success, msg = _drive_connect(
+            monkeypatch,
+            one_shot_rc=4,
+            one_shot_stderr="Error: No network with SSID 'MyNet' found.",
+        )
+        assert calls == []
+        assert success is False
+        assert "not found" in msg.lower()
+
+    def test_open_network_does_not_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # No password → the explicit WPA2-PSK profile path is not applicable.
+        calls, success, _ = _drive_connect(
+            monkeypatch,
+            one_shot_rc=4,
+            one_shot_stderr=(
+                "Error: Connection activation failed: Secrets were required, but not provided."
+            ),
+            password="",
+        )
+        assert calls == []
+        assert success is False
+
+    def test_one_shot_success_skips_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls, success, msg = _drive_connect(monkeypatch, one_shot_rc=0, one_shot_stderr="")
+        assert calls == []
+        assert success is True
+        assert msg == "Connected to MyNet"
+
+
+class TestConnectWithProfileNaming:
+    """The rescue profile must be named with the BARE SSID (not a
+    ``Metixel-``-prefixed name) so it (a) replaces the orphan ``{ssid}``
+    profile a failed one-shot connect leaves behind, and (b) can be removed by
+    ``forget_network()``, which matches the SSID exactly."""
+
+    def test_profile_uses_bare_ssid(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        add_args: list[list[str]] = []
+        up_args: list[list[str]] = []
+        deletes: list[list[str]] = []
+
+        def fake_with_password(
+            args: list[str], _password: str, _timeout: float
+        ) -> subprocess.CompletedProcess[str]:
+            if args[0:2] == ["connection", "add"]:
+                add_args.append(args)
+            elif args[0:2] == ["connection", "up"]:
+                up_args.append(args)
+            return subprocess.CompletedProcess(
+                args=["sudo", "nmcli", *args], returncode=0, stdout="", stderr=""
+            )
+
+        def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if cmd[2:4] == ["connection", "delete"]:
+                deletes.append(cmd)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(nm, "_nmcli_with_password", fake_with_password)
+        monkeypatch.setattr(nm.subprocess, "run", fake_run)
+
+        success, _msg = nm._connect_with_profile("MyNet", "secret")
+        assert success is True
+
+        # The explicit profile is named with the bare SSID, never prefixed.
+        add = add_args[0]
+        con_name = add[add.index("con-name") + 1]
+        assert con_name == "MyNet"
+        assert not con_name.startswith("Metixel-")
+        # It carries the explicit WPA2-PSK security the rescue exists for.
+        assert add[add.index("wifi-sec.key-mgmt") + 1] == "wpa-psk"
+        # The stale-profile delete targets the same bare name, so a failed
+        # one-shot's orphan is replaced rather than accumulated.
+        assert deletes and deletes[0][4] == "MyNet"
+        # connection up brings up the bare-named profile.
+        assert up_args and up_args[0][2] == "MyNet"

@@ -686,9 +686,16 @@ def connect_to_network(ssid: str, password: str) -> tuple[bool, str]:
         err = result.stderr.strip() or result.stdout.strip() or "Unknown error"
         logger.warning("Failed to connect to %s: %s", ssid, err)
 
-        # Fallback: if one-shot connect failed with "key-mgmt", try creating
-        # a connection profile explicitly (more reliable for mixed-mode routers)
-        if password and "key-mgmt" in err.lower():
+        # Fallback: the one-shot ``device wifi connect`` path is unreliable on
+        # some stacks (mixed WPA2/WPA3 routers missing key-mgmt in their beacon;
+        # Broadcom brcmfmac reporting generic association failures that NM
+        # surfaces as "Secrets were required, but not provided" even though the
+        # profile it created holds the correct PSK).  Creating an explicit
+        # WPA2-PSK profile instead is strictly more deterministic, so whenever
+        # the one-shot fails and we have a password, retry via the profile
+        # path.  Only skip when the network genuinely isn't there — retrying a
+        # missing SSID can only produce another failure.
+        if password and "no network with ssid" not in err.lower():
             logger.info("Retrying with explicit connection profile for %s", ssid)
             success, msg = _connect_with_profile(ssid, password)
             if success:
@@ -1191,13 +1198,25 @@ def is_ap_mode_active() -> bool:
 def _connect_with_profile(ssid: str, password: str) -> tuple[bool, str]:
     """Connect by creating an explicit connection profile.
 
-    Some routers (mixed WPA2/WPA3, certain TP-Link/ASUS models) don't
-    advertise key-mgmt in their beacon, causing the one-shot
-    ``nmcli device wifi connect`` to fail with "key-mgmt property is
-    missing".  Creating a profile with explicit WPA2-PSK settings
-    avoids this.
+    Used as a fallback when the one-shot ``nmcli device wifi connect`` fails.
+    Two failure classes motivated this path:
+
+    * Some routers (mixed WPA2/WPA3, certain TP-Link/ASUS models) don't
+      advertise key-mgmt in their beacon, causing the one-shot connect to
+      fail with "key-mgmt property is missing".
+    * On some stacks (e.g. Broadcom brcmfmac on the Pi) the one-shot path
+      fails at the association stage and NetworkManager surfaces the generic
+      "Secrets were required, but not provided" even though the profile it
+      created holds the correct PSK.  An explicit profile avoids that path.
+
+    Creating a profile with explicit WPA2-PSK settings sidesteps both.
+
+    The profile is named with the bare SSID (not a prefixed name) so it
+    naturally replaces any orphan ``{ssid}`` profile left behind by a failed
+    one-shot connect, and so ``forget_network()`` — which matches the SSID
+    exactly — can also remove it.
     """
-    con_name = f"Metixel-{ssid}"
+    con_name = ssid
     with contextlib.suppress(Exception):
         # Remove any stale profile from a previous attempt
         subprocess.run(
