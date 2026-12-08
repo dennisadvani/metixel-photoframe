@@ -251,6 +251,8 @@ run_suite "DDC/CI monitor control test" \
     test_ddc.py || true
 run_suite "Device-password test (console + Samba password sync)" \
     test_device_password.py || true
+run_suite "HTTPS / certificate tests (nginx proxy + CA trust store)" \
+    test_ssl.py || true
 
 # test_sudo/test_wifi need the network test mode flag and the source on the
 # import path.

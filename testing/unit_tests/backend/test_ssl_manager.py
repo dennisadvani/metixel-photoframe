@@ -11,6 +11,7 @@ subprocess layer: nothing here may touch real nginx/iptables/systemd.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -373,3 +374,65 @@ class TestMain:
             apply.return_value = {"ok": True, "output": ""}
             sm.main(["--dry-run", "--offline"])
         assert apply.call_args.kwargs == {"dry_run": True, "offline": True}
+
+
+# ---------------------------------------------------------------------------
+# Async host-state application (routes answer before the flip)
+# ---------------------------------------------------------------------------
+
+
+class TestAsyncApply:
+    """``apply_host_state_async``: the toggling routes answer BEFORE
+    nginx/iptables move — a synchronous apply would black-hole the HTTP
+    response on the very connection being reconfigured (port 80: the DNAT
+    redirect or the nginx listener).  These tests cover the thread mechanics:
+    joinability, serialisation, and failure containment."""
+
+    def test_async_applies_run_and_are_joinable(
+        self, manager: SSLManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict] = []
+
+        def _fake(self: SSLManager, **kw: Any) -> dict:
+            calls.append(kw)
+            return {"ok": True, "output": ""}
+
+        monkeypatch.setattr(SSLManager, "apply_host_state", _fake)
+        manager._APPLY_START_DELAY_S = 0.0
+        manager.apply_host_state_async()
+        manager.apply_host_state_async()
+        assert manager.wait_for_pending_applies(timeout=10)
+        assert len(calls) == 2
+
+    def test_async_applies_are_serialised(
+        self, manager: SSLManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The systemd-run unit name is fixed, so two applies must never run
+        # concurrently: the lock serialises them (start/end must not interleave).
+        order: list[str] = []
+
+        def _fake(self: SSLManager, **_kw: Any) -> dict:
+            order.append("start")
+            time.sleep(0.05)
+            order.append("end")
+            return {"ok": True, "output": ""}
+
+        monkeypatch.setattr(SSLManager, "apply_host_state", _fake)
+        manager._APPLY_START_DELAY_S = 0.0
+        manager.apply_host_state_async()
+        manager.apply_host_state_async()
+        assert manager.wait_for_pending_applies(timeout=10)
+        assert order == ["start", "end", "start", "end"]
+
+    def test_async_apply_failures_never_raise(
+        self, manager: SSLManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _boom(self: SSLManager, **_kw: Any) -> dict:
+            raise RuntimeError("sudo exploded")
+
+        monkeypatch.setattr(SSLManager, "apply_host_state", _boom)
+        manager._APPLY_START_DELAY_S = 0.0
+        manager.apply_host_state_async()
+        # The thread finishes (failure contained + logged); join must succeed.
+        assert manager.wait_for_pending_applies(timeout=10)
+        assert manager._apply_threads == []

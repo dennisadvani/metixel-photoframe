@@ -103,11 +103,24 @@ ok "Staged on Pi at ${REMOTE_TEMP}/metixel/."
 
 # --- [2/4] Install staging -> root-owned install dir (sudo rsync) -----------
 step "[2/4] Installing to ${REMOTE_PATH}metixel/ (sudo rsync)..."
+# rsync 3.5+ refuses to follow a destination-path symlink owned by another
+# user ("untrusted"), and /opt/metixel/live is deliberately pi:pi-owned
+# (update.sh chowns it after every swap).  Resolve the symlink to its real
+# release path on the Pi and rsync there instead — same files, no symlink
+# traversal, works with any rsync version.
+REMOTE_REAL="$(ssh "${SSH_OPTS[@]}" "$REMOTE" "readlink -f '${REMOTE_PATH}' 2>/dev/null || true")"
+if [ -z "${REMOTE_REAL}" ]; then
+    err "Could not resolve ${REMOTE_PATH} on the Pi — is Metixel installed there?"
+    exit 1
+fi
+if [ "${REMOTE_REAL}" != "${REMOTE_PATH%/}" ]; then
+    info "Resolved ${REMOTE_PATH} -> ${REMOTE_REAL}/ (rsync symlink safety)"
+fi
 # Ensure the destination parent exists (rsync creates the final dir but not
 # intermediate parents), then install. Output is streamed (not silenced) so
 # progress is visible.
 if ! ssh "${SSH_OPTS[@]}" "$REMOTE" \
-        "sudo mkdir -p ${REMOTE_PATH}metixel && sudo rsync -a --delete --human-readable ${REMOTE_TEMP}/metixel/ ${REMOTE_PATH}metixel/"; then
+        "sudo mkdir -p ${REMOTE_REAL} && sudo rsync -a --delete --human-readable ${REMOTE_TEMP}/metixel/ ${REMOTE_REAL}/metixel/"; then
     err "Remote sudo rsync into the install dir failed."
     exit 1
 fi

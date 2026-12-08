@@ -232,7 +232,14 @@ _render_site() {
             printf '%s\n' \
                 "" \
                 "    # web.redirect_http_to_https = true — send all HTTP to HTTPS." \
-                "    return 301 https://\$host\$request_uri;"
+                "    # 308 (not 301): browsers/fetch downgrade POST to GET on 301/302," \
+                "    # which would break every dashboard POST while the redirect is on." \
+                "    # no-store: a cached redirect outlives the toggle that created it." \
+                "    # Chrome replayed a cached 301 to https:// long after HTTPS was" \
+                "    # disabled, black-holing every dashboard poll until its disk" \
+                "    # cache was cleared — the redirect must never be cacheable." \
+                "    add_header Cache-Control \"no-store\" always;" \
+                "    return 308 https://\$host\$request_uri;"
         else
             printf '%s\n' \
                 "" \

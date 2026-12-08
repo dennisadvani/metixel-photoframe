@@ -32,15 +32,34 @@ def _isolate_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def no_apply(monkeypatch: pytest.MonkeyPatch):
-    """Neutralise host-state application (needs root + nginx on a real Pi)."""
+    """Neutralise host-state application (needs root + nginx on a real Pi).
+
+    Patches the ASYNC wrapper, not ``apply_host_state``: a real background
+    thread (with its start delay) would outlive its test and pollute the next
+    test's call list.  The thread mechanics themselves are covered by
+    ``TestAsyncApply`` in ``test_ssl_manager.py``.
+    """
     calls: list[dict] = []
 
-    def _fake_apply(self: SSLManager, *, dry_run: bool = False, offline: bool = False) -> dict:
+    def _fake_apply_async(
+        self: SSLManager, *, dry_run: bool = False, offline: bool = False
+    ) -> None:
         calls.append({"dry_run": dry_run, "offline": offline})
-        return {"ok": True, "output": "= test double"}
 
-    monkeypatch.setattr(SSLManager, "apply_host_state", _fake_apply)
+    monkeypatch.setattr(SSLManager, "apply_host_state_async", _fake_apply_async)
     return calls
+
+
+def _drain_applies(client, timeout: float = 10.0) -> None:
+    """Join the async host-state applies a request scheduled.
+
+    The toggling routes answer BEFORE nginx/iptables move (see
+    ``SSLManager.apply_host_state_async``), so assertions about converged host
+    state must wait for the background apply — this is that wait.
+    """
+    manager = client.application.config.get("METIXEL_SSL")
+    assert manager is not None, "route never created an SSLManager"
+    assert manager.wait_for_pending_applies(timeout), "async apply did not finish in time"
 
 
 # ---------------------------------------------------------------------------
@@ -88,13 +107,15 @@ class TestEnableDisable:
         assert resp.status_code == 200
         data = json.loads(resp.data)
         assert data["status"] == "ok"
+        assert data["applying"] is True
         # Config persisted…
         assert mock_state.config.web["https_enabled"] is True
         assert mock_state.config.web["redirect_http_to_https"] is False
         # …a certificate exists…
         cert_path = SSLManager(mock_state).cert_path()
         assert cert_path.is_file()
-        # …and the host state was applied once.
+        # …and the host state was applied once (async — drained here).
+        _drain_applies(client)
         assert len(no_apply) == 1
 
     def test_enable_keeps_existing_redirect_when_omitted(
@@ -109,18 +130,23 @@ class TestEnableDisable:
         assert resp.status_code == 400
         assert no_apply == []
 
-    def test_enable_reports_partial_when_apply_fails(
+    def test_enable_apply_failure_does_not_break_the_response(
         self, client, mock_state, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # The apply runs AFTER the response (async), so a failing apply can no
+        # longer turn the enable into a 500: it is logged, the config stays
+        # saved, and the status card shows nginx inactive until the next
+        # convergence (update or toggle).
         monkeypatch.setattr(
             SSLManager,
             "apply_host_state",
-            lambda self, **kw: {"ok": False, "output": "nginx missing"},
+            lambda self, **kw: {"ok": False, "output": "nginx missing", "returncode": 1},
         )
         resp = client.post("/api/ssl/enable", json={})
-        assert resp.status_code == 500
+        assert resp.status_code == 200
         data = json.loads(resp.data)
-        assert data["status"] == "partial"
+        assert data["status"] == "ok"
+        assert data["applying"] is True
         # Config is still saved — the retry happens on the next update/toggle.
         assert mock_state.config.web["https_enabled"] is True
 
@@ -130,6 +156,7 @@ class TestEnableDisable:
         assert resp.status_code == 200
         assert json.loads(resp.data)["status"] == "ok"
         assert mock_state.config.web["https_enabled"] is False
+        _drain_applies(client)
         assert len(no_apply) == 1
 
     def test_redirect_requires_https(self, client, no_apply) -> None:
@@ -144,6 +171,7 @@ class TestEnableDisable:
         assert mock_state.config.web["redirect_http_to_https"] is True
         resp = client.post("/api/ssl/redirect", json={"enabled": False})
         assert mock_state.config.web["redirect_http_to_https"] is False
+        _drain_applies(client)
         assert len(no_apply) == 2
 
     def test_redirect_rejects_non_boolean(self, client, mock_state, no_apply) -> None:
@@ -175,6 +203,7 @@ class TestCertificateManagement:
     def test_generate_applies_when_enabled(self, client, mock_state, no_apply) -> None:
         mock_state.update_config("web", {"https_enabled": True})
         client.post("/api/ssl/generate", json={})
+        _drain_applies(client)
         assert len(no_apply) == 1
 
     def test_upload_cert_json_pem(self, client, mock_state, no_apply) -> None:
@@ -251,6 +280,7 @@ class TestCertificateManagement:
             json={"cert_pem": cert_pem.decode(), "key_pem": key_pem.decode()},
         )
         assert resp.status_code == 200
+        _drain_applies(client)
         assert len(no_apply) == 1
 
     def test_upload_cert_rejects_oversized_body(self, client) -> None:

@@ -757,6 +757,13 @@ the dashboard:
   some phones/laptops may briefly report the network as "captive portal" —
   their probes expect a plain page on port 80 and get a redirect instead.
   Harmless; the dashboard itself works.)
+- **Self-signed certificate + redirect:** with a self-signed certificate and
+  the redirect on, open `https://<frame>/` once in each browser you use and
+  accept the certificate warning. Until you do, the dashboard session's own
+  requests (which now follow the redirect into HTTPS) are rejected and the
+  dashboard may show a "reconnecting" overlay — the frame is fine; the
+  browser just doesn't trust the certificate yet. With a CA-issued
+  certificate this never happens.
 - **A certificate is needed.** If you don't upload one, Metixel generates a
   **self-signed certificate** automatically (common name `metixel.local`,
   valid for localhost and the frame's addresses). Browsers will show a
@@ -819,6 +826,7 @@ Quick fixes for common issues. See also `docs/FAQ.md` for more.
 | **Videos don't play** | Check *Video playback* is on (Settings → Video) and it's finished transcoding. |
 | **Screen black during the day** | Check the sleep schedule (Settings → Display) isn't covering now. |
 | **Dashboard won't load** | Same network as the frame? Correct IP? The frame shows a PIN setup screen if it's offline. |
+| **Dashboard flickers, reconnects or reloads repeatedly** | Usually a stale tab: one left open across an update or a frame restart keeps a half-old module graph and reloads into bad states. Close the tab and reopen it (or hard-refresh) — a fresh tab always loads cleanly. If it persists, check the address bar is the frame's IP and try a fresh private window. |
 | **Forget everything (factory reset)** | See `docs/FAQ.md` — an advanced, command-line step. |
 
 ---

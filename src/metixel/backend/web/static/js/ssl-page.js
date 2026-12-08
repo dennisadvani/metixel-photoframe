@@ -150,15 +150,24 @@ import {
         if (status) _renderStatus(status);
     }
 
+    /**
+     * Re-poll the status card while an async host-state apply converges.
+     *
+     * The /ssl/* toggles answer BEFORE nginx/iptables move (answering over the
+     * connection they reconfigure would lose the response), so the card the
+     * toggle just rendered can be a few seconds stale.  A short re-poll ladder
+     * converges it visibly without the user touching anything.
+     */
+    function _repollStatus() {
+        [1500, 4000, 8000].forEach(function (delay) {
+            setTimeout(function () {
+                _refreshStatus();
+            }, delay);
+        });
+    }
+
     // -- Public helper: populate a source's CA <select> ------------------------
 
-    /**
-     * Fill a CA-certificate <select> (Immich / Google Photos cards) with the
-     * uploaded certificates and select the currently-configured one.
-     *
-     * @param {string} selectId  DOM id of the <select>.
-     * @param {string} currentName  Configured CA name ("" = system default).
-     */
     /** In-flight (or completed) CA-list loads, keyed by select id. */
     var _caLoads = {};
 
@@ -221,13 +230,16 @@ import {
         var result = await apiPost("/ssl/enable", { redirect_http_to_https: redirect });
         checkbox.disabled = false;
         if (result && result.status === "ok") {
-            showToast("HTTPS enabled — the dashboard is now available on port 443", "success", 6000);
-        } else if (result && result.status === "partial") {
-            showToast(result.message || "HTTPS configured, but nginx could not be applied", "error", 8000);
+            showToast(
+                "HTTPS enabled — nginx is converging (port 443 in a moment)",
+                "success",
+                6000
+            );
         } else {
             showToast("Failed to enable HTTPS", "error");
         }
         await _refreshStatus();
+        _repollStatus();
     }
 
     async function _disableHttps() {
@@ -238,6 +250,7 @@ import {
             showToast("Failed to disable HTTPS", "error");
         }
         await _refreshStatus();
+        _repollStatus();
     }
 
     async function _setRedirect(enabled) {
@@ -251,6 +264,7 @@ import {
             showToast("Failed to update the redirect", "error");
         }
         await _refreshStatus();
+        _repollStatus();
     }
 
     async function _generateCert() {
@@ -267,6 +281,7 @@ import {
         if (result && result.status === "ok") {
             showToast("New self-signed certificate generated", "success");
             await _refreshStatus();
+            _repollStatus();
         } else {
             showToast("Failed to generate certificate", "error");
         }
@@ -296,6 +311,7 @@ import {
                 warnings ? 8000 : 4000
             );
             await _refreshStatus();
+            _repollStatus();
         } else {
             showToast(
                 (data && (data.error || data.message)) || "Certificate rejected by the server",

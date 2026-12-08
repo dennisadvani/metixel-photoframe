@@ -46,6 +46,7 @@ import shutil
 import socket
 import sys
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -187,6 +188,13 @@ class SSLManager:
 
     def __init__(self, state: StateManager | None = None) -> None:
         self._state = state
+        # Async host-state application (see apply_host_state_async): the
+        # toggling HTTP request must be answered BEFORE /etc and iptables move
+        # underneath it, so applies run on a background thread — serialised
+        # (the systemd-run unit name is fixed) and joinable for tests.
+        self._apply_lock = threading.Lock()
+        self._apply_threads: list[threading.Thread] = []
+        self._apply_threads_lock = threading.Lock()
 
     # -- Config access -------------------------------------------------------
 
@@ -717,6 +725,66 @@ class SSLManager:
                 output.strip()[-400:],
             )
         return {"ok": ok, "output": output, "returncode": result.returncode}
+
+    #: Grace period (seconds) before an ASYNC apply touches host state.  The
+    #: HTTP response that triggered a toggle is flushed on the very connection
+    #: the toggle is about to reconfigure — port 80 is either the DNAT redirect
+    #: (HTTPS off) or the nginx listener (HTTPS on), and the apply deletes /
+    #: stops exactly one of them.  Tearing that path down while the response is
+    #: still in flight black-holes the reply (verified on-device: an enable
+    #: POST over :80 hung until timeout while the server had already converged).
+    #: The delay guarantees the response has left before /etc and iptables
+    #: move underneath it.
+    _APPLY_START_DELAY_S = 1.0
+
+    def apply_host_state_async(self, *, dry_run: bool = False, offline: bool = False) -> None:
+        """Schedule :meth:`apply_host_state` on a daemon thread.
+
+        Routes use this so the HTTP response is flushed BEFORE the host state
+        moves — see :attr:`_APPLY_START_DELAY_S`.  Applies are serialised by
+        ``_apply_lock`` (the systemd-run unit name is fixed, so two concurrent
+        applies would collide), and :meth:`wait_for_pending_applies` lets
+        tests join them.  A failed or raising apply is logged, never re-raised.
+        """
+
+        def _run() -> None:
+            try:
+                time.sleep(self._APPLY_START_DELAY_S)
+                with self._apply_lock:
+                    result = self.apply_host_state(dry_run=dry_run, offline=offline)
+                    if not result.get("ok"):
+                        logger.error(
+                            "Async nginx/HTTPS apply failed (rc=%s): %s",
+                            result.get("returncode"),
+                            (result.get("output") or "").strip()[-400:],
+                        )
+            except Exception:  # noqa: BLE001 - a background apply must never kill the process
+                logger.exception("Async nginx/HTTPS apply raised")
+            finally:
+                with self._apply_threads_lock:
+                    current = threading.current_thread()
+                    if current in self._apply_threads:
+                        self._apply_threads.remove(current)
+
+        thread = threading.Thread(target=_run, name="metixel-nginx-apply", daemon=True)
+        with self._apply_threads_lock:
+            self._apply_threads.append(thread)
+        thread.start()
+
+    def wait_for_pending_applies(self, timeout: float = 20.0) -> bool:
+        """Join every in-flight async apply; ``False`` if one outlived *timeout*.
+
+        Test seam: the routes answer before the apply runs, so assertions about
+        converged host state need to wait for it.
+        """
+        deadline = time.monotonic() + timeout
+        with self._apply_threads_lock:
+            threads = list(self._apply_threads)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        return True
 
 
 # ---------------------------------------------------------------------------

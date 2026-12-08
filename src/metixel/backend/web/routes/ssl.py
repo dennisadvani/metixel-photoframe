@@ -115,6 +115,12 @@ def enable_https():
     Order matters: the certificate is generated BEFORE the config is saved
     and the host state applied — nginx cannot start without a cert/key pair,
     and a failed generation must not leave ``https_enabled=true`` behind.
+
+    The host-state convergence itself is ASYNC (``apply_host_state_async``):
+    answering this request over the connection it is about to reconfigure
+    (port 80: the DNAT redirect or the nginx listener) would black-hole the
+    response.  The reply says ``"applying": true``; the dashboard re-polls
+    ``/status`` until the card converges.
     """
     state = current_app.config["METIXEL_STATE"]
     manager = _manager()
@@ -133,51 +139,24 @@ def enable_https():
         return jsonify_error(str(exc), 500)
 
     state.update_config("web", {"https_enabled": True, "redirect_http_to_https": redirect})
-
-    result = manager.apply_host_state()
-    if not result.get("ok"):
-        return (
-            jsonify(
-                {
-                    "status": "partial",
-                    "message": (
-                        "HTTPS is configured, but the nginx proxy could not be applied. "
-                        "Check that nginx-light is installed (System → Updates installs "
-                        "it on the next update)."
-                    ),
-                    "detail": (result.get("output") or "").strip()[-500:],
-                }
-            ),
-            500,
-        )
-    logger.info("HTTPS enabled (redirect=%s)", redirect)
-    return jsonify({"status": "ok", **_status_payload(), "apply_output": result.get("output", "")})
+    manager.apply_host_state_async()
+    logger.info("HTTPS enabled (redirect=%s), host state applying", redirect)
+    return jsonify({"status": "ok", "applying": True, **_status_payload()})
 
 
 @ssl_bp.route("/disable", methods=["POST"])
 def disable_https():
-    """Disable HTTPS: stop nginx and restore the plain 80→8080 redirect."""
+    """Disable HTTPS: stop nginx and restore the plain 80→8080 redirect.
+
+    Async host-state application — see :func:`enable_https`.
+    """
     state = current_app.config["METIXEL_STATE"]
     manager = _manager()
 
     state.update_config("web", {"https_enabled": False})
-    result = manager.apply_host_state()
-    if not result.get("ok"):
-        return (
-            jsonify(
-                {
-                    "status": "partial",
-                    "message": (
-                        "HTTPS was disabled in the configuration, but the host state "
-                        "could not be fully converged (nginx may still be running)."
-                    ),
-                    "detail": (result.get("output") or "").strip()[-500:],
-                }
-            ),
-            500,
-        )
-    logger.info("HTTPS disabled")
-    return jsonify({"status": "ok", **_status_payload(), "apply_output": result.get("output", "")})
+    manager.apply_host_state_async()
+    logger.info("HTTPS disabled, host state applying")
+    return jsonify({"status": "ok", "applying": True, **_status_payload()})
 
 
 @ssl_bp.route("/redirect", methods=["POST"])
@@ -185,6 +164,8 @@ def set_redirect():
     """Toggle the HTTP→HTTPS redirect (both ports stay open either way).
 
     Body (JSON): ``{"enabled": bool}``.  Requires HTTPS to be enabled.
+
+    Async host-state application — see :func:`enable_https`.
     """
     state = current_app.config["METIXEL_STATE"]
     manager = _manager()
@@ -196,20 +177,9 @@ def set_redirect():
         return jsonify_error("Enable HTTPS before changing the redirect", 400)
 
     state.update_config("web", {"redirect_http_to_https": enabled})
-    result = manager.apply_host_state()
-    if not result.get("ok"):
-        return (
-            jsonify(
-                {
-                    "status": "partial",
-                    "message": "Redirect saved, but nginx could not be reloaded.",
-                    "detail": (result.get("output") or "").strip()[-500:],
-                }
-            ),
-            500,
-        )
-    logger.info("HTTP→HTTPS redirect set to %s", enabled)
-    return jsonify({"status": "ok", **_status_payload()})
+    manager.apply_host_state_async()
+    logger.info("HTTP→HTTPS redirect set to %s, host state applying", enabled)
+    return jsonify({"status": "ok", "applying": True, **_status_payload()})
 
 
 # ── Server certificate management ────────────────────────────────────────────
@@ -240,7 +210,7 @@ def generate_cert():
         state.update_config("web", {"ssl_cert_cn": cn.strip()})
 
     if state.config.web.get("https_enabled", False):
-        manager.apply_host_state()
+        manager.apply_host_state_async()
     logger.info("Regenerated self-signed certificate (CN=%s)", cert.get("common_name"))
     return jsonify({"status": "ok", "cert": cert, **_status_payload()})
 
@@ -274,7 +244,7 @@ def upload_cert():
         return jsonify_error(str(exc), 400)
 
     if state.config.web.get("https_enabled", False):
-        manager.apply_host_state()
+        manager.apply_host_state_async()
     logger.info("Uploaded server certificate (CN=%s)", result["info"].get("common_name"))
     return jsonify(
         {

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Reconnect-reload cooldown** in the dashboard SPA: a reconnect after a
+  connection failure reloads the page at most once per 20 s window.  The
+  stamp lives in `sessionStorage` so it survives the reload itself (an
+  in-memory stamp re-arms on every page and the storm continues).  Without
+  it, a flickering link — or a browser-side rewrite of requests — turns
+  every reconnect into a full reload (measured 186 navigations in 30 s
+  under 50 % API failure; 4 with the cooldown).
 - **HTTPS for the web dashboard + trusted CA certificates for sync
   sources** (System → Security → **HTTPS & Certificates**). Two flavours of
   TLS, both configured entirely from the web UI:
@@ -27,7 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when HTTPS is off) is converged by `scripts/nginx_apply.sh` — invoked by
   `reconcile.sh` on every install/update and by the backend the moment a
   setting changes. nginx is installed with Metixel but **only runs while
-  HTTPS is enabled**, so devices that never use it pay no memory.
+  HTTPS is enabled**, so devices that never use it pay no memory. Toggles
+  answer immediately and converge the host state in the background (the
+  response rides the very connection the toggle reconfigures, so answering
+  after the flip would lose it), and the HTTP→HTTPS redirect answers **308**
+  so dashboard POSTs survive it (browsers downgrade POST→GET on 301).
 
   *Outbound — trusting your servers.* Upload a server's **CA certificate**
   once in the same card, then select it per source: the Immich and Google

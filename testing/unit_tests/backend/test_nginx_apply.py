@@ -452,6 +452,25 @@ class TestOfflineRulesV4:
 
 
 # ---------------------------------------------------------------------------
+# Redirect cacheability
+# ---------------------------------------------------------------------------
+
+
+class TestRedirectCacheability:
+    def test_redirect_carries_no_store(self, script_text: str) -> None:
+        # A cached redirect outlives the toggle that created it: a browser
+        # replayed a cached 301 to https:// long after HTTPS was disabled,
+        # black-holing every dashboard poll until its disk cache was cleared.
+        # The redirect response must therefore never be cacheable.
+        header_at = script_text.find("add_header Cache-Control")
+        redirect_at = script_text.find("return 308")
+        assert header_at != -1, "redirect block is missing its Cache-Control header"
+        assert redirect_at != -1, "redirect block is missing its 308"
+        assert header_at < redirect_at, "Cache-Control must precede the return"
+        assert "no-store" in script_text[header_at:redirect_at]
+
+
+# ---------------------------------------------------------------------------
 # Offline mode
 # ---------------------------------------------------------------------------
 

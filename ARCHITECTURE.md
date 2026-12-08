@@ -1050,6 +1050,21 @@ two states cannot fight on every update. nginx is installed with Metixel but
 **only runs while HTTPS is enabled**, so devices that never use it pay no
 runtime memory.
 
+**Why the runtime apply is asynchronous.** The HTTP request that toggles a
+setting rides on the very connection the toggle is about to reconfigure — port
+80 is either the DNAT redirect (HTTPS off) or the nginx listener (HTTPS on),
+and the apply tears down exactly one of them. A synchronous apply would
+black-hole its own response (verified on-device: an enable POST over :80 hung
+until timeout while the server had already converged). So the `/api/ssl/*`
+toggles schedule `apply_host_state_async()` — a serialised daemon thread with
+a one-second grace period — and answer `{"applying": true}`; the dashboard
+re-polls `/status` so the card converges visibly, and a failed apply surfaces
+there ("nginx is not running") and is retried by the next update or toggle.
+
+The redirect block answers **308**, not 301: browsers and `fetch` downgrade
+POST→GET on 301/302, so a 301 would turn every dashboard POST made while the
+redirect is on into a 405 — an effectively read-only dashboard.
+
 **Outbound — trusting your servers.** `backend/ssl_manager.py` also owns a
 user-uploaded **CA trust store** (`data/certs/ca/*.pem`). Each sync source
 selects one by name (`sync.immich.ssl_ca_cert`,

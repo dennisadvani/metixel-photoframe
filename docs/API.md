@@ -274,13 +274,22 @@ auth gate.
   `expired`, `self_signed`, `san`, `warnings`, `key_matches`.
 - `POST /api/ssl/enable` — Enable HTTPS.  Body (optional):
   `{"redirect_http_to_https": bool}`.  Generates a self-signed certificate
-  first when none exists (a failed generation leaves the config untouched),
-  then converges nginx + the iptables redirect.  `500` with
-  `{"status": "partial", ...}` when the config saved but nginx could not be
-  applied (e.g. nginx-light missing).
+  first when none exists (a failed generation leaves the config untouched —
+  `500`).  The nginx/iptables convergence is **asynchronous**: the reply is
+  `{"status": "ok", "applying": true, ...}` and the host state lands a
+  second or two later (answering over the connection the toggle reconfigures
+  would black-hole the response).  Poll `GET /api/ssl/status` — the dashboard
+  re-polls it itself while the card converges.  A failed apply is logged
+  server-side and surfaces as "nginx is not running" on the status card; the
+  next update or toggle retries it.
 - `POST /api/ssl/disable` — Stop nginx, restore the plain 80→8080 redirect.
+  Async convergence, same shape as enable.
 - `POST /api/ssl/redirect` — Toggle the HTTP→HTTPS redirect (requires HTTPS
-  enabled).  Body: `{"enabled": bool}`.
+  enabled).  Body: `{"enabled": bool}`.  The redirect answers **308** (not
+  301): browsers downgrade POST→GET on 301/302, which would break every
+  dashboard POST while the redirect is on.  Note: with a self-signed
+  certificate, browsers must accept it once over HTTPS or their dashboard
+  session's redirected requests fail (documented in USER_GUIDE).
 - `POST /api/ssl/generate` — (Re)generate the self-signed certificate.
   Body (optional): `{"cn": "metixel.local"}` — persisted to
   `web.ssl_cert_cn`.  Reloads nginx when HTTPS is enabled.
