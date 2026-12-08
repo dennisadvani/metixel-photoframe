@@ -340,12 +340,19 @@ class TestNginxStatus:
         mgr = SSLManager(state=None)
         with (
             mock.patch.object(sm.shutil, "which", return_value=None),
+            # nginx_status() also probes /usr/sbin/nginx and the sites-enabled
+            # symlink directly, because /usr/sbin is not on PATH under systemd.
+            # Stub the filesystem so the "nothing installed" answer holds on a
+            # host that actually HAS nginx (e.g. the ubuntu-latest CI runner),
+            # not just on a dev machine without it.
+            mock.patch.object(sm.Path, "is_file", return_value=False),
+            mock.patch.object(sm.Path, "exists", return_value=False),
             mock.patch.object(sm, "run_cmd", side_effect=OSError("no systemctl")),
         ):
             status = mgr.nginx_status()
         assert status["installed"] is False
         assert status["active"] is False
-        assert isinstance(status["site_enabled"], bool)
+        assert status["site_enabled"] is False
 
 
 # ---------------------------------------------------------------------------
