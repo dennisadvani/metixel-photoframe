@@ -418,6 +418,20 @@ class TestSystemCommands:
         resp = client.post("/api/time/ntp", json={"enabled": True, "servers": ["0.pool.ntp.org"]})
         assert resp.status_code == 200
         assert json.loads(resp.data)["ntp"] == "enabled"
+        # The commands the route actually built: the timesyncd.conf is copied
+        # into /etc with sudo cp, then systemd-timesyncd is restarted.
+        assert fake.call_count == 2
+        cp_cmd = fake.call_args_list[0][0][0]
+        assert cp_cmd[:3] == ["sudo", "-n", "cp"]
+        assert cp_cmd[3].endswith(".conf")
+        assert cp_cmd[4] == "/etc/systemd/timesyncd.conf"
+        assert fake.call_args_list[1][0][0] == [
+            "sudo",
+            "-n",
+            "systemctl",
+            "restart",
+            "systemd-timesyncd",
+        ]
 
     def test_ntp_enable_defaults_when_empty(self, client, monkeypatch):
         """Empty/blank server list falls back to the Debian pool defaults."""
@@ -482,6 +496,14 @@ class TestSystemCommands:
         resp = client.post("/api/system/quiet-boot", json={"enabled": True})
         assert resp.status_code == 200
         assert json.loads(resp.data)["quiet_boot"] is True
+        # The command the route actually built: the quiet_boot.sh script from
+        # the live install, WITHOUT the --revert flag (enabling, not disabling).
+        fake.assert_called_once()
+        cmd = fake.call_args[0][0]
+        assert cmd[:3] == ["sudo", "-n", "bash"]
+        assert cmd[3].endswith("scripts/quiet_boot.sh")
+        assert cmd[4:] == ["/"]
+        assert "--revert" not in cmd
 
     def test_quiet_boot_missing(self, client):
         resp = client.post("/api/system/quiet-boot", json={})
@@ -492,39 +514,53 @@ class TestSystemCommands:
         assert resp.status_code == 200
         assert json.loads(resp.data) == {"status": "ok"}
 
-    def test_restart(self, client, monkeypatch):
-        import metixel.backend.web.routes.system as system_mod
+    @staticmethod
+    def _patch_scheduled_cmd(monkeypatch) -> mock.MagicMock:
+        """Capture the command ``schedule_sudo`` would run, without side effects.
 
-        fake = mock.MagicMock(return_value=self._ok_result())
-        monkeypatch.setattr(system_mod.subprocess, "run", fake)
-        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        Patches the names the production helper actually resolves — the
+        module-level ``time`` / ``run_cmd`` bindings in
+        ``metixel.shared.subprocess`` (``schedule_sudo`` → ``_run`` →
+        ``run_sudo`` → ``run_cmd``).  Never patch the global ``time`` or
+        ``subprocess`` modules: that neuters every other bounded wait in the
+        process (turning ``_wait_for_call`` into a busy-spin) and leaks
+        beyond this test.
+        """
+        import metixel.shared.subprocess as shared_subprocess
+
+        fake = mock.MagicMock(return_value=SimpleNamespace(returncode=0, stderr="", stdout=""))
+        monkeypatch.setattr(shared_subprocess, "run_cmd", fake)
+        monkeypatch.setattr(shared_subprocess, "time", SimpleNamespace(sleep=lambda _s: None))
+        return fake
+
+    def test_restart(self, client, monkeypatch):
+        fake = self._patch_scheduled_cmd(monkeypatch)
         resp = client.post("/api/system/restart")
         assert resp.status_code == 200
         assert json.loads(resp.data)["status"] == "ok"
         _wait_for_call(fake)
-        assert fake.call_args[0][0][:3] == ["sudo", "-n", "systemctl"]
+        assert fake.call_args[0][0] == [
+            "sudo",
+            "-n",
+            "systemctl",
+            "restart",
+            "metixel-backend",
+            "metixel-cage",
+        ]
 
     def test_reboot(self, client, monkeypatch):
-        import metixel.backend.web.routes.system as system_mod
-
-        fake = mock.MagicMock(return_value=self._ok_result())
-        monkeypatch.setattr(system_mod.subprocess, "run", fake)
-        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        fake = self._patch_scheduled_cmd(monkeypatch)
         resp = client.post("/api/system/reboot")
         assert resp.status_code == 200
         _wait_for_call(fake)
-        assert fake.call_args[0][0][:3] == ["sudo", "-n", "reboot"]
+        assert fake.call_args[0][0] == ["sudo", "-n", "reboot", "now"]
 
     def test_shutdown(self, client, monkeypatch):
-        import metixel.backend.web.routes.system as system_mod
-
-        fake = mock.MagicMock(return_value=self._ok_result())
-        monkeypatch.setattr(system_mod.subprocess, "run", fake)
-        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        fake = self._patch_scheduled_cmd(monkeypatch)
         resp = client.post("/api/system/shutdown")
         assert resp.status_code == 200
         _wait_for_call(fake)
-        assert fake.call_args[0][0][:3] == ["sudo", "-n", "shutdown"]
+        assert fake.call_args[0][0] == ["sudo", "-n", "shutdown", "now"]
 
 
 # ---------------------------------------------------------------------------

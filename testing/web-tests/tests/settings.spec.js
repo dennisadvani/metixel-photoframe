@@ -12,7 +12,6 @@ const {
     collectErrors,
     expectNoErrors,
     assertSaveRestores,
-    waitForBackendRestart,
 } = require("./helpers");
 
 test.describe("settings", () => {
@@ -48,6 +47,7 @@ test.describe("settings", () => {
             field: "#cfg-duration",
             saveBtn: "#btn-save-slideshow",
             value: 45,
+            toastText: "Slideshow settings saved!",
         });
     });
 
@@ -56,10 +56,13 @@ test.describe("settings", () => {
         // btn-save-local-sync sends watch_paths → routes/config.py sets
         // needs_rebuild → the backend schedules a restart.  Wait it out here
         // rather than with a blind sleep, or the restart lands in the NEXT test.
+        // (The toast may carry a " Created N folder(s)." suffix — the content
+        // match in expectSaveToast still hits.)
         await assertSaveRestores(page, {
             field: "#cfg-local-interval",
             saveBtn: "#btn-save-local-sync",
             value: 60,
+            toastText: "Local sync settings saved!",
             restartsBackend: true,
         });
     });
@@ -71,27 +74,42 @@ test.describe("settings", () => {
             field: "#cfg-video-max-duration",
             saveBtn: "#btn-save-video",
             value: 90,
+            toastText: "Video settings saved!",
             restartsBackend: true,
         });
     });
 
-    test("image optimisation save button fires", async ({ page }) => {
+    test("image optimisation save + restore", async ({ page }) => {
         const errors = collectErrors(page);
         await goToPage(page, "optimisation");
-        await page.locator("#btn-save-image-opt").click();
-        await expect(page.locator(".toast").first()).toBeVisible();
+        // Sentinel-value save → reload → persisted → restore → reload →
+        // original persisted, so a no-op or broken save button fails here.
+        // btn-save-image-opt posts /config/image → schedules a restart
+        // (routes/config.py: section "image" ⇒ needs_rebuild).
+        await assertSaveRestores(page, {
+            field: "#cfg-image-max-width",
+            saveBtn: "#btn-save-image-opt",
+            value: 3840,
+            toastText: "Image optimisation settings saved!",
+            restartsBackend: true,
+        });
         expectNoErrors(errors);
-        // btn-save-image-opt posts /config/image → schedules a restart.
-        await waitForBackendRestart();
     });
 
-    test("transcode save button fires", async ({ page }) => {
+    test("transcode save + restore", async ({ page }) => {
         const errors = collectErrors(page);
         await goToPage(page, "optimisation");
-        await page.locator("#btn-save-transcode").click();
-        await expect(page.locator(".toast").first()).toBeVisible();
+        // #cfg-transcode-timeout is read by btn-save-transcode and is never
+        // disabled (only the profile fields are, outside Custom mode); it may
+        // be hidden when transcoding is off — setFieldValue handles that.
+        // btn-save-transcode posts /config/video → ALWAYS schedules a restart.
+        await assertSaveRestores(page, {
+            field: "#cfg-transcode-timeout",
+            saveBtn: "#btn-save-transcode",
+            value: 7260,
+            toastText: "Video optimisation saved!",
+            restartsBackend: true,
+        });
         expectNoErrors(errors);
-        // btn-save-transcode posts /config/video → schedules a restart.
-        await waitForBackendRestart();
     });
 });

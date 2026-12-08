@@ -158,9 +158,12 @@ class TestFolderWatcherDetection:
         watcher._image_processor.process.return_value = None
         watcher._video_processor = mock.MagicMock()
 
-        # First scan
+        # First scan — the discovered file must actually reach the playlist.
+        # (FolderWatcher only ever adds/removes items; it never wholesale-
+        # replaces the playlist, so there is nothing to assert about
+        # replace_playlist here.)
         watcher._scan()
-        assert mock_state.replace_playlist.call_count >= 0
+        mock_state.add_playlist_items.assert_called()
 
         # Reset call counts
         mock_state.add_playlist_items.reset_mock()
@@ -272,106 +275,6 @@ class TestFolderWatcherJournal:
         watcher._scan()
         # Modified → re-gathered → image goes to the playlist
         mock_state.add_playlist_items.assert_called()
-
-
-class TestFolderWatcherStateIntegration:
-    """Tests for playlist state integration."""
-
-    def test_add_playlist_items_deduplicates(self, mock_state, tmp_path):
-        """Duplicate items (same id) should not be added twice."""
-        from metixel.shared.models import MediaItem, MediaType
-
-        mock_state.config.sync["local"]["watch_paths"] = [str(tmp_path)]
-        mock_state.config_path = Path("/tmp/config.json")
-
-        # Create a real StateManager-like add_playlist_items
-        existing = [
-            MediaItem(
-                id="abc123",
-                original_path=Path("/tmp/a.jpg"),
-                cached_path=Path("/tmp/a.jpg"),
-                media_type=MediaType.IMAGE,
-                width=100,
-                height=100,
-            ),
-        ]
-        mock_state._playlist = list(existing)
-
-        # Simulate add_playlist_items behavior
-        def fake_add(items):
-            existing_ids = {i.id for i in mock_state._playlist}
-            new = [i for i in items if i.id not in existing_ids]
-            mock_state._playlist.extend(new)
-            return len(new)
-
-        mock_state.add_playlist_items.side_effect = fake_add
-
-        # Try to add the same item again
-        new_items = [
-            MediaItem(
-                id="abc123",
-                original_path=Path("/tmp/a.jpg"),
-                cached_path=Path("/tmp/a.jpg"),
-                media_type=MediaType.IMAGE,
-                width=100,
-                height=100,
-            ),
-            MediaItem(
-                id="xyz789",
-                original_path=Path("/tmp/b.jpg"),
-                cached_path=Path("/tmp/b.jpg"),
-                media_type=MediaType.IMAGE,
-                width=200,
-                height=200,
-            ),
-        ]
-        mock_state.add_playlist_items(new_items)
-
-        # Should only have 2 items (abc123 + xyz789)
-        assert len(mock_state._playlist) == 2
-
-    def test_remove_playlist_items(self, mock_state):
-        """Removing items by id should work correctly."""
-        from metixel.shared.models import MediaItem, MediaType
-
-        mock_state._playlist = [
-            MediaItem(
-                id="a",
-                original_path=Path("/t/a.jpg"),
-                cached_path=Path("/t/a.jpg"),
-                media_type=MediaType.IMAGE,
-                width=100,
-                height=100,
-            ),
-            MediaItem(
-                id="b",
-                original_path=Path("/t/b.jpg"),
-                cached_path=Path("/t/b.jpg"),
-                media_type=MediaType.IMAGE,
-                width=100,
-                height=100,
-            ),
-            MediaItem(
-                id="c",
-                original_path=Path("/t/c.jpg"),
-                cached_path=Path("/t/c.jpg"),
-                media_type=MediaType.IMAGE,
-                width=100,
-                height=100,
-            ),
-        ]
-
-        def fake_remove(ids):
-            before = len(mock_state._playlist)
-            mock_state._playlist = [i for i in mock_state._playlist if i.id not in ids]
-            return before - len(mock_state._playlist)
-
-        mock_state.remove_playlist_items.side_effect = fake_remove
-
-        removed = mock_state.remove_playlist_items({"a", "c"})
-        assert removed == 2
-        assert len(mock_state._playlist) == 1
-        assert mock_state._playlist[0].id == "b"
 
 
 class TestFolderWatcherHeif:

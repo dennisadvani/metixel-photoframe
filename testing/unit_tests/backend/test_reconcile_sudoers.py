@@ -16,13 +16,35 @@ cannot be dropped again.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "reconcile.sh"
+
+
+def _host_has_sudoers_dir() -> bool:
+    try:
+        return Path("/etc/sudoers.d").is_dir()
+    except OSError:
+        return False
+
+
+def _host_rule_already_present() -> bool:
+    """Whether the rule file exists — False when the host hides it (OSError).
+
+    A host that denies stat inside /etc/sudoers.d also makes reconcile.sh's
+    own ``[ -f ]`` test fail, so its dry-run still plans the write — the
+    execution test remains valid and must not be skipped.
+    """
+    try:
+        return Path("/etc/sudoers.d/010_pi-nopasswd").exists()
+    except OSError:
+        return False
 
 
 @pytest.fixture(scope="module")
@@ -88,15 +110,56 @@ class TestSudoersBlockStaysSafe:
         assert "rfkill unblock" not in reconcile_code
         assert "nmcli radio wifi on" not in reconcile_code
 
-    def test_is_not_written_inside_a_loop_or_timer(self, reconcile_text: str) -> None:
-        """Rule 9: no writes from a polling loop.
+    @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+    @pytest.mark.skipif(
+        not _host_has_sudoers_dir(),
+        reason="/etc/sudoers.d absent on this host — the dry-run would skip the rule",
+    )
+    @pytest.mark.skipif(
+        _host_rule_already_present(),
+        reason="host already carries the rule — dry-run reports it converged, not a write",
+    )
+    def test_sudoers_write_is_planned_exactly_once_per_run(self, tmp_path: Path) -> None:
+        """Rule 9: the sudoers file is written at most once per run, never
+        from a polling loop or a retry.
 
-        The sudoers file is written at most once (idempotent via the
-        already-valid check), never per-tick.
+        Executed, not grepped: ``reconcile.sh --dry-run`` runs for real (with
+        a fake ``id`` on PATH so the ``pi``-user guard passes) and the sudoers
+        write must be planned EXACTLY ONCE.  Wrapping the write in any loop —
+        ``for``, ``while``, ``until``, a retry construct — would print the
+        plan once per iteration and fail here; removing the write fails the
+        lower bound.  (A source grep cannot make that claim: the script
+        legitimately contains ``for arg in "$@"``, the data-tree loop and a
+        ``while`` in the ancestor walk, none of which touch sudoers.)
         """
-        # There is no loop construct in the script at all.
-        assert "while true" not in reconcile_text
-        assert "for _ in" not in reconcile_text
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake_id = bin_dir / "id"
+        fake_id.write_text(
+            '#!/bin/sh\nif [ "$1" = "-u" ]; then echo 0; fi\nexit 0\n',
+            encoding="utf-8",
+        )
+        fake_id.chmod(0o755)
+
+        install_root = tmp_path / "install"
+        (install_root / "data").mkdir(parents=True)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        env["METIXEL_INSTALL_ROOT"] = str(install_root)
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "--dry-run", "--offline"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        plans = result.stdout.count("[dry-run] write /etc/sudoers.d/010_pi-nopasswd")
+        assert plans == 1, (
+            f"expected exactly one sudoers write plan per run, got {plans}\n{result.stdout}"
+        )
 
 
 class TestScriptIsSyntacticallyValid:

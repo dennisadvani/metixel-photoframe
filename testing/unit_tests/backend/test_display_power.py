@@ -46,8 +46,21 @@ class FakeMqttClient:
         self.publish_count += 1
 
 
-def _make_daemon(tmp_path: Path, monkeypatch, mqtt_client=None):
-    """Build a real BackendDaemon with a fake IPC + MQTT client."""
+#: Sentinel meaning "install the recording FakeMqttClient" — distinct from an
+#: explicit ``None`` so the fixture can never silently substitute a fake for
+#: "no MQTT client" (that would hide the ``_mqtt_client is not None`` guard
+#: in ``daemon.set_display_power``).
+_DEFAULT_MQTT = object()
+
+
+def _make_daemon(tmp_path: Path, monkeypatch, mqtt_client=_DEFAULT_MQTT):
+    """Build a real BackendDaemon with a fake IPC + MQTT client.
+
+    ``mqtt_client`` defaults to a recording :class:`FakeMqttClient`.  Pass
+    ``None`` explicitly to exercise the daemon's "no MQTT client" path
+    faithfully: the daemon is left with ``_mqtt_client = None`` exactly as
+    ``BackendDaemon.__init__`` leaves it when MQTT is disabled.
+    """
     import metixel.backend.daemon as daemon_mod
     from metixel.shared.config import Config
 
@@ -57,7 +70,12 @@ def _make_daemon(tmp_path: Path, monkeypatch, mqtt_client=None):
     monkeypatch.setattr(daemon_mod, "IPCClient", FakeIPC)
     monkeypatch.setenv("METIXEL_RUN_DIR", str(tmp_path / "run"))
     daemon = daemon_mod.BackendDaemon(config_path)
-    daemon._mqtt_client = cast(Any, mqtt_client if mqtt_client is not None else FakeMqttClient())
+    if mqtt_client is _DEFAULT_MQTT:
+        daemon._mqtt_client = cast(Any, FakeMqttClient())
+    else:
+        # Explicit value (including None) is passed through faithfully —
+        # never silently replaced with a fake.
+        daemon._mqtt_client = cast(Any, mqtt_client)
     return daemon
 
 
@@ -97,12 +115,27 @@ class TestDaemonSetDisplayPower:
         assert daemon._mqtt_client.publish_count == 1
 
     def test_no_mqtt_client_does_not_crash(self, tmp_path: Path, monkeypatch) -> None:
+        """With no MQTT client the guard in ``set_display_power`` must be
+        what saves the call: the power state still applies (flag + IPC) and
+        the publish path is genuinely skipped — not silently served by a
+        fake standing in for the absent client.
+
+        Mutation check: delete the ``if self._mqtt_client is not None``
+        guard in ``daemon.set_display_power`` and this test fails with
+        ``AttributeError: 'NoneType' object has no attribute
+        'publish_screen_now'`` — the fixture no longer hides it.
+        """
         daemon = _make_daemon(tmp_path, monkeypatch, mqtt_client=None)
+        # The fixture passed None through faithfully: there is no client to
+        # publish to (a fake here would make the guard untestable).
+        assert daemon._mqtt_client is None
 
         daemon.set_display_power(False, source="test")
 
         assert daemon._display_on is False
         assert daemon._ipc.sent[-1].cmd == "screen_off"
+        # Still no client — the publish path was skipped, not faked.
+        assert daemon._mqtt_client is None
 
     def test_quiet_reassert_resends_ipc_but_does_not_publish_when_unchanged(
         self, tmp_path: Path, monkeypatch

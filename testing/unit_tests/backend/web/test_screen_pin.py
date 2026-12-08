@@ -89,7 +89,12 @@ class TestScreenPinService:
         svc.set_pin("123456")
         for _ in range(MAX_PIN_ATTEMPTS):
             svc.validate("000000")
-        # Simulate cooldown elapsing.
+        # Simulate cooldown elapsing.  The cooldown (PIN_COOLDOWN_SECONDS,
+        # 10 min) is measured against time.monotonic() read directly inside
+        # ScreenPinService — there is no injectable clock or public API to
+        # shorten it, so driving it through the public surface would mean
+        # sleeping 10 minutes.  Poking the private deadline is the pragmatic
+        # alternative; the expiry comparison itself is what's under test.
         svc._pin_locked_until = time.monotonic() - 1
         ok, _ = svc.validate("123456")
         assert ok is True
@@ -132,6 +137,14 @@ class TestScreenPinRoutes:
         assert resp.status_code == 200
         data = json.loads(resp.data)
         assert data["status"] == "ok"
+        # The PIN actually reached the config — stored as a salted hash,
+        # never the plaintext — and the status endpoint reports it enabled.
+        stored = mock_state.config.web.get("screen_pin")
+        assert stored, "PIN never reached the config"
+        assert stored.startswith("scrypt$")
+        assert "123456" not in stored
+        status = json.loads(client.get("/api/auth/screen-pin/status").data)
+        assert status["enabled"] is True
 
     def test_clear_pin(self, client, mock_state):
         self._login(client, mock_state)
@@ -140,6 +153,10 @@ class TestScreenPinRoutes:
         assert resp.status_code == 200
         data = json.loads(resp.data)
         assert data["status"] == "ok"
+        # Prove the PIN is gone: cleared from the config and reported disabled.
+        assert not mock_state.config.web.get("screen_pin")
+        status = json.loads(client.get("/api/auth/screen-pin/status").data)
+        assert status["enabled"] is False
 
     def test_invalid_length(self, client, mock_state):
         self._login(client, mock_state)

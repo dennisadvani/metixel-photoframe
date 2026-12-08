@@ -85,18 +85,25 @@ class TestIPCServer:
         server = IPCServer(socket_path="/tmp/test.sock")
         assert server._socket_path == "/tmp/test.sock"
 
-    def test_start_noop_on_windows(self) -> None:
-        """start() should silently succeed even without AF_UNIX."""
-        server = IPCServer(socket_path="/nonexistent/path.sock")
-        # Should not raise — on Windows it's a no-op, on Linux it may
-        # fail if the directory doesn't exist, but we just want no crash.
-        try:
-            server.start()
-        except OSError:
-            # Expected on Linux if /nonexistent doesn't exist
-            pass
-        finally:
-            server.stop()
+    def test_start_noop_without_af_unix(self, monkeypatch, tmp_path) -> None:
+        """Without AF_UNIX (Windows), start() must be a silent no-op.
+
+        The Windows branch is exercised on ANY platform by removing
+        ``AF_UNIX`` from the socket module, so the no-op contract is
+        genuinely tested here rather than assumed.  The Unix branch
+        (start() binds a real socket under a temp dir, stop() cleans it
+        up) is pinned by :meth:`test_start_stop_lifecycle`.
+        """
+        import socket as sock_mod
+
+        monkeypatch.delattr(sock_mod, "AF_UNIX")
+        sock_path = tmp_path / "nested" / "control.sock"
+        server = IPCServer(socket_path=str(sock_path))
+        server.start()
+        server.stop()  # must also be safe after a no-op start
+        assert server._socket is None
+        assert not sock_path.exists()
+        assert not sock_path.parent.exists(), "a no-op start() must not create directories"
 
     def test_poll_returns_none_when_not_started(self) -> None:
         server = IPCServer()

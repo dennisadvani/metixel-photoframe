@@ -41,16 +41,19 @@ scripts/run_functional_tests.sh <pi-host> [<pi-user>] [--wifi-only]
 |---|---|
 | `test_smoke.py` | Running backend/frontend stack: services active (no crash-loop), `/api/health` serves real data, frontend rendering |
 | `test_sudo.py` | Passwordless sudo + privileged commands + hostapd/dnsmasq units present |
-| `test_wifi.py` | WiFi scan/connect/forget + network state-machine transitions that drive the welcome/no-network/connected messages (ordered sequence) |
-| `test_ap.py` | AP start broadcasts (hostapd active, wlan0 master, `192.168.42.1`), stop cleans up |
-| `test_media.py` | Core experience: a media file dropped into a watch folder is scanned, processed, and appears in the playlist; the slideshow advances on a `next` command |
+| `test_wifi.py` | WiFi scan/connect/forget + network state-machine transitions that drive the welcome/no-network/connected messages (ordered sequence; user-connection autoconnect is captured, suppressed, and restored) |
+| `test_ap.py` | AP start broadcasts (hostapd active, wlan0 master, `192.168.42.1`); stop leaves hostapd/dnsmasq inactive, the AP IP gone, and wlan0 re-adopted by NetworkManager |
+| `test_ap_dhcp.py` | The AP is *usable*, not just broadcasting: dnsmasq parsed a DHCP range for the AP subnet, is bound to UDP/67, and completes a real DHCP exchange (guards the 1.2.4/1.2.5 conf-dir regression) |
+| `test_media.py` | Core experience: a media file dropped into a watch folder is scanned, processed, and appears in the playlist; the slideshow advances on a `next` command (fails loudly if no baseline item exists) |
 | `test_rotate_show.py` | Per-image actions end to end: rotate updates the file on disk and the playlist carries the new dimensions; "Show now" switches the running slideshow; the full-picture preview endpoint serves a real JPEG |
 | `test_config.py` | Config save → persists to disk atomically → survives a backend restart (settings stick) |
 | `test_captive_portal.py` | Captive-portal PIN validation: 4-digit requirement, wrong-PIN rejection, lockout after 3 attempts (skips when no AP/PIN active) |
-| `test_immich.py` | Immich sync: server connection + API key auth, the two configured test albums exist, and a sync cycle downloads them locally (skips without `.env` credentials) |
+| `test_immich.py` | Immich sync: server connection + API key auth, the two configured test albums exist, and a sync cycle downloads them into per-album folders with NEW files (pre-existing files never satisfy the assertion; skips without `.env` credentials) |
 | `test_mqtt.py` | MQTT / Home Assistant: config round-trips through the API, `/api/system/mqtt-status` reports a sane state, direct broker connectivity (needs broker credentials in `.env`) |
-| `test_ddc.py` | DDC/CI monitor control end-to-end via `/api/ddc/*` against real hardware |
-| `test_device_password.py` | Synced device password: console (`chpasswd`) + Samba (`smbpasswd`) change together |
+| `test_ddc.py` | DDC/CI monitor control end-to-end via `/api/ddc/*` against real hardware: each write verified by polled readback, values captured before destructive steps and restored, factory-reset test last and verified against a pre-reset capture |
+| `test_device_password.py` | Synced device password: console (`chpasswd`) + Samba (`smbpasswd`) change together; the restore step **raises** if the original password did not take effect (a leaked test password fails the run, never prints) |
+| `test_google_photos.py` | Google Photos source: OAuth token round-trips through the API, the source status endpoint reports a sane state (needs credentials in `.env`) |
+| `test_ssl.py` | HTTPS enable/disable through the API + nginx host state: cert generate/upload paths, site config applied, HTTP redirect follows `web.https_enabled` |
 
 ### Planned (high value)
 
@@ -71,16 +74,16 @@ The Playwright suite runs from the workstation against a live frame (see
 
 | Spec | Verifies |
 |---|---|
-| `walk.spec.js` | Every top-level route loads with no console/page/network errors |
+| `walk.spec.js` | Every top-level route loads with no console/page/network errors (deterministic `networkidle` settle, not a fixed sleep) |
 | `dashboard.spec.js` | Live stats, current media + playlist, prev/next/pause controls |
-| `settings.spec.js` | Playback/optimisation save buttons; fields save → persist → restore |
-| `sync.spec.js` | Immich fields load; Test Connection reports a result |
-| `network.spec.js` | Live network status; Wi-Fi country field |
+| `settings.spec.js` | Playback/optimisation save buttons; fields save → verified toast → reload-persist → restore |
+| `sync.spec.js` | Immich/Google Photos cards: fields load, Test Connection awaits the API response and asserts the rendered verdict; Google Photos album add/remove, unsaved-row discard, enable-toggle row (sync endpoints are stubbed, never live) |
+| `network.spec.js` | Live network status cross-checked against `/api/network/status` (blurb must agree with the payload in whatever connectivity state); Wi-Fi country field (no scan / AP toggle) |
 | `media.spec.js` | Media library loads; filters; delete with confirmation; folder browser; infinite scroll; kebab actions (Show now switches the slideshow, Rotate updates file + tile); full-picture hover preview (open/pin/Escape) |
 | `advanced.spec.js` | System info, updates, keyboard, clock/timezone, display save + restore |
 | `security.spec.js` | Web-password login gate + device-password validation |
 | `samba.spec.js` | Device password + SMB share reachable (Windows host only) |
-| `destructive.spec.js` | Opt-in: restart-services button (`npm run test:destructive`, Windows host only) |
+| `destructive.spec.js` | Opt-in: restart-services button — arms a `waitForResponse` on the restart POST, then proves the service bounced via a down→up `/api/health` transition (`npm run test:destructive`) |
 
 ## Release workflow
 

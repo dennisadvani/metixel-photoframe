@@ -136,16 +136,21 @@ class TestPersistedLogLevel:
         The original symptom was an asymmetry: the backend logged everything
         while the frontend logged nothing, because only one of them saw the
         config file at startup.
+
+        The passed-in default is deliberately DIFFERENT from the persisted
+        level (DEBUG default vs INFO persisted): if agreement came from a
+        shared default instead of ``_read_persisted_log_level``, the levels
+        would be DEBUG, not INFO.
         """
         monkeypatch.setattr(main_mod, "data_dir", lambda: tmp_path)
         cfg = tmp_path / "config.json"
         cfg.write_text('{"system": {"log_level": "INFO"}}', encoding="utf-8")
 
-        main_mod._setup_logging(cfg, logging.INFO, file_logging=True, mode="backend")
+        main_mod._setup_logging(cfg, logging.DEBUG, file_logging=True, mode="backend")
         backend_level = _root_file_handlers()[0].level
 
         logging.getLogger().handlers[:] = []
-        main_mod._setup_logging(cfg, logging.INFO, file_logging=True, mode="frontend")
+        main_mod._setup_logging(cfg, logging.DEBUG, file_logging=True, mode="frontend")
         frontend_level = _root_file_handlers()[0].level
 
         assert backend_level == frontend_level == logging.INFO
@@ -264,10 +269,13 @@ class TestPersistedLogLevelAtStartup:
         assert all(h.level >= logging.CRITICAL for h in handlers)
 
     def test_info_level_is_applied(self, clean_root_logger, tmp_path, monkeypatch):
+        # The passed-in default (WARNING) differs from the persisted level
+        # (INFO): the handler must end up at INFO, proving the persisted
+        # value wins rather than the default.
         monkeypatch.setattr(main_mod, "data_dir", lambda: tmp_path)
         cfg = self._with_config(tmp_path, "INFO")
 
-        main_mod._setup_logging(cfg, logging.INFO, file_logging=True, mode="backend")
+        main_mod._setup_logging(cfg, logging.WARNING, file_logging=True, mode="backend")
 
         assert all(h.level == logging.INFO for h in _root_file_handlers())
 

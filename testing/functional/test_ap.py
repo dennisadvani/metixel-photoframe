@@ -63,8 +63,42 @@ def test_ap_stop_cleans_up() -> None:
     """Stopping AP mode must stop hostapd and return wlan0 to managed mode."""
     assert nm.stop_ap_mode(), "stop_ap_mode() returned False"
 
+    # hostapd must be stopped — and dnsmasq with it (stop_ap_mode stops both).
     result = _run(["systemctl", "is-active", nm.HOSTAPD_UNIT])
     assert result.stdout.strip() != "active", "hostapd still active after stop"
 
-    result = _run(["nmcli", "-t", "device", "status"])
-    assert "wlan0" in result.stdout, "wlan0 missing after AP stop"
+    result = _run(["systemctl", "is-active", nm.DNSMASQ_UNIT])
+    assert result.stdout.strip() != "active", "dnsmasq still active after stop"
+
+    # The AP subnet IP must be gone — the start test asserted it present.
+    result = _run(["ip", "-4", "addr", "show", "wlan0"])
+    assert "192.168.42.1" not in result.stdout, (
+        f"AP static IP 192.168.42.1 still assigned to wlan0:\n{result.stdout}"
+    )
+
+    # wlan0 must be back under NetworkManager's control and out of AP mode —
+    # the negative mirror of the start test's checks.  (The old assertion was
+    # just "wlan0" in `nmcli device status`, true in ANY state.)  NM
+    # re-adopts the interface asynchronously after hostapd stops, so poll
+    # briefly.  iw lives in /usr/sbin, which is not on the pi user's PATH
+    # (same caveat as the start test).
+    deadline = time.monotonic() + _AP_WAIT
+    iw_out = ""
+    nm_out = ""
+    wlan0_states: list[str] = []
+    while time.monotonic() < deadline:
+        iw_out = _run(["/usr/sbin/iw", "dev", "wlan0", "info"]).stdout
+        nm_out = _run(["nmcli", "-t", "-f", "DEVICE,STATE", "device", "status"]).stdout
+        wlan0_states = [ln for ln in nm_out.splitlines() if ln.startswith("wlan0:")]
+        is_ap = "type AP" in iw_out or "type master" in iw_out
+        if not is_ap and wlan0_states and "unmanaged" not in wlan0_states[0]:
+            break
+        time.sleep(2)
+
+    assert not ("type AP" in iw_out or "type master" in iw_out), (
+        f"wlan0 still in AP/master mode after stop:\n{iw_out}"
+    )
+    assert wlan0_states, f"wlan0 missing from nmcli device status after stop:\n{nm_out}"
+    assert "unmanaged" not in wlan0_states[0], (
+        f"NetworkManager has not re-adopted wlan0 after stop:\n{nm_out}"
+    )

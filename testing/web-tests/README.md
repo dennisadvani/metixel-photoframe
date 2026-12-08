@@ -26,16 +26,16 @@ Or from VS Code (**Terminal → Run Task**):
 
 | Spec | Verifies |
 |---|---|
-| `walk.spec.js` | Every top-level route loads with **no console/page/network errors** (the regression net — catches wrong API paths, broken imports, page-module failures) |
+| `walk.spec.js` | Every top-level route loads with **no console/page/network errors** (the regression net — catches wrong API paths, broken imports, page-module failures). Settles deterministically with `waitForLoadState("networkidle")` instead of a fixed sleep, so slow loads are never cut off and a late 404 can't slip past |
 | `dashboard.spec.js` | Live stats populate, current media + playlist shown, prev/next/pause controls fire over IPC |
-| `settings.spec.js` | Playback + optimisation routes: slideshow/video/display save buttons; slideshow/video/local-sync fields **save → persist → restore**; image + transcode save fire |
-| `sync.spec.js` | Immich fields load; Test Connection reports a result (Sync Now / Fetch Albums are not auto-triggered) |
-| `network.spec.js` | Live network status loads; Wi-Fi country field present (no scan / AP toggle) |
+| `settings.spec.js` | Playback + optimisation routes: slideshow/video/display save buttons; slideshow/video/local-sync fields **save → verified success toast → reload proves persistence → restore** (the restore leg is verified by reloading, so a save that never persisted can't pass) |
+| `sync.spec.js` | Immich fields load; Test Connection **awaits the API response** and asserts the verdict rendered into `#immich-test-result` (Sync Now / Fetch Albums are not auto-triggered). Google Photos card: album add/remove with confirm, unsaved-row discard without an API call, global-settings save, progress/cancel flow — all against **stubbed** `/api/google-photos/*` routes, never the live Google API |
+| `network.spec.js` | Live network status **cross-checked against `/api/network/status`** — the rendered blurb must agree with the payload in whichever connectivity state the frame is in (ethernet / wifi / not-connected / radio-off), and the API-failure fallback must never render while the API is up; Wi-Fi country field present (no scan / AP toggle) |
 | `media.spec.js` | Media library loads; filters; delete (with confirm) and cancel; folder browser create/delete; infinite scroll; upload destination; kebab actions — Show now switches the running slideshow, Rotate updates the file on disk and the tile; full-picture hover preview (dwell-open, click-away close, pin, Escape) |
 | `advanced.spec.js` | Split across new routes: **system** page (system info, updates + keyboard sections) and **playback** page (server clock, timezone list, display save+restore) |
 | `security.spec.js` | Web-password login gate (set → gate → wrong/correct → clear) + device-password validation (mismatch/empty rejected). Screen-PIN controls are hidden in the VLC-flavoured UI, so they are not web-tested |
-| `samba.spec.js` | Device-password & SMB share: set a throwaway device password, verify the Samba share is reachable from the workstation with it, then restore the original password and re-verify |
-- `destructive.spec.js` | **Opt-in only** (`npm run test:destructive`) — restart-services button (accepts the confirm dialog, waits for reconnect) |
+| `samba.spec.js` | Device-password & SMB share: precondition gate first (the share must list with the assumed original password — set `METIXEL_DEVICE_PW` if it differs), then set a throwaway password, verify the Samba share is reachable with it, and **always** restore — a restore failure fails the run loudly (with `{ cause }`) instead of leaving the frame locked out |
+| `destructive.spec.js` | **Opt-in only** (`npm run test:destructive` or `RUN_DESTRUCTIVE=1`) — restart-services button: accepts the custom confirm modal, arms a `waitForResponse` on the restart POST before confirming, then proves the bounce with a down→up `/api/health` transition (asserting only overlay-hidden would pass instantly if the restart never fired) |
 
 ## Auth / SSH requirement
 

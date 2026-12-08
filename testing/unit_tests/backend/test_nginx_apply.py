@@ -254,7 +254,9 @@ class TestEnabledPath:
         assert "-D PREROUTING" not in result.stdout
         assert "redirect absent" in result.stdout
 
-    def test_without_redirect_plans_proxy_block(self, install_root: Path, fake_bin: Path) -> None:
+    def test_without_redirect_plans_proxy_block(
+        self, install_root: Path, fake_bin: Path, tmp_path: Path
+    ) -> None:
         _write_config(
             install_root,
             {
@@ -269,10 +271,44 @@ class TestEnabledPath:
         (certs / "server.crt").write_text("x")
         (certs / "server.key").write_text("x")
 
-        result = _run_script(install_root, fake_bin, extra_args=["--dry-run"])
+        # Capture the rendered site config: dry-run renders into a mktemp file
+        # and then deletes it, so hand back a symlink to a persistent capture
+        # file — `rm -f` removes the link, the target survives with the
+        # rendered content.
+        capture = tmp_path / "rendered-site.conf"
+        capture.write_text("", encoding="utf-8")
+        mktemp = fake_bin / "mktemp"
+        mktemp.write_text(
+            "#!/bin/sh\n"
+            'ln -sfn "$SITE_CAPTURE" "$SITE_CAPTURE.link"\n'
+            'printf "%s\\n" "$SITE_CAPTURE.link"\n',
+            encoding="utf-8",
+        )
+        mktemp.chmod(0o755)
+
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra={"SITE_CAPTURE": str(capture)},
+        )
         assert result.returncode == 0, result.stderr
-        # Both ports stay open: the dry-run must not plan a redirect block.
-        assert "HTTPS enabled" in result.stdout
+        out = result.stdout
+        assert "HTTPS enabled" in out
+
+        # The proxy site IS planned, and what gets rendered is a plain-HTTP
+        # proxy block — not a 308 redirect.
+        assert "[dry-run] write /etc/nginx/sites-available/metixel" in out
+        rendered = capture.read_text(encoding="utf-8")
+        assert "listen 80;" in rendered
+        assert "proxy_pass http://127.0.0.1:8080;" in rendered
+        assert "return 308" not in rendered
+
+        # …and NO redirect rule is planned: with redirect_http_to_https=false
+        # the 80→8080 iptables rule must not appear in the plan at all
+        # (neither ensured nor removed — the fake reports it absent).
+        assert "-A PREROUTING" not in out, "redirect planned despite redirect_http_to_https=false"
+        assert "-D PREROUTING" not in out
 
     def test_init_json_fallback(self, install_root: Path, fake_bin: Path) -> None:
         # No config.json — provisioning answers alone drive the decision.

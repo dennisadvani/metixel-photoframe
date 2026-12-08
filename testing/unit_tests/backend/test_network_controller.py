@@ -10,15 +10,49 @@ unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import pytest
 
 from metixel.backend import network_controller as nc
 from metixel.backend.network_controller import NetworkController, NetworkState
 
 
-@pytest.fixture
-def controller() -> NetworkController:
-    return NetworkController({})
+@pytest.fixture(autouse=True)
+def _no_real_cli(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """No test in this file may reach a real subprocess (CONTRIBUTING.md).
+
+    The controller shells out through network_manager for every radio/CLI
+    decision: ``__init__`` consults ``is_ap_mode_active()`` — and stops a
+    stale AP via ``_stop_ap()`` — so CONSTRUCTION alone runs ``systemctl``;
+    on a Pi with the AP genuinely up it would tear it down with ``sudo``.
+    ``tick()`` and the state transitions probe further (interfaces, saved
+    networks, AP start/scan).  Inert defaults are installed here; tests that
+    need a specific answer override with their own ``monkeypatch.setattr``,
+    which runs later and wins.
+    """
+    monkeypatch.setattr(nc, "is_ap_mode_active", lambda: False)
+    monkeypatch.setattr(nc, "is_ethernet_connected", lambda: False)
+    monkeypatch.setattr(nc, "is_wifi_connected", lambda: False)
+    monkeypatch.setattr(nc, "is_wifi_hardware_present", lambda: False)
+    monkeypatch.setattr(nc, "has_saved_wifi_networks", lambda: False)
+    monkeypatch.setattr(nc, "is_connected", lambda: False)
+    monkeypatch.setattr(nc, "pre_scan_for_ap", lambda: None)
+    monkeypatch.setattr(nc, "_start_ap", lambda: False)
+
+    stopped: list[bool] = []
+
+    def _stop() -> bool:
+        stopped.append(True)
+        return True
+
+    monkeypatch.setattr(nc, "_stop_ap", _stop)
+    yield
+    assert stopped == [], (
+        "a test drove _stop_ap — the real implementation runs "
+        "`sudo systemctl stop hostapd dnsmasq`; patch it explicitly if that "
+        "is intended"
+    )
 
 
 class TestTestModeFlag:

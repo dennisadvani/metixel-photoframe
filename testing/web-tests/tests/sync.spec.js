@@ -35,6 +35,60 @@ test.describe("sync", () => {
         expectNoErrors(errors);
     });
 
+    // "Test Connection reports a result": the button POSTs
+    // /api/immich/test-connection, which ALWAYS answers 200 once the body is
+    // valid — an unreachable server / bad key comes back as {ok:false, error}
+    // in the body (routes/immich.py), so this test never requires a reachable
+    // Immich server: a reported FAILURE still satisfies "reports a result".
+    // The handler renders the verdict into #immich-test-result verbatim
+    // (data.message on success, data.error on failure), so we assert that
+    // element against the response body instead of a toast — a toast could be
+    // stale, the result element is set fresh by THIS click ("Testing…" first,
+    // then the verdict), making it the deterministic signal.
+    test("test connection reports a result", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        // Genuine environment gap: with empty credentials the route answers
+        // 400 "Missing server_url or api_key" — there is nothing to probe.
+        const serverUrl = await page.locator("#cfg-immich-url").inputValue();
+        const apiKey = await page.locator("#cfg-immich-key").inputValue();
+        test.skip(
+            !serverUrl || !apiKey,
+            "Immich is not configured on this frame (empty server URL or API key) — nothing to test"
+        );
+
+        // The probe can take up to ~25 s (requests timeout=(10, 15)) when the
+        // server is unreachable, hence the generous response timeout.
+        const responsePromise = page.waitForResponse(
+            (res) => res.url().includes("/api/immich/test-connection"),
+            { timeout: 45_000 }
+        );
+        await page.locator("#btn-test-immich").click();
+        const response = await responsePromise;
+        expect(response.status(), "test-connection answers 200 even on upstream failure").toBe(200);
+        const data = await response.json();
+
+        // The definitive result: #immich-test-result must show the backend's
+        // verdict — success message or failure error — not the "Testing…"
+        // placeholder the click set.
+        const resultEl = page.locator("#immich-test-result");
+        await expect(resultEl).toHaveText(
+            data.ok ? data.message : data.error || "Unknown error",
+            { timeout: 15_000 }
+        );
+        // User-visible feedback too (content-matched, so a stale toast from an
+        // earlier test cannot satisfy it).
+        if (data.ok) {
+            await expect(page.locator(".toast", { hasText: "Connection successful!" }).first()).toBeVisible();
+        } else {
+            await expect(
+                page.locator(".toast--error", { hasText: "Connection failed:" }).first()
+            ).toBeVisible();
+        }
+        expectNoErrors(errors);
+    });
+
     test("page loads with google photos fields", async ({ page }) => {
         const errors = collectErrors(page);
         await goToPage(page, "sources");

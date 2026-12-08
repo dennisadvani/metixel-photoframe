@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
@@ -271,20 +272,41 @@ class TestAutoUpdatePathIsBlocked:
 class TestManualInstallStaysPossible:
     """The hurdle must never become a hard block."""
 
-    def test_apply_update_is_not_gated_by_the_hurdle(self, fake_model) -> None:
-        """``apply_update`` must not consult the hurdle.
+    def test_apply_update_is_not_gated_by_the_hurdle(self, fake_model, monkeypatch) -> None:
+        """``apply_update`` must not consult the hardware hurdle.
 
         The manual Install button and ``POST /api/updates/apply`` share this
         method.  If the guard lived here the user could never upgrade by hand,
         which is the opposite of what was asked for.
+
+        Behavioural, not a source grep: a Pi 3 — below the 2.0.0 floor, so
+        the hurdle WITHHOLDS this exact candidate on the auto path — drives
+        the real ``apply_update`` with a 2.0.0 target.  If the hurdle were
+        wired into this path the call would return an error verdict instead
+        of launching the update, and this test fails.
         """
-        import inspect
+        fake_model("pi3")
+        # Sanity: the hurdle really would block this board+candidate, so the
+        # call proceeding below is evidence of its absence, not of an
+        # inapplicable hurdle.
+        assert UpdateManager._auto_update_hurdle_for("2.0.0")["applies"] is True
 
-        source = inspect.getsource(UpdateManager.apply_update)
+        mgr = _manager("pi3", "2.0.0")
+        mgr._repo_root = Path(__file__)
+        launched: list[tuple[str, str]] = []
+        monkeypatch.setattr(mgr, "_resolve_target_ref", lambda channel, version=None: "v2.0.0")
+        monkeypatch.setattr(mgr, "_release_dir_for_ref", lambda ref: None)
+        monkeypatch.setattr(
+            mgr,
+            "_write_and_launch_update_script",
+            lambda ref, channel: launched.append((ref, channel)),
+        )
 
-        assert "MIN_SAFE" not in source
-        assert "_auto_update_hurdle_for" not in source
-        assert "hardware" not in source.lower()
+        result = mgr.apply_update("stable")
+
+        assert result["status"] == "ok", result
+        assert launched == [("v2.0.0", "stable")]
+        assert mgr._update_in_progress is False
 
 
 class TestStatusPayload:

@@ -86,12 +86,22 @@ class TestRetiredPickerEndpoints:
 
 class TestSync:
     def test_starts_in_the_background(self, client, fake_syncer) -> None:
+        import time
+
         fake_syncer.sync_once.return_value = mock.MagicMock(to_dict=lambda: {})
 
         resp = client.post("/api/google-photos/sync", json={})
 
         assert resp.status_code == 200
         assert json.loads(resp.data)["status"] == "started"
+        # The background thread must actually dispatch the sync (mirrors the
+        # Immich twin) — deleting the thread-spawn fails here, not just the
+        # response body.
+        for _ in range(50):
+            if fake_syncer.sync_once.called:
+                break
+            time.sleep(0.01)
+        assert fake_syncer.sync_once.called
 
     def test_requires_an_album_link(self, client, fake_syncer) -> None:
         fake_syncer.is_configured.return_value = False

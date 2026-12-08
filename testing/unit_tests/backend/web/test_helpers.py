@@ -45,8 +45,14 @@ class TestRequireFields:
         from metixel.backend.web.helpers import require_fields
 
         with app.test_request_context():
-            result = require_fields({"a": "", "b": "x"}, "a")
-        assert result is not None
+            resp, status = require_fields({"a": "", "b": "x"}, "a")
+        # An empty value counts as missing — and the full 400 error contract
+        # (unified jsonify_error shape naming the field) is returned.
+        assert status == 400
+        data = resp.get_json()
+        assert data["status"] == "error"
+        assert data["error"] == "Missing required field(s): a"
+        assert data["message"] == data["error"]
 
 
 class TestJsonifyError:

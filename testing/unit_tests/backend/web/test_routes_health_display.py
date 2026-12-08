@@ -106,30 +106,63 @@ class TestCurrentMediaThumbnail:
 
 
 class TestDisplayModes:
-    """GET /api/health/display/modes returns mutually-supported modes."""
+    """GET /api/health/display/modes returns mutually-supported modes.
+
+    All tests are hermetic: the frontend's ``display_info.json`` source and
+    the wlr-randr probe are both patched, so no test ever spawns a real
+    display query or reads host run-dir files.
+    """
+
+    #: Distinctive fake modes — the assertions check THESE values, so a
+    #: hardcoded fallback list or a dropped transformation fails.
+    _MODES = [
+        {"width": 2560, "height": 1440, "refresh": 119.88, "preferred": True, "current": True},
+        {"width": 1024, "height": 768, "refresh": 75.0, "preferred": False, "current": False},
+    ]
+
+    @pytest.fixture(autouse=True)
+    def _fake_display_sources(self, monkeypatch):
+        import metixel.backend.web.routes.health as health_mod
+        import metixel.display.hardware as hw
+
+        monkeypatch.setattr(health_mod, "_read_display_info", lambda: {"modes": self._MODES})
+
+        def _never_queried(_self):
+            raise AssertionError("wlr-randr must not be queried when display_info has modes")
+
+        monkeypatch.setattr(hw.WlrOutput, "list_modes", _never_queried)
 
     def test_returns_modes_list(self, client):
         resp = client.get("/api/health/display/modes")
         assert resp.status_code == 200
         data = json.loads(resp.data)
-        assert "modes" in data
-        assert isinstance(data["modes"], list)
-        assert len(data["modes"]) > 0
+        assert data["source"] == "monitor"
+        # Sorted widest-first; exactly the fake's modes, nothing else.
+        assert [(m["width"], m["height"]) for m in data["modes"]] == [(2560, 1440), (1024, 768)]
 
     def test_modes_have_width_height_refresh(self, client):
-        resp = client.get("/api/health/display/modes")
-        data = json.loads(resp.data)
-        for m in data["modes"]:
-            assert "width" in m
-            assert "height" in m
-            assert "refresh" in m
+        data = json.loads(client.get("/api/health/display/modes").data)
+        # The route's own transformations are visible: refresh is rounded to
+        # an int (119.88 → 120) and the flags are booleans.
+        assert data["modes"][0] == {
+            "width": 2560,
+            "height": 1440,
+            "refresh": 120,
+            "preferred": True,
+            "current": True,
+        }
+        assert data["modes"][1]["refresh"] == 75
 
     def test_uses_modes_from_display_info(self, client, monkeypatch):
-        """Modes written by the frontend to display_info.json are used."""
+        """Modes written by the frontend to display_info.json are used and
+        deduplicated by resolution, keeping the highest refresh."""
         import metixel.backend.web.routes.health as health_mod
 
         real_modes = [
             {"width": 1920, "height": 1200, "refresh": 59.95, "preferred": True, "current": True},
+            # Two 1920×1080 entries — the dedupe must collapse them to the
+            # highest refresh (60), dropping the 50 Hz one.
+            {"width": 1920, "height": 1080, "refresh": 50.0, "preferred": False, "current": False},
             {"width": 1920, "height": 1080, "refresh": 60.0, "preferred": False, "current": False},
             {"width": 1280, "height": 1024, "refresh": 60.0, "preferred": False, "current": False},
         ]
@@ -142,13 +175,14 @@ class TestDisplayModes:
         data = json.loads(resp.data)
         assert data["source"] == "monitor"
 
-        # Deduplicated by resolution, highest refresh kept.
-        def _key(m):
-            return (m["width"], m["height"], m["refresh"])
-
-        keys = [_key(m) for m in data["modes"]]
+        modes = data["modes"]
+        # Deduplicated by resolution: 4 inputs → 3 unique resolutions.
+        assert len(modes) == 3
+        hd = [m for m in modes if (m["width"], m["height"]) == (1920, 1080)]
+        assert len(hd) == 1
+        assert hd[0]["refresh"] == 60  # highest refresh kept, 50 Hz dropped
+        keys = [(m["width"], m["height"], m["refresh"]) for m in modes]
         assert (1920, 1200, 60) in keys
-        assert (1920, 1080, 60) in keys
         assert (1280, 1024, 60) in keys
 
     def test_falls_back_to_wlr_randr(self, client, monkeypatch):
@@ -182,10 +216,34 @@ class TestDisplayModes:
 class TestDisplayInfo:
     """GET /api/health/display/info returns detected display info."""
 
-    def test_returns_display_info(self, client):
+    def test_returns_display_info(self, client, monkeypatch):
+        import metixel.backend.web.routes.health as health_mod
+
+        monkeypatch.setattr(
+            health_mod,
+            "_read_display_info",
+            lambda: {"width": 3840, "height": 2160, "backend": "wayland", "stale": False},
+        )
         resp = client.get("/api/health/display/info")
         assert resp.status_code == 200
         data = json.loads(resp.data)
-        # Falls back to config values when the frontend status file is absent.
-        assert "width" in data
-        assert "height" in data
+        # The frontend's detected info is echoed verbatim — the distinctive
+        # values prove it, not just key existence.
+        assert data == {"width": 3840, "height": 2160, "backend": "wayland", "stale": False}
+
+    def test_falls_back_to_config_when_no_display_info(self, client, mock_state, monkeypatch):
+        """Without the frontend's status file, the configured display values
+        are reported, flagged stale."""
+        import metixel.backend.web.routes.health as health_mod
+
+        mock_state.update_config("display", {"width": 1366, "height": 768})
+        monkeypatch.setattr(health_mod, "_read_display_info", lambda: None)
+        resp = client.get("/api/health/display/info")
+        assert resp.status_code == 200
+        data = json.loads(resp.data)
+        assert data == {
+            "width": 1366,
+            "height": 768,
+            "backend": "unknown",
+            "stale": True,
+        }

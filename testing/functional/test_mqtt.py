@@ -33,14 +33,10 @@ import logging
 import time
 import urllib.request
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import (
-    _load_env_file,  # noqa: F401
-    parse_json_object,
-)
+from conftest import _load_env, parse_json_object
 
 # paho-mqtt is installed on the Pi (it is the real MQTT backend adapter).  We
 # import it lazily only in the connectivity test so the suite can still
@@ -132,8 +128,18 @@ def _api_put(path: str, payload: dict) -> dict:
 
 
 def _mqtt_env() -> dict[str, str]:
-    """The MQTT test credentials from ``functional/.env``."""
-    env = _load_env_file(Path(__file__).resolve().parent / ".env")
+    """The MQTT test credentials from ``functional/.env``.
+
+    Resolved through conftest's candidate list (run dir →
+    ``$METIXEL_FUNCTIONAL_ENV``/``$METIXEL_FUNCTIONAL_SSH_ENV`` → this
+    file's own directory) rather than reading ``__file__``-relative
+    ``.env`` directly: the harness copies the tests to a temp dir and
+    pushes ``.env`` next to them, so a ``__file__`` anchor looks in the
+    release tree and never finds the credentials — the exact anchoring
+    bug conftest's docstring says "silently disabled every
+    credential-gated test".
+    """
+    env = _load_env()
     return {
         "broker": env.get("METIXEL_TEST_MQTT_BROKER", "").strip(),
         "port": env.get("METIXEL_TEST_MQTT_PORT", "1883").strip(),
@@ -208,24 +214,61 @@ def test_mqtt_config_round_trips(mqtt_section: dict[str, str]) -> None:
 
 
 def test_mqtt_status_shape(mqtt_creds: dict[str, str]) -> None:
-    """The MQTT status endpoint must report the configured broker + port.
+    """The MQTT status endpoint must report a well-formed, config-consistent state.
 
     Independently of whether a live connection is up (the client connects at
-    boot), the status object must carry the broker/port we configured and a
-    valid status string.
+    boot), the status object must carry a boolean ``enabled``, a documented
+    status string, and the broker/port from the saved config.  The enabled
+    branch also pins the documented disabled-state field: when MQTT is off
+    the status MUST read ``"disabled"``.
+
+    Note the endpoint reflects the RUNNING backend: ``MQTTClient.status()``
+    reports the broker it connected with at backend start, so on a device
+    whose MQTT was enabled with a DIFFERENT broker than ``.env`` supplies,
+    the broker/port cross-check fails — surfacing a real config/runtime
+    divergence rather than hiding it behind a conditional assert.
     """
     status = _api_get("/api/system/mqtt-status")
+    cfg = _api_get("/api/config/mqtt")
 
     assert "status" in status, f"/api/system/mqtt-status missing 'status': {status}"
     assert "enabled" in status, f"/api/system/mqtt-status missing 'enabled': {status}"
-    assert status.get("enabled") in (True, False), status
+    # A real type check: `in (True, False)` passes for ANY JSON boolean but
+    # also cannot distinguish the field from a missing/None value.
+    assert isinstance(status["enabled"], bool), f"'enabled' is not a bool: {status}"
 
-    # The broker/port reported should match the config currently applied.
-    cfg = _api_get("/api/config/mqtt")
-    if cfg.get("broker"):
-        assert status.get("broker") == cfg["broker"], status
-    if cfg.get("port"):
-        assert int(status.get("port", -1)) == int(cfg["port"]), status
+    # "unknown" is the route's fallback for "enabled but no client component"
+    # (config toggled without a backend restart).
+    documented = {
+        "disabled",
+        "connected",
+        "connecting",
+        "not_responding",
+        "auth_error",
+        "disconnected",
+        "unknown",
+    }
+    assert status["status"] in documented, f"unexpected status value: {status}"
+
+    if status["enabled"]:
+        # Enabled: the client exists, so the documented statuses above are the
+        # live ones — "disabled" must NOT appear.
+        assert status["status"] != "disabled", f"enabled but status is 'disabled': {status}"
+    else:
+        # Disabled: the documented disabled-state field.
+        assert status["status"] == "disabled", (
+            f"disabled but status is {status['status']!r}: {status}"
+        )
+
+    # The broker/port reported must match the saved config unconditionally
+    # (no conditional skips — a missing config value is itself a failure).
+    assert cfg.get("broker"), f"config has no broker set: {cfg}"
+    assert status.get("broker") == cfg["broker"], (
+        f"status broker {status.get('broker')!r} does not match config {cfg['broker']!r}: {status}"
+    )
+    assert int(status.get("port", -1)) == int(cfg.get("port") or 1883), (
+        f"status port {status.get('port')!r} does not match config {cfg.get('port')!r}: {status}"
+    )
 
 
 def test_mqtt_connectivity_direct(mqtt_section: dict[str, str]) -> None:

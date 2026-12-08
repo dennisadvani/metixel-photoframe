@@ -122,27 +122,80 @@ function expectNoErrors(errors) {
     expect(relevant, "console/page/network errors:\n" + relevant.join("\n")).toEqual([]);
 }
 
-// Capture a field's value, change it, save, verify it persisted after a
-// reload, then restore the original value so the frame is left unchanged.
+// Set a field's value.  fill() requires the element to be visible and enabled;
+// a field whose card toggle is off (image-opt / transcode settings) is
+// display:none, yet its save handler still reads .value straight from the DOM.
+// Setting it via evaluate in that case exercises the same code path, so the
+// helper works whether or not the field happens to be shown.
+async function setFieldValue(page, field, value) {
+    const loc = page.locator(field);
+    if (await loc.isVisible()) {
+        await loc.fill(value);
+    } else {
+        await loc.evaluate((el, v) => {
+            el.value = v;
+        }, value);
+    }
+}
+
+// Wait for the success toast THIS action produced.  Matching on content (the
+// pattern security.spec.js uses for stale toasts) is stale-proof: a leftover
+// toast from an earlier test has different text, and a failed save shows a
+// "Failed to save …" toast that never matches — so a save that silently did
+// nothing fails here instead of passing on a stale toast.
+async function expectSaveToast(page, toastText) {
+    await expect(page.locator(".toast", { hasText: toastText }).first()).toBeVisible();
+}
+
+// Capture a field's value, change it to a sentinel, save, verify the sentinel
+// PERSISTED after a reload, then restore the original value and verify THAT
+// persisted too — so neither a broken save button nor a failed restore can
+// pass silently, and the frame is never left holding test config.
+//
+// `toastText` is the success toast the save button shows (see expectSaveToast).
 //
 // Set `restartsBackend` for a field whose save button posts a section/key that
 // makes the backend schedule a restart, so each of the two saves is followed by
 // a wait for the service to come back.  Without it the scheduled restart lands
 // in a LATER test and surfaces there as a random connection error.
-async function assertSaveRestores(page, { field, saveBtn, value, restartsBackend = false }) {
+async function assertSaveRestores(page, { field, saveBtn, value, toastText, restartsBackend = false }) {
     const original = await page.locator(field).inputValue();
-    await page.locator(field).fill(String(value));
+    // A sentinel equal to the current value would hide a broken save button:
+    // the reload would re-read the same old value and the persistence
+    // assertion would pass for the wrong reason.  Nudge numeric fields by one
+    // so the save is always a REAL change.
+    let sentinel = String(value);
+    if (sentinel === original) {
+        sentinel = String(Number(original) + 1);
+        if (sentinel === original) {
+            throw new Error(
+                `assertSaveRestores: value ${JSON.stringify(value)} equals the field's current ` +
+                    `value and cannot be auto-nudged (not numeric) — pass a distinct value`
+            );
+        }
+    }
+    // 1. Change → save → the frame must persist the NEW value.
+    await setFieldValue(page, field, sentinel);
     await page.locator(saveBtn).click();
-    await expect(page.locator(".toast").first()).toBeVisible();
+    await expectSaveToast(page, toastText);
     if (restartsBackend) await waitForBackendRestart();
-    // Reload → the saved value should have persisted on the frame.
+    // Reload → the saved value should have persisted on the frame.  Wait for
+    // the network to settle first: the field is re-populated from config by
+    // the page loader, and before that it still shows its HTML default — which
+    // could coincidentally equal the expected value and pass for the wrong
+    // reason.
     await page.reload();
-    await expect(page.locator(field)).toHaveValue(String(value));
-    // Restore the original value.
-    await page.locator(field).fill(original);
+    await page.waitForLoadState("networkidle");
+    await expect(page.locator(field)).toHaveValue(sentinel);
+    // 2. Restore → save → the ORIGINAL value must persist as well, so a failed
+    //    restore can never silently leave the test config on the frame.
+    await setFieldValue(page, field, original);
     await page.locator(saveBtn).click();
-    await expect(page.locator(".toast").first()).toBeVisible();
+    await expectSaveToast(page, toastText);
     if (restartsBackend) await waitForBackendRestart();
+    await page.reload();
+    await page.waitForLoadState("networkidle");
+    await expect(page.locator(field)).toHaveValue(original);
 }
 
 module.exports = {

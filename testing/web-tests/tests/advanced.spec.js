@@ -72,6 +72,7 @@ test.describe("playback", () => {
             field: "#cfg-fps-limit",
             saveBtn: "#btn-save-display",
             value: 45,
+            toastText: "Display settings saved",
             restartsBackend: true,
         });
     });

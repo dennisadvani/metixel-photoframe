@@ -18,12 +18,20 @@ test's precondition is set by the previous one:
     4. connect→welcome — connect to the test WiFi → controller enters
                          CLIENT_CONNECTED (drives the "Connected via WiFi" +
                          first-run welcome message)
-    5. forget          — drop the test network, restoring prior state
+    5. forget          — drop ONLY the test network (the profile this suite
+                         created); the user's other saved connections are
+                         never deleted — their autoconnect is merely
+                         suppressed for the run and restored in teardown
     6. AP exhausted    — with no network again, the AP comes up and then
                          expires after its max duration (drives the "WiFi
                          Offline" warning)
 
 A single module-scoped controller is shared so state carries across tests.
+The module-scoped ``wifi_preconditions`` fixture establishes the
+"no WiFi connected" precondition (disconnect + forget the test network +
+temporarily suppress autoconnect on the user's other saved networks) and
+RESTORES the captured autoconnect values in its finalizer, so a real frame
+is left with its saved networks intact whether the run passes or fails.
 """
 
 from __future__ import annotations
@@ -32,6 +40,7 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -76,36 +85,111 @@ def _wait_for_ap(timeout: int = _AP_WAIT) -> bool:
     return False
 
 
-def _ensure_no_wifi_connected() -> None:
-    """Disconnect any active WiFi and forget all saved WiFi connections.
+def _list_wifi_connections() -> list[str]:
+    """Names of every saved Wi-Fi connection (nmcli ``NAME`` field).
 
-    Establishes the "no network" precondition the message tests need.  A
-    previous run (or a real frame) may have left WiFi connected or saved —
-    the no-network → AP test must start from a clean slate.
+    ``nmcli -t`` escapes a colon inside a value as ``\\:``, so a plain
+    ``split(":")`` shatters names like ``Home:Net``.  The TYPE field is
+    always last, so split there and unescape the name.
+    """
+    result = _run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+    names: list[str] = []
+    for line in result.stdout.strip().splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[-1] == "wifi":
+            name = ":".join(parts[:-1]).replace("\\:", ":")
+            if name:
+                names.append(name)
+    return names
+
+
+def _get_autoconnect(name: str) -> str | None:
+    """The current ``connection.autoconnect`` value ("yes"/"no"), or None."""
+    result = _run(["nmcli", "-t", "-f", "connection.autoconnect", "connection", "show", name])
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def _set_autoconnect(name: str, value: str) -> None:
+    _run(["sudo", "nmcli", "connection", "modify", name, "connection.autoconnect", value])
+
+
+def _ensure_no_wifi_connected(test_ssid: str) -> dict[str, str]:
+    """Disconnect WiFi and make sure nothing auto-reconnects.
+
+    Establishes the "no network" precondition the message tests need, on a
+    REAL frame without destroying user state:
+
+    * Every saved Wi-Fi connection's ``connection.autoconnect`` is captured
+      and (except for the test network's own profile) set to ``no`` so
+      NetworkManager cannot silently reconnect after the disconnect.  The
+      captured values are returned and MUST be restored by the caller —
+      the module-scoped :func:`wifi_preconditions` fixture does that in its
+      finalizer, even when a test fails.
+    * Only the TEST network's saved profile is deleted (it is the profile
+      this suite created via ``connect_to_network``).  The user's other
+      saved connections are NEVER deleted — an earlier version of this
+      helper forgot every wifi connection on the device, which on a real
+      frame destroyed the owner's saved networks.
 
     The disconnect isn't instantaneous: NetworkManager may take a moment
     to fully drop the link after ``nmcli disconnect``.  Instead of a fixed
     sleep, poll ``is_wifi_connected()`` until it reports down so the first
     controller tick sees a genuinely disconnected state.
+
+    Returns:
+        ``{connection_name: previous_autoconnect}`` for the connections
+        whose autoconnect was suppressed (the test SSID is excluded — its
+        profile is deleted instead).
     """
+    # Suppress autoconnect FIRST, so NM cannot reconnect the instant the
+    # link drops.
+    suppressed: dict[str, str] = {}
+    for name in _list_wifi_connections():
+        current = _get_autoconnect(name)
+        if current is None:
+            continue
+        if name == test_ssid:
+            # This profile belongs to the test and is deleted below.
+            continue
+        suppressed[name] = current
+        if current == "yes":
+            _set_autoconnect(name, "no")
+
     # Disconnect wlan0 (no-op if already disconnected).
     _run(["sudo", "nmcli", "device", "disconnect", "wlan0"])
-    # Forget every saved WiFi connection so the controller has nothing to
-    # auto-connect and falls through to AP immediately.
-    result = _run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
-    for line in result.stdout.strip().splitlines():
-        parts = line.split(":")
-        if len(parts) >= 2 and parts[1] == "wifi":
-            _run(["sudo", "nmcli", "connection", "delete", parts[0]])
+
+    # Forget ONLY the test network's profile, if one exists.
+    if test_ssid:
+        nm.forget_network(test_ssid)
+
     # Wait for the Wi-Fi link to actually drop (bounded wait — don't hang).
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if not nm.is_wifi_connected():
-            return
+            return suppressed
         time.sleep(0.5)
     # Link still up after the bound — proceed anyway; the controller's own
     # first tick will re-evaluate and the subsequent polls will catch up.
     logger.warning("Wi-Fi did not fully disconnect within 15s — continuing")
+    return suppressed
+
+
+@pytest.fixture(scope="module")
+def wifi_preconditions(wifi_creds: dict[str, str]) -> Iterator[dict[str, str]]:
+    """Establish (and later restore) the "no WiFi connected" precondition.
+
+    Module-scoped with a finalizer so the captured autoconnect values are
+    restored even when a test fails or errors — the device must be left
+    with its saved networks exactly as found.
+    """
+    suppressed = _ensure_no_wifi_connected(wifi_creds["ssid"])
+    yield suppressed
+    for name, autoconnect in suppressed.items():
+        _set_autoconnect(name, autoconnect)
+        logger.info("Restored autoconnect=%s for saved connection %r", autoconnect, name)
 
 
 @pytest.fixture(scope="module")
@@ -148,13 +232,18 @@ def test_wifi_scan_finds_test_network(wifi_creds: dict[str, str]) -> None:
     )
 
 
-def test_no_network_triggers_ap(controller: NetworkController) -> None:
-    """With no WiFi connected (and no saved networks), the controller must
-    transition to AP_ACTIVE after the grace period — which drives the
-    "No network connection detected" + PIN welcome message on screen."""
-    # Establish the no-network precondition (a prior run may have left WiFi
-    # connected or saved).
-    _ensure_no_wifi_connected()
+def test_no_network_triggers_ap(
+    controller: NetworkController, wifi_preconditions: dict[str, str]
+) -> None:
+    """With no WiFi connected (and nothing saved able to auto-connect), the
+    controller must transition to AP_ACTIVE after the grace period — which
+    drives the "No network connection detected" + PIN welcome message on
+    screen."""
+    # Establish the no-network precondition via the fixture: it disconnects,
+    # forgets ONLY the test network, and suppresses autoconnect on the
+    # user's other saved networks (restored at module teardown).  The
+    # fixture argument is what runs it — the map is not needed here.
+    del wifi_preconditions
 
     # First tick: CLIENT_CONNECTED → CLIENT_DISCONNECTED (no WiFi, ethernet ignored).
     state, _, _ = controller.tick()
@@ -244,7 +333,9 @@ def test_ap_exhausted_after_max_duration(controller: NetworkController) -> None:
     """After forgetting the network, the AP comes back up; once it stays up
     past its max duration with no connection, the controller must transition
     to AP_EXHAUSTED — which drives the "WiFi Offline" warning message."""
-    # After forget, no saved networks → the controller returns to AP_ACTIVE.
+    # After forget, nothing can auto-connect (the user's other saved
+    # networks have autoconnect suppressed for this run) → the controller
+    # returns to AP_ACTIVE.
     state, _, _ = controller.tick()
     if state != NetworkState.AP_ACTIVE:
         # May need a second tick to leave CLIENT_CONNECTED → DISCONNECTED → AP.

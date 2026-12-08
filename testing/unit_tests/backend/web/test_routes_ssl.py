@@ -5,7 +5,7 @@
 The real Flask app + StateManager from the shared web conftest are used; the
 only things mocked are the two boundaries that cannot run in CI:
 
-* ``SSLManager.apply_host_state`` — real runs need root + nginx + iptables;
+* ``SSLManager.apply_host_state_async`` — real runs need root + nginx + iptables;
 * ``ssl_manager.data_dir`` — certificates are written into a temp tree.
 
 Certificate generation itself is REAL (EC P-256, milliseconds) so the
@@ -130,25 +130,25 @@ class TestEnableDisable:
         assert resp.status_code == 400
         assert no_apply == []
 
-    def test_enable_apply_failure_does_not_break_the_response(
-        self, client, mock_state, monkeypatch: pytest.MonkeyPatch
+    def test_enable_response_not_blocked_by_host_state_apply(
+        self, client, mock_state, no_apply
     ) -> None:
-        # The apply runs AFTER the response (async), so a failing apply can no
-        # longer turn the enable into a 500: it is logged, the config stays
-        # saved, and the status card shows nginx inactive until the next
-        # convergence (update or toggle).
-        monkeypatch.setattr(
-            SSLManager,
-            "apply_host_state",
-            lambda self, **kw: {"ok": False, "output": "nginx missing", "returncode": 1},
-        )
-        resp = client.post("/api/ssl/enable", json={})
+        # Pinned here: the enable response is NOT blocked by the host-state
+        # apply (it is dispatched asynchronously — see ``enable_https``), and
+        # the apply IS dispatched exactly once with the route's arguments.
+        # ``no_apply`` records the async-wrapper calls instead of spawning the
+        # real delayed thread, which would outlive the test and run
+        # ``sudo -n systemd-run`` after it (the thread mechanics themselves
+        # are covered by ``TestAsyncApply`` in ``test_ssl_manager.py``).
+        resp = client.post("/api/ssl/enable", json={"redirect_http_to_https": True})
         assert resp.status_code == 200
         data = json.loads(resp.data)
         assert data["status"] == "ok"
         assert data["applying"] is True
-        # Config is still saved — the retry happens on the next update/toggle.
+        # Config is saved despite the apply having not run yet.
         assert mock_state.config.web["https_enabled"] is True
+        # …and the host-state apply was dispatched with the expected kwargs.
+        assert no_apply == [{"dry_run": False, "offline": False}]
 
     def test_disable(self, client, mock_state, no_apply) -> None:
         mock_state.update_config("web", {"https_enabled": True})
@@ -371,8 +371,20 @@ class TestCaEndpoints:
         assert mock_state.config.sync["immich"]["ssl_ca_cert"] == ""
         assert mock_state.config.sync["google_photos"]["ssl_ca_cert"] == ""
 
-    def test_ca_delete_rejects_invalid_name(self, client) -> None:
+    def test_ca_delete_rejects_invalid_name(self, client, mock_state) -> None:
         # Names outside the accepted charset are refused before the
         # filesystem is touched (the CA dir itself is the only write target).
+        # The route answers 404 for invalid names and missing files alike, so
+        # the guard itself is pinned at unit level: plant a file matching the
+        # invalid name and prove ``remove_ca_cert`` refuses to delete it —
+        # removing the ``_CA_NAME_RE`` check unlinks the planted file here.
         resp = client.delete("/api/ssl/ca/..hidden")
         assert resp.status_code == 404
+
+        ca_dir = sm.ca_dir()
+        ca_dir.mkdir(parents=True, exist_ok=True)
+        victim = ca_dir / "..hidden.pem"
+        victim.write_text("not a cert", encoding="utf-8")
+        manager = SSLManager(mock_state)
+        assert manager.remove_ca_cert("..hidden") is False
+        assert victim.is_file(), "invalid name escaped the guard and hit the filesystem"

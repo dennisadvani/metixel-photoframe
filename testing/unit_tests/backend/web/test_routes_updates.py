@@ -9,13 +9,21 @@ import json
 
 class TestUpdateStatus:
     def test_returns_manager_status(self, client, mock_update_manager):
-        mock_update_manager.get_status.return_value = {"current": "1.0.0", "channel": "stable"}
+        # A distinctive multi-key payload: the route is a pure pass-through,
+        # so the FULL return value (called with no arguments) must be echoed —
+        # a hardcoded default or a dropped key fails the equality check.
+        payload = {
+            "current": "9.9.9",
+            "channel": "beta",
+            "update_available": True,
+            "checking": False,
+            "last_check": None,
+        }
+        mock_update_manager.get_status.return_value = payload
         resp = client.get("/api/updates/status")
         assert resp.status_code == 200
-        data = json.loads(resp.data)
-        assert data["current"] == "1.0.0"
-        assert data["channel"] == "stable"
-        mock_update_manager.get_status.assert_called_once()
+        assert json.loads(resp.data) == payload
+        mock_update_manager.get_status.assert_called_once_with()
 
     def test_status_without_manager_returns_500(self, app):
         app.config["METIXEL_UPDATE_MGR"] = None
@@ -61,12 +69,14 @@ class TestUpdateApply:
 
 class TestUpdateReleases:
     def test_list_releases(self, client, mock_update_manager):
-        mock_update_manager.list_releases.return_value = [{"version": "2.0.0", "prerelease": False}]
+        releases = [{"version": "2.0.0", "prerelease": False, "notes": "rollback target"}]
+        mock_update_manager.list_releases.return_value = releases
         resp = client.get("/api/updates/releases")
         assert resp.status_code == 200
-        data = json.loads(resp.data)
-        assert data["status"] == "ok"
-        assert data["releases"][0]["version"] == "2.0.0"
+        # The manager is called with no arguments and its full return value
+        # is wrapped verbatim under "releases".
+        mock_update_manager.list_releases.assert_called_once_with()
+        assert json.loads(resp.data) == {"status": "ok", "releases": releases}
 
 
 class TestUpdateRollback:

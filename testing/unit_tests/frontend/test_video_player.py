@@ -42,31 +42,32 @@ class TestVlcVideoPlayer:
         assert not player.is_finished
         assert player.duration == 0.0
 
-    def test_stop_when_not_playing(self):
-        """Calling stop() when nothing is playing should not raise."""
+    def test_stop_marks_finished_and_releases_rc_port(self):
+        """stop() must set the finished flag and release the RC port.
+
+        Asserting only ``not is_playing`` would pass even if stop() were a
+        no-op — a fresh player already reports False (``_rc_port == 0``).
+        The observable effects of stop() are ``_finished = True`` and the
+        RC-port reset done by ``_teardown()``.
+        """
         player = VlcVideoPlayer()
+        player._rc_port = 12345  # as if play() had allocated one
         player.stop()
+        assert player.is_finished
         assert not player.is_playing
+        assert player._rc_port == 0
 
-    def test_poll_with_no_player(self):
-        """poll() should return None when no VLC player was started."""
-        player = VlcVideoPlayer()
-        assert player.poll() is None
-
-    def test_is_available_returns_bool(self):
-        """is_available() should return True or False without raising."""
-        result = VlcVideoPlayer.is_available()
-        assert isinstance(result, bool)
+    def test_is_available_reflects_which(self):
+        """is_available() must mirror the presence of the vlc binary."""
+        with mock.patch("shutil.which", return_value="/usr/bin/vlc"):
+            assert VlcVideoPlayer.is_available() is True
+        with mock.patch("shutil.which", return_value=None):
+            assert VlcVideoPlayer.is_available() is False
 
     def test_vlc_not_available_without_deps(self):
         """_vlc_available should return False when the vlc binary is missing."""
         with mock.patch("shutil.which", return_value=None):
             assert not VlcVideoPlayer._vlc_available()
-
-    def test_sdl2_not_available_without_deps(self):
-        """_sdl2_available should return False when SDL2 not installed."""
-        with mock.patch("builtins.__import__", side_effect=ImportError):
-            assert not VlcVideoPlayer._sdl2_available()
 
     def test_hw_codecs_initially_empty(self):
         """Fresh player should have empty hw_codecs list."""
@@ -80,11 +81,6 @@ class TestVlcVideoPlayer:
             result = player.play("/tmp/test.mp4", block=False)
             assert result is None
             assert not player.is_playing
-
-    def test_poll_returns_none_when_idle(self):
-        """poll() should return None when no VLC player is active."""
-        player = VlcVideoPlayer()
-        assert player.poll() is None
 
     def test_duration_while_playing(self):
         """duration should report elapsed wall-clock time."""

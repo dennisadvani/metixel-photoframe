@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +24,8 @@ from collections.abc import Iterator
 
 import pytest
 from conftest import parse_json_object
+
+logger = logging.getLogger(__name__)
 
 pytestmark = pytest.mark.functional
 
@@ -85,16 +88,18 @@ def ap_active() -> Iterator[bool]:
       2. ``/api/network/ap-status`` used a bare ``is_connected()``, which counts
          the Ethernet uplink, so it reported ``active: false`` even with the AP
          genuinely up under ``METIXEL_NETWORK_TEST_MODE`` (fixed in the route).
-      3. ``POST /api/network/ap-start`` calls the module-level ``start_ap_mode()``
-         directly, which raises hostapd but bypasses
+      3. ``POST /api/network/ap-start`` used to call the module-level
+         ``start_ap_mode()`` directly, which raised hostapd but bypassed
          ``NetworkController._transition_to(AP_ACTIVE)`` — and the PIN is only
          generated *there*.  A portal with no PIN has nothing to validate, so
          driving the AP through that route could never satisfy these tests.
-
-    So we drive the controller's own state machine instead, which is the only
-    path that both raises the AP *and* generates the PIN.  Under test mode the
-    Ethernet uplink is ignored, so the controller will actually sit in
-    ``AP_ACTIVE`` rather than immediately falling back to ``CLIENT_CONNECTED``.
+         The route now delegates to ``controller.force_ap_active()`` (the bare
+         start remains only as a fallback when no controller exists), so the
+         AP is raised through the controller's own state machine — the only
+         path that both raises the AP *and* generates the PIN, which is what
+         this fixture relies on.  Under test mode the Ethernet uplink is
+         ignored, so the controller will actually sit in ``AP_ACTIVE`` rather
+         than immediately falling back to ``CLIENT_CONNECTED``.
 
     Skips only when the controller cannot reach ``AP_ACTIVE`` at all (e.g. no
     wlan0) — a genuine "cannot test on this device" condition.
@@ -116,6 +121,48 @@ def ap_active() -> Iterator[bool]:
         # Best-effort: leave the device as we found it.
         with contextlib.suppress(Exception):
             _api_post("/api/network/ap-stop", {})
+
+
+@pytest.fixture
+def clear_pin_lockout() -> Iterator[None]:
+    """Clear the PIN lockout after the test, so a failed run leaves no portal locked.
+
+    The lockout lives only in the controller's memory (``_pin_locked_until``)
+    and is cleared when the controller (re-)enters ``AP_ACTIVE`` — which also
+    generates a fresh PIN.  So: stop the AP, start it again through the
+    controller, and poll until a wrong-PIN response no longer reports the
+    lockout.  The stop/start cycle is needed because the controller only
+    leaves ``AP_ACTIVE`` once its monitor thread notices hostapd is down
+    (~5s tick); re-entering ``AP_ACTIVE`` without that transition would not
+    clear anything.  Runs as a fixture finalizer so it also fires when the
+    test itself FAILS midway — a partial run must not leave the portal
+    locked for the full cooldown.  Best-effort: failures are logged, never
+    raised, so cleanup cannot mask the test's own result.
+    """
+    yield
+
+    deadline = time.monotonic() + 60
+    with contextlib.suppress(Exception):
+        _api_post("/api/network/ap-stop", {})
+    while time.monotonic() < deadline:
+        with contextlib.suppress(Exception):
+            _api_post("/api/network/ap-start", {})
+        try:
+            status, body = _api_post("/api/network/validate-pin", {"pin": "0000"})
+        except Exception:
+            time.sleep(5)
+            continue
+        message = str(body.get("message", "")).lower()
+        if status != 403 or "too many attempts" not in message:
+            # Not locked any more (or the probe PIN happened to be correct,
+            # or the controller holds no PIN at all) — lockout is cleared.
+            return
+        time.sleep(5)
+    logger.warning(
+        "PIN lockout cleanup: still locked after 60s of ap-stop/ap-start "
+        "cycles — the portal may reject the real PIN until the cooldown "
+        "expires or the backend restarts"
+    )
 
 
 def test_pin_requires_4_digits(ap_active: bool) -> None:
