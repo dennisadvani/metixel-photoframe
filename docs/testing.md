@@ -91,16 +91,20 @@ The Playwright suite runs from the workstation against a live frame (see
 Workstation-driven tests against a physical Pi that **netboots** (TFTP boot
 files + NFS root from the NAS), so image and upgrade paths are tested without
 ever flashing an SD card.  Each scenario swaps the NFS rootfs tree
-server-side (extract pi-gen image → ZFS snapshot → root rsync → reboot).  All
-rig details and credentials live in `testing/pi/.env` (gitignored); see
-`testing/pi/README.md` for setup, prerequisites, and troubleshooting.  Gated
-behind the `pi` pytest marker; never runs in CI.
+server-side (extract pi-gen image → ZFS snapshot → root rsync → **hard
+power-cycle the Pi via a Tasmota smart plug**, falling back to `sudo reboot`
+when no plug is configured).  All rig details and credentials live in
+`testing/pi/.env` (gitignored); see `testing/pi/README.md` for setup,
+prerequisites, and troubleshooting, and `testing/pi/RIG-SETUP.md` for building
+the rig itself (DHCP/TFTP/NFS contract, generic — no specific OS or vendor
+assumptions).  Gated behind the `pi` pytest marker; never runs in CI.
 
 | Module | Verifies |
 |---|---|
 | `test_new_image.py` | Newest pi-gen image boots NFS-rooted; services, health API, frontend, and display all healthy (cage not crash-looping — the Dec-2026 Mesa/pi3d EGL regression signature); live release matches the image's version tag |
 | `test_ota_upgrade.py` | Older image boots (backend + health API suffice — older images may carry the EGL frontend defect), then the real OTA path (`POST /api/updates/apply` → `scripts/update.sh`) lands a newer release: version advanced, stack fully healthy, no rollback, no reported error |
 | `test_bootstrap_install.py` | Vanilla Trixie Lite image boots **bare**, then the documented one-line installer (`bootstrap.sh`, INSTALLATION.md Path B) produces a healthy Blue/Green install (`releases/<ver>`, `live` symlink, `data/`, units enabled) |
+| `test_power_control.py` | Read-only preflight: the Tasmota smart plug that switches the Pi's mains is reachable and presents the expected MAC (the safety gate against cutting the wrong device after a DHCP change). Never toggles the relay |
 
 Each module also collects **report-only image-health findings** (failed
 units, `network-online.target` stalls from an unconfigured `wlan0`, the

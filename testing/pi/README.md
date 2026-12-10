@@ -6,16 +6,21 @@ paths on a physical Pi that netboots over the LAN — no SD-card flashing, ever.
 ## How the rig works
 
 ```
-workstation (pytest, SSH)
+workstation (pytest, SSH + HTTP)
    ├── Pi 5  192.0.2.122   netboot: EEPROM BOOT_ORDER → DHCP opt 66 →
    │                        NAS TFTP (boot files) → NFS v3 root (rootfs tree)
+   │                        ▲ mains power controlled by ↓
+   ├── Tasmota smart plug   HTTP control of the Pi's relay (often a different
+   │                        subnet than the workstation — see Power control)
    └── NAS  192.0.2.60     TFTP + NFS export of the rootfs tree (ZFS-backed)
 ```
 
 Each scenario **swaps the NFS rootfs tree server-side**: extract the rootfs
 partition from a pi-gen image → ZFS-snapshot the export (rollback safety) →
-root rsync the tree → apply the minimal rig prep → reboot the Pi.  The TFTP
-boot files never change between scenarios.  The Pi's SD card is irrelevant
+root rsync the tree → apply the minimal rig prep → **hard power-cycle the Pi
+through the smart plug** (or `sudo reboot` over SSH if no plug is configured).
+The TFTP boot files are re-synced from each image's boot partition so the
+kernel always matches the rootfs module tree.  The Pi's SD card is irrelevant
 (the suite never touches it; a bare SD is only an SD-fallback safety net).
 
 ## Scenarios
@@ -30,19 +35,54 @@ Each module also runs **report-only image-health checks** (failed units,
 network-online stalls, the userconfig wizard, dual network managers, cage
 restarts) surfaced as pytest warnings — findings never fail a run.
 
+`test_power_control.py` is a **read-only preflight**: it confirms the smart
+plug is reachable and presents the expected MAC, and that the relay state is
+legible.  It never toggles the relay (that would reboot the Pi mid-suite) and
+runs even while the Pi is off, so it catches a drifted DHCP lease before a long
+scenario does.
+
+## Power control (Tasmota smart plug)
+
+The Pi's mains power is switched by a **Tasmota** smart plug, so every scenario
+refresh is a *true power cut* — the closest thing to a fresh boot from a swapped
+image, and the only refresh that still works when SSH is already dead (a kernel
+panic-looping before the network ever comes up).  When `TASMOTA_HOST` is unset
+the suite silently falls back to `sudo reboot` over SSH.
+
+**Why a fixed address, not discovery.**  The plug is DHCP and may change IP, but
+mDNS/`.local` and broadcast discovery **cannot** be used to find it whenever the
+workstation and the plug are on different subnets (the router won't forward
+them, and the LAN DNS doesn't carry the lease).  So:
+
+1. Read the plug's MAC once (Tasmota UI → Information, or
+   `curl 'http://<ip>/cm?cmnd=Status 0'` → `StatusNET.Mac`).
+2. Pin a **DHCP reservation** (or static IP) bound to that MAC on the plug's
+   network, and set `TASMOTA_HOST` to that stable address.
+3. Set `TASMOTA_MAC` to the same MAC.  Before **every** power action the suite
+   reads `Status 0` and **refuses to cut power unless the device presents that
+   MAC** — so a reassigned IP can never make it switch off the wrong device.
+
+The plug is driven over its HTTP console API (`GET /cm?cmnd=<urlencoded>`,
+Tasmota 10.x); `Power OFF` → wait `TASMOTA_OFF_WAIT` → `Power ON` is one cycle.
+
 ## Prerequisites
 
-1. **A netbooting Pi rig** — see the internal `metixel-pi-gen` repo's
-   `docs/netboot-test-rig.md` for the full architecture (EEPROM boot order,
-   DHCP options, TFTP layout, NFS export).  Summary: `BOOT_ORDER=0xf12`,
-   DHCP option 66 → NAS, TFTP dir named after the last 8 hex digits of the
-   board serial, **no initramfs files** in the TFTP dir (the RPi initramfs has
-   no NFS support and panics), NFS v3 export of an unpacked rootfs tree.
+1. **A netbooting Pi rig** — building one from scratch (DHCP option 66, TFTP
+   serial directory, NFS export requirements, EEPROM boot order, images) is
+   documented generically in **[RIG-SETUP.md](RIG-SETUP.md)** — no specific
+   router OS, DHCP server, or NAS product assumed.  Summary: `BOOT_ORDER=0xf12`,
+   DHCP option 66 → your file server (option 67 left blank), TFTP dir named
+   after the last 8 hex digits of the board serial, **no initramfs files** in
+   the TFTP dir (the RPi initramfs has no NFS support and panics), NFS v3
+   export of an unpacked rootfs tree.
 2. **Workstation sudo** — image extraction loop-mounts and the root rsync need
    it.  Run `sudo -v` before a session (the suite skips with a clear message
    without it).
-3. **The Pi powered on and reachable** at session start (the suite needs a
-   live device to issue the first reboot).
+3. **The Pi powered on and reachable** at session start (the `pi` fixture probes
+   it).  With the smart plug configured you can power it on first via the
+   Tasmota UI or `curl 'http://<plug>/cm?cmnd=Power ON'`; from then on the suite
+   uses the plug for every refresh reboot, so the Pi never needs manual
+   attention again.
 4. **Images**: pi-gen outputs in `PIGEN_DEPLOY_DIR`, plus a vanilla Trixie
    Lite image for scenario C.
 5. **Internet on the Pi** for scenarios B and C — OTA and bootstrap clone from
@@ -98,12 +138,22 @@ repo (no commits), or anything outside the NAS export dataset.
 - **Device came up on SD (`ext4` root, not NFS)** — the TFTP/NFS path failed;
   check the NAS services and that no initramfs files were added to the TFTP
   dir.
-- **Rollback after a bad tree swap** — on the NAS:
-  `zfs list -t snapshot -o name,creation ZFSVolume/metixel/rootfs` then
-  `zfs rollback <dataset>@pre-suite-<epoch>` (the suite keeps the newest
+- **Rollback after a bad tree swap** — on the file server, list the export's
+  snapshots (`zfs list -t snapshot` if it lives on a snapshot-capable
+  filesystem; see `NAS_ZFS_DATASET` in `.env`), then roll the dataset back to
+  the newest `pre-suite-<epoch>` snapshot (the suite keeps the newest
   `SNAPSHOTS_TO_KEEP` snapshots).
 - **OTA skipped: "nothing newer on channel"** — pin `OTA_TARGET_VERSION` in
   `.env` (tag, branch, or SHA).
 - **First SSH after a swap prompts about a changed host key** — it shouldn't
   (the suite keeps a dedicated `known_hosts` and wipes it per swap); if you
   see it manually, `ssh-keygen -R <PI_HOST>`.
+- **Power cycle didn't reboot the Pi / scenario hung waiting for boot** — the
+  plug may not actually be on the Pi's supply.  Run the read-only preflight
+  `.venv/bin/python -m pytest testing/pi/test_power_control.py -v` (checks
+  reachability + MAC), and confirm the relay really cuts Pi power.  A MAC
+  mismatch (`TASMOTA_MAC` ≠ the plug's `Status 0` MAC) makes the suite refuse
+  to cut power by design.
+- **Plug IP changed (DHCP)** — re-pin a DHCP reservation for `TASMOTA_MAC` and
+  update `TASMOTA_HOST`; discovery can't cross the subnet boundary (see Power
+  control).

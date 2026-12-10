@@ -28,6 +28,7 @@ import struct
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -112,6 +113,12 @@ class RigEnv:
     bootstrap_timeout: int = 4200
     apply_rig_fixes: bool = True
     known_hosts: str = ""
+    # Tasmota smart plug controlling the Pi's mains power.  The plug is DHCP
+    # and may change IP; ``tasmota_mac`` is the stable anchor used to verify
+    # we are talking to the right device before ever cutting power.
+    tasmota_host: str = ""
+    tasmota_mac: str = ""
+    tasmota_off_wait: int = 5
 
     @classmethod
     def from_mapping(cls, raw: dict[str, str]) -> RigEnv:
@@ -157,6 +164,9 @@ class RigEnv:
             bootstrap_timeout=i("BOOTSTRAP_TIMEOUT", 4200),
             apply_rig_fixes=b("RIG_APPLY_FIXES", True),
             known_hosts=s("RIG_KNOWN_HOSTS"),
+            tasmota_host=s("TASMOTA_HOST"),
+            tasmota_mac=s("TASMOTA_MAC"),
+            tasmota_off_wait=i("TASMOTA_OFF_WAIT", 5),
         )
 
 
@@ -797,6 +807,125 @@ def prepare_image(
 
 
 # ---------------------------------------------------------------------------
+# Tasmota smart plug — Pi mains-power control
+# ---------------------------------------------------------------------------
+# The rig Pi is powered through a Tasmota smart plug, which lets the suite do a
+# TRUE power cut: the closest thing to a fresh boot from a swapped image, and
+# the only refresh that still works when SSH is already dead (e.g. a kernel
+# panic-looping before it ever brings the network up).  The plug is DHCP and
+# may change IP, so:
+#   * ``tasmota_mac`` is the stable anchor.  Every power action first verifies
+#     the device at ``tasmota_host`` actually presents that MAC, so a drifted or
+#     reassigned IP can never make us cut the wrong device's power.
+#   * mDNS/hostname discovery is deliberately NOT used: the plug sits on a
+#     different subnet than the workstation, so broadcast/.local discovery
+#     cannot reach it and the LAN DNS does not carry the lease.  Pin a DHCP
+#     reservation (or static IP) for the MAC and point ``TASMOTA_HOST`` at it.
+
+_TASMOTA_TIMEOUT = 10
+
+
+def _find_key(obj: object, key: str) -> object:
+    """Depth-first search of nested JSON for the first occurrence of ``key``."""
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for value in obj.values():
+            found = _find_key(value, key)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _find_key(value, key)
+            if found is not None:
+                return found
+    return None
+
+
+def tasmota_command(env: RigEnv, cmd: str, *, timeout: int = _TASMOTA_TIMEOUT) -> dict[str, Any]:
+    """Send a Tasmota console command over HTTP; return the parsed JSON reply.
+
+    Uses the firmware's ``/cm?cmnd=<urlencoded>`` interface (Tasmota 10.x).
+    Raises ``RigError`` when the plug is unreachable or answers non-JSON.
+    """
+    host = env.tasmota_host
+    if not host:
+        raise RigError("TASMOTA_HOST is not set — cannot control the Pi's power")
+    url = f"http://{host}/cm?cmnd=" + urllib.parse.quote(cmd)
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            body = resp.read().decode(errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RigError(f"Tasmota plug unreachable at {host}: {exc}") from exc
+    try:
+        result: dict[str, Any] = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise RigError(f"Tasmota plug at {host} returned non-JSON: {body[:200]!r}") from exc
+    return result
+
+
+def verify_plug(env: RigEnv) -> dict[str, Any]:
+    """Confirm the device at ``tasmota_host`` is the expected plug (by MAC).
+
+    Returns the live identity (mac, hostname, ip, friendly_name, power).  When
+    ``tasmota_mac`` is set it is the safety gate: a mismatch raises ``RigError``
+    so a power cut can never land on the wrong device after a DHCP change.
+    """
+    reply = tasmota_command(env, "Status 0")
+    status = reply.get("Status") if isinstance(reply, dict) else None
+    status = status if isinstance(status, dict) else {}
+    identity = {
+        "mac": _find_key(reply, "Mac"),
+        "hostname": _find_key(reply, "Hostname"),
+        "ip": _find_key(reply, "IPAddress"),
+        "friendly_name": status.get("FriendlyName") or status.get("DeviceName"),
+        "power": status.get("Power"),
+    }
+    expected = (env.tasmota_mac or "").strip().upper()
+    if expected:
+        actual = str(identity["mac"] or "").strip().upper()
+        if actual != expected:
+            raise RigError(
+                f"Tasmota plug at {env.tasmota_host} presents MAC {actual or '?'}, "
+                f"expected {expected} — refusing to control power (wrong device?)"
+            )
+    return identity
+
+
+def _reboot_device(pi: SshTarget, env: RigEnv, known_hosts: Path) -> str:
+    """Reboot the Pi via the configured method; return the method name.
+
+    With ``TASMOTA_HOST`` set the plug performs a hard OFF->ON power cut
+    (identity-verified first); otherwise it falls back to ``sudo reboot`` over
+    SSH.  Both paths forget the SSH host key afterwards, because a power cut
+    re-reads the (possibly freshly rsynced) tree and its host keys may differ.
+    """
+    if env.tasmota_host:
+        verify_plug(env)
+        tasmota_command(env, "Power OFF")
+        time.sleep(env.tasmota_off_wait)
+        tasmota_command(env, "Power ON")
+        forget_host_key(known_hosts)
+        return "tasmota-plug"
+    pi.run("sudo -n reboot", timeout=20)  # best effort; device may already be dying
+    forget_host_key(known_hosts)
+    return "ssh"
+
+
+def power_cycle_pi(pi: SshTarget, env: RigEnv, *, known_hosts: Path) -> dict[str, Any]:
+    """Hard power-cycle the Pi through the smart plug and wait for it to boot.
+
+    The clean-refresh primitive: a true mains power cut, identity-verified,
+    followed by the standard NFS-boot wait.  Use when SSH is unusable or a
+    deterministic fresh boot is required.
+    """
+    if not env.tasmota_host:
+        raise RigError("TASMOTA_HOST is not set — cannot power-cycle the Pi")
+    _reboot_device(pi, env, known_hosts)
+    return wait_for_boot(pi, env)
+
+
+# ---------------------------------------------------------------------------
 # Boot + stack verification
 # ---------------------------------------------------------------------------
 
@@ -828,24 +957,24 @@ def wait_for_boot(pi: SshTarget, env: RigEnv, *, expect_nfs: bool = True) -> dic
 def boot_new_tree(pi: SshTarget, env: RigEnv, *, known_hosts: Path) -> dict[str, Any]:
     """Reboot the device so it picks up the freshly swapped tree, and wait.
 
-    Tolerates the device being unreachable when the reboot is issued (rsync
-    may have killed SSH, or it may be mid panic-loop retrying NFS — either way
-    the next successful boot lands on the complete tree).  Verifies via
-    ``/proc/uptime`` that a *fresh* boot actually happened; forces one more
-    reboot if the old boot instance merely survived the swap.
+    The reboot method is the Tasmota smart plug (hard power cut) when
+    ``TASMOTA_HOST`` is configured, else ``sudo reboot`` over SSH.  Tolerates
+    the device being unreachable when the reboot is issued (rsync may have
+    killed SSH, or it may be mid panic-loop retrying NFS — either way the next
+    successful boot lands on the complete tree).  Verifies via ``/proc/uptime``
+    that a *fresh* boot actually happened; forces one more reboot if the old
+    boot instance merely survived the swap.
     """
     pre = pi.run("cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0", timeout=15)
     pre_uptime = float(pre.out.strip() or 0) if pre.ok and pre.out.strip() else 0.0
-    pi.run("sudo -n reboot", timeout=20)  # best effort; device may already be dying
-    forget_host_key(known_hosts)
+    _reboot_device(pi, env, known_hosts)
     info = wait_for_boot(pi, env)
     post = pi.run("cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 999999", timeout=15)
     post_uptime = float(post.out.strip() or 999999) if post.ok else 999999.0
     if pre_uptime > 0 and post_uptime >= pre_uptime:
-        # Same boot instance survived — the swap never got a reboot. Force one.
-        pi.run("sudo -n reboot", timeout=20)
+        # Same boot instance survived — the reboot never took. Force one more.
+        _reboot_device(pi, env, known_hosts)
         time.sleep(10)
-        forget_host_key(known_hosts)
         info = wait_for_boot(pi, env)
         info["forced_second_reboot"] = True
     return info
