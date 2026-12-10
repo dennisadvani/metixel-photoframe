@@ -112,6 +112,13 @@ units, `network-online.target` stalls from an unconfigured `wlan0`, the
 surfaces them as pytest warnings — they inform image quality without failing
 a run.  With `RIG_APPLY_FIXES=0` the trees are tested exactly as built.
 
+Every scenario additionally ends with a **journal error gate**: the run fails
+if the boot journal holds error-level output from the Metixel units
+(`[ERROR]`/`[CRITICAL]`/`[FATAL]` records, uncaught Python tracebacks) or
+kernel errors (`journalctl -k -p err`).  Known-harmless signatures are
+dropped via a justified allowlist in `rig.py`; scenario B scans only the
+post-OTA era so the old image's legitimate crash-loop noise cannot trip it.
+
 ## Release workflow
 
 ```

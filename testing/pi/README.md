@@ -35,6 +35,19 @@ Each module also runs **report-only image-health checks** (failed units,
 network-online stalls, the userconfig wizard, dual network managers, cage
 restarts) surfaced as pytest warnings — findings never fail a run.
 
+Every scenario additionally ends with a **journal error gate**
+(`test_no_journal_errors`; scenario B: `test_ota_journal_clean`): the run
+fails if the boot journal holds error-level output from the Metixel units
+(`[ERROR]`/`[CRITICAL]`/`[FATAL]` log records, uncaught Python tracebacks,
+traceback exception lines) or kernel errors (`journalctl -k -p err`).  A
+priority filter is not used for the app scope on purpose — Python logging
+lands in journald at info priority, so `-p err` would miss every
+application error.  Known-harmless signatures are dropped through a
+justified allowlist in `rig.py` (`_JOURNAL_ERROR_ALLOWLIST`); additions
+must carry a reason, not just silence noise.  Scenario B scans only the
+post-OTA era (from the backend's post-swap restart timestamp), so the old
+image's legitimate crash-loop noise cannot trip the gate.
+
 `test_power_control.py` is a **read-only preflight**: it confirms the smart
 plug is reachable and presents the expected MAC, and that the relay state is
 legible.  It never toggles the relay (that would reboot the Pi mid-suite) and

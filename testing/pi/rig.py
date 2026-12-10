@@ -24,6 +24,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import struct
 import subprocess
 import time
@@ -1113,6 +1114,98 @@ def collect_findings(pi: SshTarget) -> list[str]:
     if restarts > 0:
         findings.append(f"metixel-cage has restarted {restarts} time(s) since boot")
     return findings
+
+
+# ---------------------------------------------------------------------------
+# Journal error gate
+# ---------------------------------------------------------------------------
+
+#: Regex matching error-level output in the Metixel units' journals: the
+#: app's log-format level markers, uncaught Python tracebacks, and the
+#: exception line that ends a traceback.  Exception lines are matched as
+#: "line starts with a class name ending in Error/Exception" — application
+#: log lines start with a timestamp digit, so the anchored alternative can
+#: only hit raw traceback output.
+_JOURNAL_APP_ERROR_RE = (
+    r"\[ERROR\]|\[CRITICAL\]|\[FATAL\]"
+    r"|Traceback \(most recent call last\)"
+    r"|^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):"
+)
+
+#: Known-harmless journal error signatures the gate drops.  Each entry is a
+#: regex matched against the full line; the comment records why the match is
+#: safe to ignore.  Calibrated against the physical rig — additions must
+#: carry a justification, not just silence noise.
+_JOURNAL_ERROR_ALLOWLIST: tuple[tuple[str, str], ...] = (
+    # brcmfmac (Pi 5 Broadcom Wi-Fi) emits this while tearing down AP mode —
+    # observed during the controller's stale-AP cleanup after an unclean
+    # power-cycle, while the AP itself started and ran fine (hostapd up for
+    # its full 10-minute window).  Driver-internal teardown noise, not a
+    # kernel health error; a genuine AP failure surfaces at app level (the
+    # backend logs "AP start failed") and is still gated there.
+    (r"brcmf_cfg80211_stop_ap: setting AP mode failed", "brcmfmac AP teardown noise (Pi 5)"),
+)
+
+
+def _journal_allowlisted(line: str) -> bool:
+    """Whether *line* matches a known-harmless allowlist entry."""
+    return any(re.search(pattern, line) for pattern, _reason in _JOURNAL_ERROR_ALLOWLIST)
+
+
+def scan_journal_errors(pi: SshTarget, *, since: str = "") -> dict[str, list[str]]:
+    """Scan the journal for app and OS errors — the suite's error gate.
+
+    Two scopes, both restricted to the current boot (``-b``):
+
+    * **App** — the four Metixel units: error-level log records
+      (``[ERROR]``/``[CRITICAL]``/``[FATAL]``), uncaught Python tracebacks,
+      and traceback exception lines.  A priority filter is deliberately NOT
+      used here: Python logging writes to stderr, which journald stores at
+      info priority, so ``-p err`` would miss every application error.
+    * **OS** — kernel messages at err priority and above (the kernel sets
+      proper journal priorities, so ``-p err`` is exact there).
+
+    Lines matching :data:`_JOURNAL_ERROR_ALLOWLIST` are dropped before the
+    gate counts them.
+
+    ``since`` restricts the scan to a time window (a systemd timestamp, e.g.
+    a unit's ``ExecMainStartTimestamp``).  Scenario B uses it to gate only
+    the post-OTA era: the OLD image's journal legitimately contains
+    crash-loop noise (the EGL defect this suite exists to catch) and must
+    not fire the gate.
+    """
+    since_arg = f" --since {shlex.quote(since)}" if since else ""
+    units = " ".join(f"-u {unit}.service" for unit in METIXEL_UNITS)
+    app = pi.run(
+        f"journalctl -b{since_arg} --no-pager -o cat {units} 2>/dev/null "
+        f"| grep -E '{_JOURNAL_APP_ERROR_RE}' || true",
+        timeout=60,
+    )
+    kernel = pi.run(
+        f"journalctl -k -b{since_arg} -p err --no-pager -o cat 2>/dev/null || true",
+        timeout=60,
+    )
+    return {
+        "app_errors": [
+            line for line in app.out.splitlines() if line.strip() and not _journal_allowlisted(line)
+        ],
+        "kernel_errors": [
+            line
+            for line in kernel.out.splitlines()
+            if line.strip() and not _journal_allowlisted(line)
+        ],
+    }
+
+
+def journal_gate_problems(pi: SshTarget, *, since: str = "") -> list[str]:
+    """Flat list of gate violations (``app: …`` / ``kernel: …``); empty = clean.
+
+    Assertion helper for the scenario tests — see :func:`scan_journal_errors`.
+    """
+    scan = scan_journal_errors(pi, since=since)
+    return [f"app: {line}" for line in scan["app_errors"]] + [
+        f"kernel: {line}" for line in scan["kernel_errors"]
+    ]
 
 
 # ---------------------------------------------------------------------------

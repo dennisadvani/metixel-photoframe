@@ -24,6 +24,7 @@ from .rig import (
     SshTarget,
     assert_bare,
     boot_new_tree,
+    journal_gate_problems,
     prepare_image,
     run_bootstrap_install,
     verify_stack,
@@ -86,6 +87,13 @@ def test_bootstrap_stack_healthy(scenario: dict[str, Any]) -> None:
     assert not bad_units, f"units not active after bootstrap install: {bad_units}"
     assert report["health"], "health endpoint returned nothing after bootstrap install"
     assert report["frontend_pid"], "frontend process is not running after bootstrap install"
+
+
+def test_no_journal_errors(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """Error gate: the installer reboots the device, so the whole boot journal
+    is post-install — no time window needed."""
+    problems = journal_gate_problems(pi)
+    assert not problems, "journal error gate:\n  " + "\n  ".join(problems)
 
 
 def test_bootstrap_layout(pi: SshTarget, scenario: dict[str, Any]) -> None:

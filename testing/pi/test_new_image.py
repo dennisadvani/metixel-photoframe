@@ -21,6 +21,7 @@ from .rig import (
     SshTarget,
     boot_new_tree,
     collect_findings,
+    journal_gate_problems,
     prepare_image,
     verify_stack,
 )
@@ -97,6 +98,12 @@ def test_display_reaches_slideshow(scenario: dict[str, Any], pi: SshTarget) -> N
         pytest.fail(
             "no evidence in the cage journal that the slideshow reached the display" + detail
         )
+
+
+def test_no_journal_errors(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """Error gate: no error-level app output or kernel errors during this boot."""
+    problems = journal_gate_problems(pi)
+    assert not problems, "journal error gate:\n  " + "\n  ".join(problems)
 
 
 def test_image_health_findings(scenario: dict[str, Any], pi: SshTarget) -> None:

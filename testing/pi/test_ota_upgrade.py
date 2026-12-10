@@ -22,6 +22,7 @@ from .rig import (
     SshTarget,
     boot_new_tree,
     installed_release,
+    journal_gate_problems,
     ota_apply,
     prepare_image,
     resolve_ota_target,
@@ -70,6 +71,18 @@ def scenario(
     ota_apply(rig_env, target)
     final_status = wait_for_update(pi, rig_env, previous=old_version, timeout=rig_env.ota_timeout)
     new_report = verify_stack(pi, timeout=rig_env.service_timeout)
+    # The error gate scans only the post-OTA era: the OLD image's journal
+    # legitimately contains crash-loop noise (the EGL defect), and the boot
+    # journal is cumulative across both eras.  The backend's main-process
+    # start timestamp marks the swap — update.sh restarts it as part of the
+    # Blue/Green hand-off.
+    era_res = pi.run(
+        "systemctl show metixel-backend.service -p ExecMainStartTimestamp --value "
+        "2>/dev/null || true",
+        timeout=15,
+    )
+    era = era_res.out.strip()
+    new_era_since = "" if era in ("", "[not set]") else era
     return {
         "prepared": prepared,
         "old_version": old_version,
@@ -78,6 +91,7 @@ def scenario(
         "final_status": final_status,
         "new_report": new_report,
         "new_release": installed_release(pi),
+        "new_era_since": new_era_since,
     }
 
 
@@ -111,3 +125,11 @@ def test_ota_version_advanced(scenario: dict[str, Any]) -> None:
     old = scenario["old_version"]
     assert final, "installed_version missing from the final update status"
     assert final != old, f"installed_version did not change ({old!r} → {final!r})"
+
+
+def test_ota_journal_clean(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """Error gate, post-OTA era only: the OLD image's journal legitimately
+    contains crash-loop noise (the EGL defect), so the scan starts at the
+    backend's post-swap restart timestamp."""
+    problems = journal_gate_problems(pi, since=scenario["new_era_since"])
+    assert not problems, "journal error gate (post-OTA):\n  " + "\n  ".join(problems)
