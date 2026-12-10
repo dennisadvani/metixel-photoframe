@@ -97,4 +97,5 @@ pythonpath = ["src"]
 addopts = "-v --cov=metixel --cov-report=term-missing"
 markers = [
     "functional: on-Pi hardware tests (Wi-Fi/AP/sudo) in testing/functional/ — run separately, not in CI",
+    "pi: netboot-rig image/OTA/bootstrap tests in testing/pi/ — workstation-driven, needs rig .env + sudo",
 ]

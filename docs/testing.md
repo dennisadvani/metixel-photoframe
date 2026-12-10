@@ -22,6 +22,7 @@ planned/implemented functional tests.  The goal is to catch breakage at the
 |---|---|---|---|
 | **Unit tests** | `testing/unit_tests/` | CI, every PR | Logic regressions |
 | **Functional (on-Pi)** | `testing/functional/` | On a real Pi, before release | Hardware/network/integration issues |
+| **Netboot rig (image/upgrade)** | `testing/pi/` | Workstation → netbooted Pi + NAS | Image boot, OTA, and bootstrap-install regressions |
 | **E2E (Playwright)** | `testing/web-tests/` | Workstation → live frame | Web UI regressions |
 | **OTA health-check + rollback** | `scripts/update.sh` | On every upgrade | Release doesn't boot → auto-rollback |
 
@@ -84,6 +85,28 @@ The Playwright suite runs from the workstation against a live frame (see
 | `security.spec.js` | Web-password login gate + device-password validation |
 | `samba.spec.js` | Device password + SMB share reachable (Windows host only) |
 | `destructive.spec.js` | Opt-in: restart-services button — arms a `waitForResponse` on the restart POST, then proves the service bounced via a down→up `/api/health` transition (`npm run test:destructive`) |
+
+## Netboot rig suites (`testing/pi/`)
+
+Workstation-driven tests against a physical Pi that **netboots** (TFTP boot
+files + NFS root from the NAS), so image and upgrade paths are tested without
+ever flashing an SD card.  Each scenario swaps the NFS rootfs tree
+server-side (extract pi-gen image → ZFS snapshot → root rsync → reboot).  All
+rig details and credentials live in `testing/pi/.env` (gitignored); see
+`testing/pi/README.md` for setup, prerequisites, and troubleshooting.  Gated
+behind the `pi` pytest marker; never runs in CI.
+
+| Module | Verifies |
+|---|---|
+| `test_new_image.py` | Newest pi-gen image boots NFS-rooted; services, health API, frontend, and display all healthy (cage not crash-looping — the Dec-2026 Mesa/pi3d EGL regression signature); live release matches the image's version tag |
+| `test_ota_upgrade.py` | Older image boots (backend + health API suffice — older images may carry the EGL frontend defect), then the real OTA path (`POST /api/updates/apply` → `scripts/update.sh`) lands a newer release: version advanced, stack fully healthy, no rollback, no reported error |
+| `test_bootstrap_install.py` | Vanilla Trixie Lite image boots **bare**, then the documented one-line installer (`bootstrap.sh`, INSTALLATION.md Path B) produces a healthy Blue/Green install (`releases/<ver>`, `live` symlink, `data/`, units enabled) |
+
+Each module also collects **report-only image-health findings** (failed
+units, `network-online.target` stalls from an unconfigured `wlan0`, the
+`userconfig` keyboard wizard, dual network managers, cage restarts) and
+surfaces them as pytest warnings — they inform image quality without failing
+a run.  With `RIG_APPLY_FIXES=0` the trees are tested exactly as built.
 
 ## Release workflow
 
