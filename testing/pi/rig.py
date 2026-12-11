@@ -811,6 +811,23 @@ if [ "$APPLY_FIXES" = "1" ]; then
     printf 'ExecStart=\n'
     printf 'ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --interface=eth0 --timeout=60\n'
   } > "$OV/override.conf"
+  #    - netboot IPv6 half-state: the LAN advertises a ULA (fd00::/7) via RA,
+  #      so eth0 gets an IPv6 source address but NO IPv6 default route.  RFC
+  #      6724 then sorts the archive mirror's AAAA records ABOVE its A records;
+  #      apt burns every attempt on the unreachable IPv6 (ENETUNREACH) and
+  #      aborts the fetch instead of falling through to working IPv4, so a fresh
+  #      bootstrap/OTA dies on an arbitrary package.  Disabling IPv6 on the
+  #      INTERFACES drops the ULA source (IPv4 sorts first) while keeping the
+  #      AF_INET6 family registered — nginx's stock default site still binds
+  #      [::]:80.  (Kernel ipv6.disable=1 removes the family entirely and breaks
+  #      the nginx package install instead — do NOT use it here.)  Netboot-only
+  #      artifact; real devices keep IPv6.
+  mkdir -p "$R/etc/sysctl.d"
+  {
+    printf 'net.ipv6.conf.all.disable_ipv6=1\n'
+    printf 'net.ipv6.conf.default.disable_ipv6=1\n'
+  } > "$R/etc/sysctl.d/99-rig-ipv4.conf"
+  changes="$changes ipv6-interface-off"
   #    - netboot DNS gap: eth0's DHCP lease is owned by systemd-networkd (the
   #      kernel boots with ip=dhcp), while NetworkManager sees eth0 as
   #      "connected (externally)" and regenerates /etc/resolv.conf with NO

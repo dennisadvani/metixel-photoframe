@@ -98,18 +98,21 @@ Take the image's stock `cmdline.txt` and replace the root-device arguments
 directives, keeping the console arguments:
 
 ```
-root=/dev/nfs nfsroot=<file-server-address>:<export-path>,vers=3 rw ip=dhcp rootwait ipv6.disable=1
+root=/dev/nfs nfsroot=<file-server-address>:<export-path>,vers=3 rw ip=dhcp rootwait
 ```
 
-`ipv6.disable=1` is not optional on a LAN that advertises IPv6 without a
-working IPv6 path.  The bootstrap/OTA `apt` install otherwise resolves the
-archive to unreachable `2a00:…` addresses, burns its attempts on them
-("Network is unreachable"), and aborts the install without falling back to
-IPv4 — which fails a fresh bootstrap at an arbitrary package.  With the kernel
-IPv6 stack off, `apt`/`curl` never create an AF_INET6 socket, so they skip the
-AAAA records entirely and fetch over IPv4.  (Nothing else in the rig needs
-IPv6: DHCP, NFS, SSH, TFTP and the DNS helper are all IPv4; the AP tests are
-DHCPv4.)
+Leave IPv6 alone here — do **not** add `ipv6.disable=1`.  On a LAN that
+advertises IPv6 without a working IPv6 path the rig device takes a ULA
+(fd00::/7) address from RA but has no IPv6 default route, so apt sorts the
+archive's AAAA records above its A records, burns its attempts on the
+unreachable IPv6 ("Network is unreachable"), and aborts the install instead of
+falling through to working IPv4.  The suite fixes this at the *interface* level
+(its prep script writes `net.ipv6.conf.{all,default}.disable_ipv6=1` to
+`/etc/sysctl.d/99-rig-ipv4.conf`): that drops the ULA source so apt uses IPv4,
+while the AF_INET6 family stays registered.  The family must stay — nginx's
+stock default site binds `[::]:80`, and kernel-level `ipv6.disable=1` removes
+the family, so `nginx -t` fails ("socket() [::]:80 failed (97: Address family
+not supported)") and the nginx package install aborts.
 
 This file belongs to the rig, not to any image — the suite never overwrites
 it (its boot-file sync copies only kernel/DTB/firmware artifacts).
