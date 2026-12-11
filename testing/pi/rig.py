@@ -274,6 +274,11 @@ class SshTarget:
                 cmd,
                 capture_output=True,
                 text=True,
+                # Remote output is arbitrary bytes: e.g. ``tail -c`` on a log
+                # with pip progress bars can cut a UTF-8 sequence in half.
+                # Replace undecodable bytes instead of crashing the caller.
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
                 input=stdin,
@@ -367,12 +372,20 @@ def _sudo_or_raise(args: list[str], timeout: int = 7200, what: str = "command") 
 # "-lite" that are NOT part of the tag (the device's releases/ dir is named
 # by the bare tag).
 _VERSION_RE = re.compile(r"v\d+\.\d+\.\d+(?:-(?:beta|alpha|rc|pre)\.?\d*)?")
+#: Dev-built images carry no version tag; their release directory — and thus
+#: the installed ``live`` target — is named after the short commit SHA, e.g.
+#: ``image_2026-12-11-0957-metixel-trixie-arm64-dce7d7b-lite.img.xz``.  Bounded
+#: by non-alphanumerics so date/time fragments in the name cannot match.
+_COMMIT_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7}(?![0-9A-Za-z])")
 
 
 def version_from_filename(name: str) -> str | None:
-    """Extract the release tag from a pi-gen deploy filename, if present."""
+    """Extract the release tag — or dev-build commit SHA — from a deploy filename."""
     match = _VERSION_RE.search(name)
-    return match.group(0) if match else None
+    if match:
+        return match.group(0)
+    commit = _COMMIT_RE.search(name)
+    return commit.group(0) if commit else None
 
 
 def resolve_image(env: RigEnv, which: str) -> Path:
@@ -678,9 +691,6 @@ if ! grep -q '^pi:' "$R/etc/passwd" 2>/dev/null; then
   printf '%s\n' "$PUBKEY" > "$R/home/pi/.ssh/authorized_keys"
   chmod 755 "$R/home/pi"; chmod 700 "$R/home/pi/.ssh"; chmod 600 "$R/home/pi/.ssh/authorized_keys"
   chown -R 1000:1000 "$R/home/pi"
-  mkdir -p "$R/etc/sudoers.d"
-  printf 'pi ALL=(ALL) NOPASSWD: ALL\n' > "$R/etc/sudoers.d/99-metixel-rig"
-  chmod 440 "$R/etc/sudoers.d/99-metixel-rig"
   changes="$changes pi-user-created"
 else
   PI_UID=$(awk -F: '/^pi:/{print $3; exit}' "$R/etc/passwd")
@@ -696,6 +706,28 @@ else
   chmod 600 "$R/home/pi/.ssh/authorized_keys"
   chown -R "${PI_UID}:${PI_GID}" "$R/home/pi"
   changes="$changes pi-user-verified(uid=${PI_UID})"
+fi
+
+# 2b) the account must be usable headlessly over SSH however the image shipped
+# it: RasPi OS images carry `pi` locked with a /usr/sbin/nologin shell, and key
+# auth then dies with "This account is currently not available" (a locked
+# password is fine — pubkey auth does not consult it).  bootstrap.sh also
+# launches via `sudo -n`, so the NOPASSWD drop-in must exist in both branches.
+PI_SHELL=$(awk -F: '/^pi:/{print $7; exit}' "$R/etc/passwd" 2>/dev/null)
+case "$PI_SHELL" in
+  /bin/bash|/bin/sh|/usr/bin/bash|/usr/bin/sh) ;;
+  *)
+    awk -F: 'BEGIN{OFS=":"} /^pi:/{$7="/bin/bash"} {print}' "$R/etc/passwd" > "$R/etc/passwd.rig"
+    chmod 644 "$R/etc/passwd.rig"
+    mv "$R/etc/passwd.rig" "$R/etc/passwd"
+    changes="$changes pi-shell-fixed(was=${PI_SHELL:-none})"
+    ;;
+esac
+if [ ! -e "$R/etc/sudoers.d/99-metixel-rig" ]; then
+  mkdir -p "$R/etc/sudoers.d"
+  printf 'pi ALL=(ALL) NOPASSWD: ALL\n' > "$R/etc/sudoers.d/99-metixel-rig"
+  chmod 440 "$R/etc/sudoers.d/99-metixel-rig"
+  changes="$changes sudoers-ensured"
 fi
 
 # 3) repair builder-uid ownership classes on the app data tree (the Dec-2026
@@ -998,6 +1030,29 @@ def wait_for_health(pi: SshTarget, *, timeout: int = 300, port: int = 8080) -> d
     raise RigError(f"health endpoint did not respond within {timeout}s")
 
 
+def wait_for_slideshow_evidence(pi: SshTarget, *, timeout: int = 600) -> int:
+    """Poll the cage journal until the frontend logs slideshow-ready evidence.
+
+    A first boot runs Phase-2 optimisation on the shipped sample media before
+    the playlist fills, so the boot screen can stay up for minutes after the
+    health endpoint already answers — a one-shot grep races it.  Scans the
+    whole boot journal (the rig's journald is volatile).  Returns the number
+    of evidence lines found; 0 means none appeared within *timeout*.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        result = pi.run(
+            "journalctl -u metixel-cage -b --no-pager -o cat 2>/dev/null "
+            "| grep -cE 'slideshow is ready|Boot screen dismissed' || true",
+            timeout=30,
+        )
+        text = result.out.strip()
+        count = int(text) if text.isdigit() else 0
+        if count >= 1 or time.monotonic() >= deadline:
+            return count
+        time.sleep(15)
+
+
 def installed_release(pi: SshTarget) -> str | None:
     """Version directory the ``live`` symlink points at (basename), or None."""
     result = pi.run("readlink /opt/metixel/live 2>/dev/null || true", timeout=15)
@@ -1144,6 +1199,13 @@ _JOURNAL_ERROR_ALLOWLIST: tuple[tuple[str, str], ...] = (
     # kernel health error; a genuine AP failure surfaces at app level (the
     # backend logs "AP start failed") and is still gated there.
     (r"brcmf_cfg80211_stop_ap: setting AP mode failed", "brcmfmac AP teardown noise (Pi 5)"),
+    # One-shot brcmfmac scheduled-scan timeout, observed ~10s into a boot
+    # while NetworkManager ran a background scan, on a boot where eth0 was
+    # fully connected and wlan0 unmanaged (no AP involved, no functional
+    # impact).  Driver-internal scan noise; a genuinely dead Wi-Fi stacks
+    # follow-on messages (firmware crashes, app-level failures) that remain
+    # gated.
+    (r"brcmf_escan_timeout: timer expired", "brcmfmac scan timeout (Pi 5, boot-time, benign)"),
 )
 
 
@@ -1342,7 +1404,15 @@ def run_bootstrap_install(pi: SshTarget, env: RigEnv) -> None:
         if pi.known_hosts is not None:
             scp += ["-o", f"UserKnownHostsFile={pi.known_hosts}"]
         scp += [str(local), f"{pi.destination}:/tmp/bootstrap.sh"]
-        proc = subprocess.run(scp, capture_output=True, text=True, timeout=120, check=False)
+        proc = subprocess.run(
+            scp,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
         if proc.returncode != 0:
             raise RigError(f"scp bootstrap.sh failed: {proc.stderr[-500:]}")
     else:

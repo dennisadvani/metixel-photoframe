@@ -24,6 +24,7 @@ from .rig import (
     journal_gate_problems,
     prepare_image,
     verify_stack,
+    wait_for_slideshow_evidence,
 )
 
 pytestmark = pytest.mark.pi
@@ -70,7 +71,8 @@ def test_version_matches_image(scenario: dict[str, Any]) -> None:
     prepared: PreparedImage = scenario["prepared"]
     if prepared.version is None:
         warnings.warn(
-            f"could not parse a version tag from {prepared.image.name}; cannot compare",
+            f"could not parse a version tag or commit hash from {prepared.image.name}; "
+            "cannot compare",
             stacklevel=1,
         )
         return
@@ -80,23 +82,25 @@ def test_version_matches_image(scenario: dict[str, Any]) -> None:
 
 
 def test_display_reaches_slideshow(scenario: dict[str, Any], pi: SshTarget) -> None:
-    result = pi.run(
-        "journalctl -u metixel-cage --no-pager --since '-30min' 2>/dev/null "
-        "| grep -cE 'slideshow is ready|Boot screen dismissed' || true",
-        timeout=30,
-    )
-    count = int(result.out.strip()) if result.out.strip().isdigit() else 0
+    """The frontend reached the slideshow (boot-screen-dismissed evidence in the journal).
+
+    Polls rather than greps once: on a first boot the backend optimises the
+    shipped sample media before the playlist fills, so the evidence can appear
+    minutes after the health endpoint already answers.
+    """
+    count = wait_for_slideshow_evidence(pi)
     if count < 1:
         # Surface the known Mesa/pi3d EGL crash signature if present, so a
         # failed run says WHY the display never came up.
         crash = pi.run(
-            "journalctl -u metixel-cage --no-pager --since '-30min' 2>/dev/null "
+            "journalctl -u metixel-cage -b --no-pager -o cat 2>/dev/null "
             "| grep -m2 -E \"AttributeError|eglChooseConfig|no attribute 'context'\" || true",
             timeout=30,
         )
         detail = f"; journal shows:\n{crash.out.strip()}" if crash.out.strip() else ""
         pytest.fail(
-            "no evidence in the cage journal that the slideshow reached the display" + detail
+            "no evidence in the cage journal that the slideshow reached the display "
+            "within the wait window" + detail
         )
 
 

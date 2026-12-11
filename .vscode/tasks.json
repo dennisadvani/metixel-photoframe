@@ -380,6 +380,23 @@
 			"problemMatcher": []
 		},
 		{
+			"label": "[Pi] Run Netboot Rig Suite",
+			"detail": "Runs the full testing/pi suite against the physical netboot rig from this workstation: three scenario tree swaps + real OTA + bootstrap install + smart-plug power cycles (long-running, 1.5-3 h). Prompts for sudo first (loop-mount + root rsync); rig details live in testing/pi/.env. Output is tee'd to /tmp/metixel-pi-suite.log.",
+			"type": "shell",
+			"command": "sudo -v && set -o pipefail && ${workspaceFolder}/.venv/bin/python -m pytest testing/pi/ -v --no-cov -p no:cacheprovider 2>&1 | tee /tmp/metixel-pi-suite.log",
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"group": {
+				"kind": "test"
+			},
+			"presentation": {
+				"reveal": "always",
+				"clear": true
+			},
+			"problemMatcher": []
+		},
+		{
 			"label": "[Local] Run Backend",
 			"detail": "Runs the metixel backend daemon on this PC (scans media, builds the playlist, serves the web UI on :8080).",
 			"type": "shell",

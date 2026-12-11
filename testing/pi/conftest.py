@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from .rig import CmdResult, ImageExtractor, RigEnv, SshTarget, load_env_file
+from .rig import CmdResult, ImageExtractor, RigEnv, SshTarget, forget_host_key, load_env_file
 
 
 def _require(cond: bool, message: str) -> None:
@@ -80,19 +80,44 @@ def _make_target(env: RigEnv, *, which: str, known_hosts: Path) -> SshTarget:
 
 @pytest.fixture(scope="session")
 def pi(rig_env: RigEnv, rig_known_hosts: Path) -> SshTarget:
+    """The Pi as an SSH target — deliberately NOT probed when a plug is configured.
+
+    The suite's job is to *establish* the device's state: every scenario swaps
+    the NAS tree (server-side, no Pi involved) and power-cycles through the
+    identity-verified smart plug, so neither step needs the Pi reachable up
+    front.  Requiring a reachable device at session start would gate the whole
+    run on whatever state the previous run left behind — including a stale
+    host key the suite's own key rotation can produce (``accept-new`` refuses
+    *changed* keys).  With the plug configured, reachability is demanded only
+    after a known tree is in place (``wait_for_boot``), where failing to come
+    up is a genuine defect worth failing on — not a skip.
+
+    Without a plug, ``sudo reboot`` over SSH is the only reboot lever, so a
+    live device is a true prerequisite there; the stale host key is wiped
+    first so it cannot mask reachability.
+    """
     target = _make_target(rig_env, which="pi", known_hosts=rig_known_hosts)
+    if rig_env.tasmota_host:
+        return target
+    forget_host_key(rig_known_hosts)
     probe: CmdResult = target.run("true", timeout=15)
     _require(
         probe.ok,
-        f"Pi {rig_env.pi_host} is not reachable — power it on and wait for it to boot "
-        "(the suite needs a live device to issue the first reboot)",
+        f"Pi {rig_env.pi_host} is not reachable and TASMOTA_HOST is not set — without a "
+        "plug the suite can only reboot the device over SSH, so it must be up at session start",
     )
     return target
 
 
 @pytest.fixture(scope="session")
 def nas(rig_env: RigEnv, rig_known_hosts: Path) -> SshTarget:
-    return _make_target(rig_env, which="nas", known_hosts=rig_known_hosts)
+    target = _make_target(rig_env, which="nas", known_hosts=rig_known_hosts)
+    probe: CmdResult = target.run("true", timeout=15)
+    _require(
+        probe.ok,
+        f"rig NAS {rig_env.nas_host} is not reachable — the tree swap cannot run",
+    )
+    return target
 
 
 @pytest.fixture(scope="session")
