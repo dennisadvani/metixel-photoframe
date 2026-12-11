@@ -754,12 +754,24 @@ def forget_network(ssid: str) -> bool:
                 capture_output=True,
                 timeout=10,
             )
-            # Also disconnect wlan0 to trigger AP fallback
-            subprocess.run(
-                ["sudo", "nmcli", "device", "disconnect", "wlan0"],
-                capture_output=True,
-                timeout=10,
-            )
+            # Best-effort disconnect of wlan0 to trigger the AP fallback.  This
+            # is CLEANUP, not part of the forget itself — the saved profile is
+            # already deleted above, so the forget has succeeded.  A slow or
+            # hung disconnect (e.g. wlan0 still deactivating, or residue from a
+            # recent AP cycle) must NOT report the whole forget as failed.
+            try:
+                subprocess.run(
+                    ["sudo", "nmcli", "device", "disconnect", "wlan0"],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                logger.warning(
+                    "nmcli device disconnect wlan0 timed out while forgetting "
+                    "%s — the profile is deleted; the AP fallback may take "
+                    "longer to engage",
+                    ssid,
+                )
             logger.info("Forgot Wi-Fi network: %s", ssid)
             return True
         logger.debug("No saved connection found for SSID: %s", ssid)

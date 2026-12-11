@@ -395,6 +395,30 @@ class TestTerseSplit:
         assert nm.forget_network("Home:Net") is True
         assert ["sudo", "nmcli", "connection", "delete", "1111-2222"] in calls
 
+    def test_forget_network_succeeds_when_disconnect_times_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A hung cleanup disconnect must not fail the forget.
+
+        The saved profile is deleted first, so the forget has already
+        succeeded; a slow/hung ``nmcli device disconnect wlan0`` is best-effort
+        cleanup and must not turn the operation into a failure.
+        """
+        deleted: list[list[str]] = []
+
+        def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:4] == ["sudo", "nmcli", "device", "disconnect"]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            if cmd[:4] == ["sudo", "nmcli", "connection", "delete"]:
+                deleted.append(cmd)
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="Home:1111-2222\n", stderr=""
+            )
+
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        assert nm.forget_network("Home") is True
+        assert deleted == [["sudo", "nmcli", "connection", "delete", "1111-2222"]]
+
 
 def _drive_connect(
     monkeypatch: pytest.MonkeyPatch,
