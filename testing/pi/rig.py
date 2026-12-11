@@ -43,7 +43,23 @@ from typing import Any
 UPDATE_DONE_RE = re.compile(r"Update complete: (\S+) is now live")
 
 #: Patterns that mean the update/install gave up (device rolled back or clone died).
-BOOTSTRAP_FAIL_PATTERNS = ("Rollback complete", "fatal:")
+#: These are the failure-path markers of ``scripts/update.sh`` + ``ota_install.sh``
+#: (both the fresh-install/bootstrap and the OTA path run them), so a dead
+#: install is detected instead of waited out.  Without the package/swap markers
+#: an apt fetch abort (e.g. an unreachable mirror) left the completion marker
+#: absent and the waiter sat out the FULL timeout on an already-dead install.
+BOOTSTRAP_FAIL_PATTERNS = (
+    "Rollback complete",  # update.sh rollback path (failure only)
+    "fatal:",  # git clone / low-level failure
+    "aborting install",  # ota_install.sh _fail (any package/install failure)
+    "Update failed",  # update.sh staging-cleanup failure path
+    "fresh install did not complete",  # update.sh dangling-live cleanup
+)
+
+#: OTA log the update script tees to (``data_dir()/cache/metixel-update.log``).
+#: Append-only across updates (``tee -a``), so abort scanning is offset-scoped
+#: to the current update — see :func:`wait_for_update`.
+_OTA_LOG = "/opt/metixel/data/cache/metixel-update.log"
 
 #: The one-line installer, downloaded from the repo's default branch at run time.
 BOOTSTRAP_URL = (
@@ -1570,6 +1586,42 @@ def ota_apply(env: RigEnv, target: str | None) -> dict[str, Any]:
     return result
 
 
+def _ota_log_offset(pi: SshTarget) -> int:
+    """Current byte size of the OTA log (0 when absent) — the scan baseline.
+
+    :func:`wait_for_update` captures this right after the update is launched so
+    its abort scan only ever sees bytes THIS update writes.  The log is
+    ``tee -a`` append-only, so without a baseline a stale failure from an
+    earlier update could false-positive the current one.
+    """
+    res = pi.run(f"stat -c %s {_OTA_LOG} 2>/dev/null || echo 0", timeout=15)
+    out = res.out.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def _ota_abort_detail(pi: SshTarget, start_offset: int) -> str | None:
+    """Return the current update's log tail if the installer aborted, else None.
+
+    Reads only the bytes written since *start_offset* (bounded to the last 16
+    KiB) and scans for :data:`BOOTSTRAP_FAIL_PATTERNS`.  The backend launches
+    ``update.sh`` detached and flips ``update_in_progress`` back off
+    immediately, and only sets ``last_error`` on a LAUNCH failure — a
+    script-level abort (apt fetch failure → rollback) is invisible to the
+    status API, so the log is the only reliable signal.
+    """
+    # ``tail -c +N`` reads from byte N onward; pipe through a bounded tail so a
+    # verbose install can't balloon the captured output.
+    res = pi.run(
+        f"tail -c +{start_offset + 1} {_OTA_LOG} 2>/dev/null | tail -c 16384 || true",
+        timeout=25,
+    )
+    content = res.out
+    for pattern in BOOTSTRAP_FAIL_PATTERNS:
+        if pattern in content:
+            return content[-3000:]
+    return None
+
+
 def wait_for_update(
     pi: SshTarget, env: RigEnv, *, previous: str | None, timeout: int
 ) -> dict[str, Any]:
@@ -1577,7 +1629,13 @@ def wait_for_update(
 
     The backend is intentionally stopped mid-update, so connection errors are
     expected and simply keep the loop alive.
+
+    Also scans the OTA log for the installer's abort markers each tick, so a
+    failed update (e.g. an apt fetch failure that rolls back) fails fast with
+    the real error instead of waiting out the full timeout for a version change
+    that will never come.
     """
+    start_offset = _ota_log_offset(pi)
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
     while time.monotonic() < deadline:
@@ -1597,6 +1655,9 @@ def wait_for_update(
                 and not last.get("update_in_progress")
             ):
                 return last
+        abort = _ota_abort_detail(pi, start_offset)
+        if abort is not None:
+            raise RigError(f"update aborted — installer log tail:\n{abort}")
         time.sleep(15)
     raise RigError(
         f"update did not complete within {timeout}s — last status: {last}; "

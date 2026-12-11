@@ -69,17 +69,35 @@ async function apiStatus(page) {
 // The toggling routes answer BEFORE the host-state flip runs (answering over
 // the connection being reconfigured would lose the response), so assertions
 // about nginx/iptables need to poll the status endpoint until it converges.
+//
+// The poll must tolerate transient request failures: the enable/disable cycle
+// deliberately tears port 80 down twice (nginx start/stop + the iptables flip),
+// and during those windows a status fetch can be reset or aborted mid-flight —
+// the Werkzeug backend answers with ``connection: close``, and a request whose
+// connection drops while the body is read surfaces as ``aborted``.  That is the
+// behaviour under test, not a page fault, so a failed poll is treated as "not
+// converged yet" and retried until the deadline.  A genuine failure (the
+// predicate never holds) still fails with a timeout + the last status/error.
 async function waitApi(page, predicate, what, timeoutMs = 30_000) {
     const deadline = Date.now() + timeoutMs;
-    let status = await apiStatus(page);
-    while (!predicate(status)) {
-        if (Date.now() > deadline) {
-            throw new Error(`Timed out waiting for ${what}; last status: ${JSON.stringify(status.nginx)}`);
+    let lastStatus = null;
+    let lastErr = null;
+    while (Date.now() <= deadline) {
+        try {
+            lastStatus = await apiStatus(page);
+            lastErr = null;
+            if (predicate(lastStatus)) return lastStatus;
+        } catch (err) {
+            lastErr = err;
         }
         await page.waitForTimeout(500);
-        status = await apiStatus(page);
     }
-    return status;
+    const detail = lastStatus
+        ? JSON.stringify(lastStatus.nginx)
+        : lastErr
+          ? String(lastErr.message || lastErr)
+          : "no successful poll";
+    throw new Error(`Timed out waiting for ${what}; last: ${detail}`);
 }
 
 // The nginx systemd unit can report `active` before its worker has finished

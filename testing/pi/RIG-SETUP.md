@@ -98,8 +98,18 @@ Take the image's stock `cmdline.txt` and replace the root-device arguments
 directives, keeping the console arguments:
 
 ```
-root=/dev/nfs nfsroot=<file-server-address>:<export-path>,vers=3 rw ip=dhcp rootwait
+root=/dev/nfs nfsroot=<file-server-address>:<export-path>,vers=3 rw ip=dhcp rootwait ipv6.disable=1
 ```
+
+`ipv6.disable=1` is not optional on a LAN that advertises IPv6 without a
+working IPv6 path.  The bootstrap/OTA `apt` install otherwise resolves the
+archive to unreachable `2a00:…` addresses, burns its attempts on them
+("Network is unreachable"), and aborts the install without falling back to
+IPv4 — which fails a fresh bootstrap at an arbitrary package.  With the kernel
+IPv6 stack off, `apt`/`curl` never create an AF_INET6 socket, so they skip the
+AAAA records entirely and fetch over IPv4.  (Nothing else in the rig needs
+IPv6: DHCP, NFS, SSH, TFTP and the DNS helper are all IPv4; the AP tests are
+DHCPv4.)
 
 This file belongs to the rig, not to any image — the suite never overwrites
 it (its boot-file sync copies only kernel/DTB/firmware artifacts).
