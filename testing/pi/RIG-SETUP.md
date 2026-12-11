@@ -164,9 +164,8 @@ than the tree leaves the display drivers unloaded and the screen dead.
 
 Export the directory that will hold the rootfs tree, meeting every row of the
 requirements table above.  Create it empty (or with a throwaway tree) — the
-suite's first scenario rsyncs the first image's rootfs into it and snapshots
-it before every subsequent swap (set `NAS_ZFS_DATASET` if the export lives on
-a snapshot-capable filesystem; snapshots are a safety net, not a requirement).
+suite's first scenario rsyncs the first image's rootfs into it, and every
+subsequent swap re-rsyncs the tree over it.
 
 ### 5. Images
 
@@ -192,7 +191,6 @@ a snapshot-capable filesystem; snapshots are a safety net, not a requirement).
 | `PI_HOST` | the Pi's address (reserve it — the suite reboots the Pi constantly) |
 | `NAS_HOST` / `NAS_USER` / `NAS_SSH_KEY` | the file server |
 | `NAS_EXPORT_PATH` | the exported rootfs directory, as the server sees it |
-| `NAS_ZFS_DATASET` | optional snapshot-capable dataset behind the export |
 | `TFTP_DIR` | `<tftp-root>/<last-8-hex-of-serial>` — the suite syncs boot files here |
 | `PIGEN_DEPLOY_DIR`, `IMAGE_NEW`, `IMAGE_OLD`, `IMAGE_VANILLA` | your built images |
 | `TASMOTA_HOST` / `TASMOTA_MAC` | optional power switch (README → *Power control*) |
@@ -228,7 +226,7 @@ Then run the suite's preflight and first scenario:
 ## What the suite automates (so you don't do it by hand)
 
 Per scenario the suite: extracts the image (rootfs **and** boot partition),
-snapshots the export, syncs boot files into `TFTP_DIR`, rsyncs the rootfs tree
+syncs boot files into `TFTP_DIR`, rsyncs the rootfs tree
 root-to-root, and prepares it — strips stale `fstab` block-device entries,
 creates/verifies the `pi` user and injects the workstation key, repairs
 builder-uid ownership, ensures sshd is enabled, masks the first-boot wizard,

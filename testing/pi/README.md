@@ -16,9 +16,9 @@ workstation (pytest, SSH + HTTP)
 ```
 
 Each scenario **swaps the NFS rootfs tree server-side**: extract the rootfs
-partition from a pi-gen image → ZFS-snapshot the export (rollback safety) →
-root rsync the tree → apply the minimal rig prep → **hard power-cycle the Pi
-through the smart plug** (or `sudo reboot` over SSH if no plug is configured).
+partition from a pi-gen image → root rsync the tree → apply the minimal rig
+prep → **hard power-cycle the Pi through the smart plug** (or `sudo reboot`
+over SSH if no plug is configured).
 The TFTP boot files are re-synced from each image's boot partition so the
 kernel always matches the rootfs module tree.  The Pi's SD card is irrelevant
 (the suite never touches it; a bare SD is only an SD-fallback safety net).
@@ -47,6 +47,23 @@ justified allowlist in `rig.py` (`_JOURNAL_ERROR_ALLOWLIST`); additions
 must carry a reason, not just silence noise.  Scenario B scans only the
 post-OTA era (from the backend's post-swap restart timestamp), so the old
 image's legitimate crash-loop noise cannot trip the gate.
+
+Every scenario module then also runs the two **external suites** against the
+live device — `test_web_ui_suite` and `test_functional_suite`, defined last so
+they always run after the journal gate (the service restarts and AP churn they
+deliberately cause cannot pollute the gate's scan).  The web-UI suite is the
+Playwright E2E suite (`testing/web-tests`) walked against the frame's live
+dashboard; the functional suite is `testing/functional` via
+`scripts/run_functional_tests.sh`, driving the Wi-Fi/AP, sudo and media/API
+stacks **on the Pi** (skips are treated as failures there, so a green result
+means every suite genuinely ran).  Together they cover what the rig's own
+checks cannot see: broken page modules, wrong API paths, dead controls, a
+non-functional hardware stack.  Both reach the Pi through an `ssh`/`scp` PATH
+shim that injects the rig's key and known_hosts, so the device's per-tree-swap
+host-key rotation cannot break them.  Captured output lands in
+`/tmp/metixel-rig-web-<label>.log` and
+`/tmp/metixel-rig-functional-<label>.log`; pass `--no-extra-suites` to skip
+both for a quick iteration run.
 
 `test_power_control.py` is a **read-only preflight**: it confirms the smart
 plug is reachable and presents the expected MAC, and that the relay state is
@@ -128,13 +145,14 @@ excluded from CI (`testpaths` points at `testing/unit_tests`).
 
 ## What a scenario changes (and what it doesn't)
 
-**Changed on the NAS** (all per scenario, snapshot-protected):
+**Changed on the NAS** (all per scenario):
 the rootfs tree (rsync `--delete`), then the rig prep: fstab PARTUUID
 stripping, `pi` user creation/key injection (vanilla images), builder-uid
-ownership repair, sshd enablement, and — with `RIG_APPLY_FIXES=1` — the two
-documented headless fixes (`userconfig.service` masked — RasPi OS `sshswitch`
-re-enables it every boot, so unlinking is not enough — and
-`systemd-networkd-wait-online` bounded to eth0/60 s).  Each image's **boot
+ownership repair, sshd enablement, and — with `RIG_APPLY_FIXES=1` — the
+documented headless rig fixes (`userconfig.service` masked — RasPi OS
+`sshswitch` re-enables it every boot, so unlinking is not enough;
+`systemd-networkd-wait-online` bounded to eth0/60 s; and a netboot DNS fix
+that repopulates `/etc/resolv.conf` from the DHCP lease).  Each image's **boot
 partition** is also synced into `TFTP_DIR` (kernel, DTBs, GPU firmware — the
 rig's own `config.txt`/`cmdline.txt` are never touched), because the netboot
 kernel must match the rootfs module tree or `vc4`/`v3d` never load and the
@@ -151,11 +169,10 @@ repo (no commits), or anything outside the NAS export dataset.
 - **Device came up on SD (`ext4` root, not NFS)** — the TFTP/NFS path failed;
   check the NAS services and that no initramfs files were added to the TFTP
   dir.
-- **Rollback after a bad tree swap** — on the file server, list the export's
-  snapshots (`zfs list -t snapshot` if it lives on a snapshot-capable
-  filesystem; see `NAS_ZFS_DATASET` in `.env`), then roll the dataset back to
-  the newest `pre-suite-<epoch>` snapshot (the suite keeps the newest
-  `SNAPSHOTS_TO_KEEP` snapshots).
+- **Recovering from a bad tree swap** — the suite keeps no snapshots; the
+  export tree is rebuilt from the source image on every swap, so just re-run
+  the swap (or `python -m testing.pi.netboot_image <image>`) to restore a
+  known-good tree.
 - **OTA skipped: "nothing newer on channel"** — pin `OTA_TARGET_VERSION` in
   `.env` (tag, branch, or SHA).
 - **First SSH after a swap prompts about a changed host key** — it shouldn't

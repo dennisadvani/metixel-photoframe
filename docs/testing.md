@@ -91,7 +91,7 @@ The Playwright suite runs from the workstation against a live frame (see
 Workstation-driven tests against a physical Pi that **netboots** (TFTP boot
 files + NFS root from the NAS), so image and upgrade paths are tested without
 ever flashing an SD card.  Each scenario swaps the NFS rootfs tree
-server-side (extract pi-gen image → ZFS snapshot → root rsync → **hard
+server-side (extract pi-gen image → root rsync → **hard
 power-cycle the Pi via a Tasmota smart plug**, falling back to `sudo reboot`
 when no plug is configured).  All rig details and credentials live in
 `testing/pi/.env` (gitignored); see `testing/pi/README.md` for setup,

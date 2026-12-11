@@ -295,37 +295,58 @@ class TestApIdentity:
         )
 
     def test_ssid_suffix_is_well_formed_when_present(self, ap_up: str) -> None:
-        """A suffix, if present, must be exactly six hex digits.
+        """The AP name's MAC suffix must be exactly six hex digits.
 
-        Both forms are accepted — ``Metixel-Setup`` (no suffix yet) and
-        ``Metixel-Setup-A1B2C3`` (reconciled) — but never ``Metixel-Setup-`` or
-        a short suffix, which is anonymous-looking and collides across devices.
+        The derivation is checked directly — ``nm.ap_ssid()`` must render
+        ``Metixel-Setup-<6 hex>`` from this device's MAC — so the naming
+        mechanism is verified even on a device reconcile.sh has not renamed yet
+        (such a device broadcasts the bare base name, which is a legitimate
+        not-yet-converged state, not a defect).  A live suffixed name, when
+        present, must be well formed too.  Never ``Metixel-Setup-`` with nothing
+        after it, or a short suffix, which is anonymous-looking and collides
+        across devices.
         """
-        suffix = self._suffix(_hostapd_ssid())
-        if suffix is None:
-            pytest.skip(
-                f"hostapd broadcasts the bare base name {nm.AP_SSID_BASE!r} — "
-                "valid, but it means reconcile.sh has not renamed this device yet"
-            )
-        assert re.fullmatch(r"[0-9A-F]{6}", suffix), (
-            f"SSID {_hostapd_ssid()!r} has a malformed MAC suffix {suffix!r} — "
-            "it must be exactly six uppercase hex digits to be unique per device"
+        derived = nm.ap_ssid()
+        derived_suffix = self._suffix(derived)
+        assert derived_suffix is not None, (
+            f"nm.ap_ssid() derived {derived!r} with no MAC suffix — the wlan0 MAC "
+            "was unreadable or too short, so the AP name is not unique per device"
         )
+        assert re.fullmatch(r"[0-9A-F]{6}", derived_suffix), (
+            f"derived SSID {derived!r} has a malformed MAC suffix {derived_suffix!r} "
+            "— it must be exactly six uppercase hex digits to be unique per device"
+        )
+        live = _hostapd_ssid()
+        live_suffix = self._suffix(live)
+        if live_suffix is not None:
+            assert re.fullmatch(r"[0-9A-F]{6}", live_suffix), (
+                f"hostapd broadcasts a malformed MAC suffix {live_suffix!r} in "
+                f"{live!r} — it must be exactly six uppercase hex digits to be "
+                "unique per device"
+            )
 
     def test_the_app_and_hostapd_agree_when_a_suffix_is_configured(self, ap_up: str) -> None:
-        """If a suffix IS configured, it must match the app's derived name.
+        """The broadcast name must agree with the app's derivation (no drift).
 
-        This keeps the drift check that matters — ``reconcile.sh``'s ``sed``
-        pipeline and ``ap_ssid_for_mac()`` must render the same MAC the same
-        way — without inheriting the false requirement that a suffix must exist.
+        ``reconcile.sh``'s ``sed`` pipeline and ``ap_ssid_for_mac()`` must render
+        the same MAC the same way.  A device reconcile.sh has not renamed yet
+        broadcasts the bare base name — there is no live suffix to compare, so
+        the check falls back to verifying the app's derivation renders the
+        well-formed name reconcile.sh WILL write on its next run, rather than
+        skipping and proving nothing about the naming.
         """
         actual = _hostapd_ssid()
+        derived = nm.ap_ssid()
         if actual == nm.AP_SSID_BASE:
-            pytest.skip(
-                f"hostapd broadcasts the bare base name {actual!r}, so there is nothing to compare"
+            assert re.fullmatch(rf"{re.escape(nm.AP_SSID_BASE)}-[0-9A-F]{{6}}", derived), (
+                f"device broadcasts the bare base name {actual!r} (not reconciled "
+                f"yet), but the app derives {derived!r}, which is not a well-formed "
+                f"{nm.AP_SSID_BASE}-<6 hex> name — reconcile.sh and "
+                "network_manager.py have drifted."
             )
-        assert actual == nm.ap_ssid(), (
-            f"hostapd broadcasts {actual!r} but the app derives {nm.ap_ssid()!r} — "
+            return
+        assert actual == derived, (
+            f"hostapd broadcasts {actual!r} but the app derives {derived!r} — "
             "reconcile.sh and network_manager.py have drifted."
         )
 

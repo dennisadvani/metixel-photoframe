@@ -381,14 +381,28 @@
 		},
 		{
 			"label": "[Pi] Run Netboot Rig Suite",
-			"detail": "Runs the full testing/pi suite against the physical netboot rig from this workstation: three scenario tree swaps + real OTA + bootstrap install + smart-plug power cycles (long-running, 1.5-3 h). Prompts for sudo first (loop-mount + root rsync); rig details live in testing/pi/.env. Output is tee'd to /tmp/metixel-pi-suite.log.",
+			"detail": "Runs the full testing/pi suite against the physical netboot rig from this workstation: three scenario tree swaps + real OTA + bootstrap install + smart-plug power cycles (long-running, 1.5-3 h). Prompts for sudo first, then to select the scenario A (new) and B (old) images from the NAS deploy dir and the scenario C bootstrap channel (dev = dev branch with unreleased fixes, e.g. the Mesa/EGL shim; stable/beta = releases). Any selection can be pre-set instead: --image-new / --image-old / --bootstrap-channel / --ota-target (see testing/pi/run_suite.py --help). Full output is saved to /tmp/metixel-pi-suite.log.",
 			"type": "shell",
-			"command": "sudo -v && set -o pipefail && ${workspaceFolder}/.venv/bin/python -m pytest testing/pi/ -v --no-cov -p no:cacheprovider 2>&1 | tee /tmp/metixel-pi-suite.log",
+			"command": "sudo -v && ${workspaceFolder}/.venv/bin/python -m testing.pi.run_suite",
 			"options": {
 				"cwd": "${workspaceFolder}"
 			},
 			"group": {
 				"kind": "test"
+			},
+			"presentation": {
+				"reveal": "always",
+				"clear": true
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "[Pi] Netboot Pi With Image",
+			"detail": "Swaps the NAS netboot tree to a chosen pi-gen image and power-cycles the Pi so it netboots from it (TFTP + NFS root) — no SD card touched. Prompts for sudo (loop-mount + root rsync), then pick an image from the deploy dir or pass one ('new'/'old'/'vanilla'/substring/path). Rig details live in testing/pi/.env.",
+			"type": "shell",
+			"command": "sudo -v && ${workspaceFolder}/.venv/bin/python -m testing.pi.netboot_image",
+			"options": {
+				"cwd": "${workspaceFolder}"
 			},
 			"presentation": {
 				"reveal": "always",

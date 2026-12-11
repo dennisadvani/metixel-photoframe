@@ -56,14 +56,18 @@ test.describe("settings", () => {
         // btn-save-local-sync sends watch_paths → routes/config.py sets
         // needs_rebuild → the backend schedules a restart.  Wait it out here
         // rather than with a blind sleep, or the restart lands in the NEXT test.
-        // (The toast may carry a " Created N folder(s)." suffix — the content
-        // match in expectSaveToast still hits.)
+        // On a fresh frame the default watch folders do not exist yet, so the
+        // save first offers to create each missing one through a confirm dialog
+        // (acceptFolderDialogs clicks through it); the success toast may then
+        // carry a " Created N folder(s)." suffix — the content match in
+        // expectSaveToast still hits.
         await assertSaveRestores(page, {
             field: "#cfg-local-interval",
             saveBtn: "#btn-save-local-sync",
             value: 60,
             toastText: "Local sync settings saved!",
             restartsBackend: true,
+            acceptFolderDialogs: true,
         });
     });
 

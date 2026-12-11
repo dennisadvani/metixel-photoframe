@@ -25,8 +25,10 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import struct
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -97,9 +99,7 @@ class RigEnv:
     nas_user: str = "root"
     nas_ssh_key: str = ""
     nas_export_path: str = ""
-    nas_zfs_dataset: str = ""
     tftp_dir: str = ""
-    snapshots_to_keep: int = 3
     pigen_deploy_dir: str = ""
     image_new: str = ""
     image_old: str = ""
@@ -148,9 +148,7 @@ class RigEnv:
             nas_user=s("NAS_USER", "root"),
             nas_ssh_key=s("NAS_SSH_KEY"),
             nas_export_path=s("NAS_EXPORT_PATH"),
-            nas_zfs_dataset=s("NAS_ZFS_DATASET"),
             tftp_dir=s("TFTP_DIR"),
-            snapshots_to_keep=i("SNAPSHOTS_TO_KEEP", 3),
             pigen_deploy_dir=s("PIGEN_DEPLOY_DIR"),
             image_new=s("IMAGE_NEW"),
             image_old=s("IMAGE_OLD"),
@@ -388,6 +386,56 @@ def version_from_filename(name: str) -> str | None:
     return commit.group(0) if commit else None
 
 
+#: A dev/branch install names its release folder after the resolved commit id
+#: (``git rev-parse --short HEAD``): 7 hex chars by default, but git's abbreviation
+#: length is configurable, so anything from 6 up is accepted.  A release folder is
+#: only ever a bare tag (``v1.2.6`` — never pure hex) or such a hash, so a pure-hex
+#: name unambiguously identifies a dev/branch release.
+_COMMIT_DIR_RE = re.compile(r"[0-9a-f]{6,}")
+
+
+def is_commit_dir(name: str) -> bool:
+    """True if *name* is a dev/branch release folder — a git commit hash.
+
+    Suite-wide helper: a ``dev`` (or other non-tag) install lands in
+    ``releases/<commit-hash>`` rather than ``releases/<tag>``, so a scenario that
+    compares an installed release against a requested ref (``dev``) must accept
+    the resolved hash instead of expecting the ref verbatim.
+    """
+    return bool(_COMMIT_DIR_RE.fullmatch(name))
+
+
+def is_version_folder(name: str) -> bool:
+    """True if *name* is a plausible release folder: a tagged version or a commit hash.
+
+    Companion to :func:`is_commit_dir` for the cases where a release identifier
+    may be *either* a tag (release image) or a dev commit hash (dev image),
+    depending on which image/channel was used.
+    """
+    return bool(_VERSION_RE.search(name)) or is_commit_dir(name)
+
+
+def list_deploy_images(env: RigEnv) -> list[Path]:
+    """Metixel images in the pi-gen deploy dir, oldest → newest (by mtime).
+
+    Returns ``[]`` when the deploy dir is unset/unreadable or holds no
+    ``image_*`` files — callers decide whether that is an error.  Used by the
+    standalone netboot picker so the offered images always reflect what is
+    actually on disk rather than a stale hard-coded list.
+    """
+    deploy = Path(env.pigen_deploy_dir).expanduser() if env.pigen_deploy_dir else None
+    if deploy is None or not deploy.is_dir():
+        return []
+    return sorted(
+        (
+            p
+            for p in deploy.iterdir()
+            if p.name.startswith("image_") and p.suffix in (".xz", ".img")
+        ),
+        key=lambda p: p.stat().st_mtime,
+    )
+
+
 def resolve_image(env: RigEnv, which: str) -> Path:
     """Resolve the image for a scenario: explicit .env path, else deploy dir.
 
@@ -405,14 +453,7 @@ def resolve_image(env: RigEnv, which: str) -> Path:
     deploy = Path(env.pigen_deploy_dir).expanduser() if env.pigen_deploy_dir else None
     if deploy is None or not deploy.is_dir():
         raise RigError(f"no explicit image and PIGEN_DEPLOY_DIR missing/unreadable: {deploy}")
-    images = sorted(
-        (
-            p
-            for p in deploy.iterdir()
-            if p.name.startswith("image_") and p.suffix in (".xz", ".img")
-        ),
-        key=lambda p: p.stat().st_mtime,
-    )
+    images = list_deploy_images(env)
     if not images:
         raise RigError(f"no image_*.img[.xz] files in {deploy}")
     return images[-1] if which == "new" else images[0]
@@ -565,22 +606,6 @@ class ImageExtractor:
 # ---------------------------------------------------------------------------
 # NAS-side operations
 # ---------------------------------------------------------------------------
-
-
-def nas_snapshot(nas: SshTarget, dataset: str, keep: int) -> str | None:
-    """ZFS-snapshot the export dataset (rollback safety) and prune old ones."""
-    if not dataset:
-        return None
-    name = f"pre-suite-{int(time.time())}"
-    nas.run(f"zfs snapshot {dataset}@{name}", timeout=120, check=True)
-    listing = nas.run(
-        f"zfs list -t snapshot -o name -H -s creation {dataset} 2>/dev/null | grep pre-suite-",
-        timeout=60,
-    )
-    snaps = [line.strip() for line in listing.out.splitlines() if "pre-suite-" in line]
-    for stale in snaps[: max(0, len(snaps) - keep)]:
-        nas.run(f"zfs destroy {stale}", timeout=120)
-    return name
 
 
 def rsync_tree(local_mount: Path, env: RigEnv, known_hosts: Path) -> None:
@@ -770,6 +795,64 @@ if [ "$APPLY_FIXES" = "1" ]; then
     printf 'ExecStart=\n'
     printf 'ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --interface=eth0 --timeout=60\n'
   } > "$OV/override.conf"
+  #    - netboot DNS gap: eth0's DHCP lease is owned by systemd-networkd (the
+  #      kernel boots with ip=dhcp), while NetworkManager sees eth0 as
+  #      "connected (externally)" and regenerates /etc/resolv.conf with NO
+  #      nameserver; nothing propagates networkd's DNS.  Internet-dependent
+  #      tests (OTA check, Immich, Google Photos) then fail on DNS resolution.
+  #      Real SD/eMMC devices are unaffected (NM manages eth0 and writes DNS).
+  #      Fix: NM stops managing resolv.conf (rc-manager=unmanaged), and a
+  #      oneshot unit writes the DNS networkd received — lease first, with the
+  #      default-route gateway as fallback.  Netboot-only artifact.
+  mkdir -p "$R/etc/NetworkManager/conf.d"
+  {
+    printf '[main]\n'
+    printf 'rc-manager=unmanaged\n'
+  } > "$R/etc/NetworkManager/conf.d/99-rig.conf"
+  mkdir -p "$R/usr/local/sbin"
+  cat > "$R/usr/local/sbin/rig-dns" <<'RIG_DNS_SH'
+#!/bin/sh
+# Propagate the netboot DHCP DNS into /etc/resolv.conf.  See the prep script's
+# "netboot DNS gap" note.  Prefers networkd's lease; falls back to the
+# default-route gateway (the router is the DNS forwarder on this LAN).
+set -u
+OUT=/etc/resolv.conf
+dns=""
+i=0
+while [ "$i" -lt 10 ]; do
+  dns=$(grep -hoE 'DNS=[0-9.]+' /run/systemd/netif/leases/* 2>/dev/null | head -1 | cut -d= -f2)
+  [ -n "$dns" ] && break
+  i=$((i + 1))
+  sleep 1
+done
+[ -z "$dns" ] && dns=$(ip route 2>/dev/null | sed -n 's|^default via \([0-9.]*\).*|\1|p' | head -1)
+[ -z "$dns" ] && exit 0
+rm -f "$OUT"
+{
+  echo "# Written by rig-dns.service (netboot DHCP DNS)"
+  echo "nameserver $dns"
+} > "$OUT"
+RIG_DNS_SH
+  chmod 755 "$R/usr/local/sbin/rig-dns"
+  cat > "$R/etc/systemd/system/rig-dns.service" <<'RIG_DNS_UNIT'
+[Unit]
+Description=Rig: populate /etc/resolv.conf from the netboot DHCP lease
+After=systemd-networkd.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rig-dns
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+RIG_DNS_UNIT
+  DNSW="$R/etc/systemd/system/multi-user.target.wants"
+  mkdir -p "$DNSW"
+  rm -f "$DNSW/rig-dns.service"
+  ln -s /etc/systemd/system/rig-dns.service "$DNSW/rig-dns.service"
+  changes="$changes netboot-dns"
   changes="$changes rig-fixes"
 fi
 
@@ -810,22 +893,20 @@ class PreparedImage:
 
     image: Path
     version: str | None
-    snapshot: str | None
     changes: dict[str, str] = field(default_factory=dict)
 
 
-def prepare_image(
+def prepare_image_path(
     env: RigEnv,
     nas: SshTarget,
     extractor: ImageExtractor,
-    which: str,
+    image: Path,
     pubkey: str,
     known_hosts: Path,
 ) -> PreparedImage:
-    """Full server-side tree swap: resolve → extract → snapshot → boot-sync → rsync → prep."""
-    image = resolve_image(env, which)
+    """Full server-side tree swap for an already-resolved *image*:
+    extract → boot-sync → rsync → prep."""
     version = version_from_filename(image.name)
-    snapshot = nas_snapshot(nas, env.nas_zfs_dataset, env.snapshots_to_keep)
     changes: dict[str, str] = {}
     with extractor.mounted(image) as img:
         head = img.source.open("rb").read(512)
@@ -836,7 +917,19 @@ def prepare_image(
         with extractor.partition_mount(img, root_part, "mnt") as root_mount:
             rsync_tree(root_mount, env, known_hosts)
     changes.update(prep_tree_on_nas(nas, env, pubkey))
-    return PreparedImage(image=image, version=version, snapshot=snapshot, changes=changes)
+    return PreparedImage(image=image, version=version, changes=changes)
+
+
+def prepare_image(
+    env: RigEnv,
+    nas: SshTarget,
+    extractor: ImageExtractor,
+    which: str,
+    pubkey: str,
+    known_hosts: Path,
+) -> PreparedImage:
+    """Resolve *which* (new/old/vanilla) and swap the tree to it."""
+    return prepare_image_path(env, nas, extractor, resolve_image(env, which), pubkey, known_hosts)
 
 
 # ---------------------------------------------------------------------------
@@ -1053,6 +1146,110 @@ def wait_for_slideshow_evidence(pi: SshTarget, *, timeout: int = 600) -> int:
         time.sleep(15)
 
 
+def _processing_status(pi: SshTarget) -> dict[str, Any]:
+    """Read ``/api/health/processing-status``; ``{}`` when unreadable."""
+    result = pi.run(
+        "curl -s --max-time 8 http://127.0.0.1:8080/api/health/processing-status || true",
+        timeout=20,
+    )
+    text = result.out.strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _playlist_item_count(pi: SshTarget) -> int:
+    """Number of items in the live slideshow playlist (``/run/metixel/playlist.json``)."""
+    result = pi.run("cat /run/metixel/playlist.json 2>/dev/null || true", timeout=20)
+    text = result.out.strip()
+    if not text:
+        return 0
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return 0
+    return len(data) if isinstance(data, list) else 0
+
+
+def wait_for_processing_complete(
+    pi: SshTarget,
+    *,
+    timeout: int = 1800,
+    poll_interval: int = 10,
+    grace: int = 90,
+    stable_polls: int = 2,
+) -> dict[str, Any]:
+    """Block until the device has finished processing (optimising) its media.
+
+    First boot runs the folder watcher's initial scan, then Phase-2
+    optimisation over the discovered files, before the playlist is complete.
+    Tests that run against a half-processed device race the pipeline — the
+    display in particular stays on the boot screen until the playlist fills.
+
+    The gate watches the *current state* rather than one-shot log events, so it
+    is immune to the optimiser momentarily reporting an empty queue before the
+    watcher has populated it (which would also make the backend's single
+    ``initial processing complete`` log line fire prematurely).  It returns once
+    both hold and stay stable across *stable_polls* consecutive polls:
+
+      * ``/api/health/processing-status`` reports ``active == "complete"``
+        (the optimisation queue has drained), and
+      * the playlist holds at least one item (processing produced content).
+
+    A device with no media to process — a vanilla image before any sync, whose
+    default watch path is empty — never fills the playlist.  Rather than hang,
+    the gate allows a *grace* window for work to appear after the queue first
+    reads as complete; if nothing ever starts, it concludes there was nothing to
+    process and returns with ``media_found`` False.
+
+    Returns ``{"active", "playlist_items", "media_found"}``.  Raises RigError if
+    processing is still not complete within *timeout*.
+    """
+    deadline = time.monotonic() + timeout
+    grace_deadline: float | None = None
+    stable = 0
+    media_found = False
+    snapshot: dict[str, Any] = {"active": None, "playlist_items": 0, "media_found": False}
+
+    while time.monotonic() < deadline:
+        active = _processing_status(pi).get("active")
+        count = _playlist_item_count(pi)
+        snapshot = {"active": active, "playlist_items": count, "media_found": media_found}
+
+        if active == "complete" and count > 0:
+            # Queue drained with a populated playlist — processing is done.
+            media_found = True
+            stable += 1
+            if stable >= stable_polls:
+                snapshot["media_found"] = True
+                return snapshot
+        elif active == "complete" and count == 0:
+            # Drained but empty: either no media (legitimate) or the watcher has
+            # not populated yet (a transient the app will soon overwrite).  Give
+            # work a grace window to appear before concluding "nothing to do".
+            stable = 0
+            if grace_deadline is None:
+                grace_deadline = time.monotonic() + grace
+            elif time.monotonic() >= grace_deadline:
+                snapshot["media_found"] = media_found
+                return snapshot
+        else:
+            # A processing phase is active (or status not readable yet): the
+            # device is working — keep waiting and reset any grace window.
+            if active not in (None, "complete"):
+                media_found = True
+            stable = 0
+            grace_deadline = None
+
+        time.sleep(poll_interval)
+
+    raise RigError(f"media processing did not complete within {timeout}s (last state: {snapshot})")
+
+
 def installed_release(pi: SshTarget) -> str | None:
     """Version directory the ``live`` symlink points at (basename), or None."""
     result = pi.run("readlink /opt/metixel/live 2>/dev/null || true", timeout=15)
@@ -1208,10 +1405,36 @@ _JOURNAL_ERROR_ALLOWLIST: tuple[tuple[str, str], ...] = (
     (r"brcmf_escan_timeout: timer expired", "brcmfmac scan timeout (Pi 5, boot-time, benign)"),
 )
 
+#: Error signatures that are safe to ignore ONLY on a netboot rig (NFS rootfs),
+#: where the symptom cannot occur on real block-device hardware.  Applied only
+#: when :func:`_is_netboot` detects an NFS root, so the same error on SD-card/
+#: eMMC hardware is genuine and still fails the gate.
+_NETBOOT_JOURNAL_ALLOWLIST: tuple[tuple[str, str], ...] = (
+    # systemd-growfs-root grows the root partition to fill its block device.
+    # On a netboot rig the rootfs is an NFS mount — there is no block device to
+    # grow — so the unit fails harmlessly at every boot (leaving the system
+    # "degraded").  A netboot artifact, not a device-health error; on real
+    # hardware growfs succeeds and any failure here is genuine and still gated.
+    (r"systemd-growfs-root|Grow Root File System", "growfs no-op on netboot NFS rootfs"),
+)
 
-def _journal_allowlisted(line: str) -> bool:
+
+def _is_netboot(pi: SshTarget) -> bool:
+    """True if the device's root filesystem is an NFS mount (a netboot rig).
+
+    The rig netboots (TFTP + NFS root); a real device boots from SD-card/eMMC.
+    Used to scope netboot-only journal allowlist entries (e.g. the growfs
+    no-op) so the same error on block-device hardware is still gated.
+    """
+    result = pi.run("findmnt -no FSTYPE / 2>/dev/null || true", timeout=15)
+    return result.out.strip().lower() in ("nfs", "nfs4", "nfs4f")
+
+
+def _journal_allowlisted(
+    line: str, allowlist: tuple[tuple[str, str], ...] = _JOURNAL_ERROR_ALLOWLIST
+) -> bool:
     """Whether *line* matches a known-harmless allowlist entry."""
-    return any(re.search(pattern, line) for pattern, _reason in _JOURNAL_ERROR_ALLOWLIST)
+    return any(re.search(pattern, line) for pattern, _reason in allowlist)
 
 
 def scan_journal_errors(pi: SshTarget, *, since: str = "") -> dict[str, list[str]]:
@@ -1247,14 +1470,22 @@ def scan_journal_errors(pi: SshTarget, *, since: str = "") -> dict[str, list[str
         f"journalctl -k -b{since_arg} -p err --no-pager -o cat 2>/dev/null || true",
         timeout=60,
     )
+    # Netboot-only exclusions (e.g. the growfs no-op on an NFS root) apply only
+    # when the device is actually netbooting; on block-device hardware the same
+    # error is genuine and stays gated.
+    allowlist = _JOURNAL_ERROR_ALLOWLIST
+    if _is_netboot(pi):
+        allowlist = allowlist + _NETBOOT_JOURNAL_ALLOWLIST
     return {
         "app_errors": [
-            line for line in app.out.splitlines() if line.strip() and not _journal_allowlisted(line)
+            line
+            for line in app.out.splitlines()
+            if line.strip() and not _journal_allowlisted(line, allowlist)
         ],
         "kernel_errors": [
             line
             for line in kernel.out.splitlines()
-            if line.strip() and not _journal_allowlisted(line)
+            if line.strip() and not _journal_allowlisted(line, allowlist)
         ],
     }
 
@@ -1494,3 +1725,183 @@ def assert_bare(pi: SshTarget) -> dict[str, Any]:
     if problems:
         raise RigError("device is not a bare vanilla image: " + "; ".join(problems))
     return checks
+
+
+# ---------------------------------------------------------------------------
+# External test suites — web-UI E2E + on-device functional
+#
+# Fired after each scenario's own checks (definition order puts them last in
+# every scenario module, so the journal gate only ever scans the scenario's
+# own era).  They close the coverage gap the rig tests cannot: the Playwright
+# suite walks the real dashboard on the live frame, and the functional suite
+# drives the Wi-Fi/AP/sudo/DDC hardware on the device itself.
+# ---------------------------------------------------------------------------
+
+#: Hard caps for the child suites.  Both are long by nature (the web suite
+#: walks every dashboard route on a live frame; the functional suite drives
+#: Wi-Fi/AP hardware), but a runaway must not hang the rig run forever — at
+#: the cap the child is killed and reported as a failure.
+WEB_TESTS_TIMEOUT = 45 * 60
+FUNCTIONAL_TESTS_TIMEOUT = 60 * 60
+
+_PI_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _PI_DIR.parents[1]
+
+#: Stable location for the ssh/scp shim (see :func:`_ssh_shim_dir`) and for
+#: the child suites' captured output, so a failed run is always reproducible
+#: from the logs without re-running the scenario.
+_SSH_SHIM_DIR = Path(tempfile.gettempdir()) / "metixel-rig-ssh-shim"
+_SUITE_LOG_DIR = Path(tempfile.gettempdir())
+
+
+def _ssh_shim_dir(env: RigEnv, known_hosts: Path) -> Path:
+    """Write ``ssh``/``scp`` wrappers that carry the rig's identity, and return the dir.
+
+    The web suite's global setup and ``scripts/run_functional_tests.sh`` both
+    shell out to plain ``ssh``/``scp`` with no key or host-key options of their
+    own.  The rig reaches the device with a dedicated key and a dedicated
+    known_hosts (the host key changes with every tree swap), so the wrappers
+    inject exactly the options :meth:`SshTarget._ssh_args` uses for key auth.
+    Prepending the shim dir to ``PATH`` makes the child suites reach the Pi
+    the same way the rig does, without touching the workstation's own
+    ``~/.ssh``.
+    """
+    real_ssh = shutil.which("ssh")
+    real_scp = shutil.which("scp")
+    if not real_ssh or not real_scp:
+        raise RigError("ssh/scp not found on the workstation PATH — cannot run the child suites")
+    key = Path(env.pi_ssh_key).expanduser()
+    if not key.is_file():
+        raise RigError(f"Pi SSH key not found: {key}")
+    opts = [
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=8",
+        "-o",
+        f"UserKnownHostsFile={known_hosts}",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-i",
+        str(key),
+    ]
+    quoted = " ".join(shlex.quote(opt) for opt in opts)
+    _SSH_SHIM_DIR.mkdir(parents=True, exist_ok=True)
+    for tool, real in (("ssh", real_ssh), ("scp", real_scp)):
+        wrapper = _SSH_SHIM_DIR / tool
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(real)} {quoted} "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    return _SSH_SHIM_DIR
+
+
+def _shim_path_env(shim: Path) -> dict[str, str]:
+    """``PATH`` env mapping that puts the ssh/scp shim ahead of the system one."""
+    return {"PATH": f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
+def _run_child_suite(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    label: str,
+    log_path: Path,
+    timeout: int,
+    extra_env: dict[str, str],
+) -> str:
+    """Run one child suite, capturing all output to *log_path*.
+
+    Returns ``""`` on success, or a diagnostic (exit code + output tail + log
+    path) on failure/timeout, so the calling test can assert on it directly.
+    """
+    env = {**os.environ, **extra_env}
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return f"{label}: command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired as exc:
+        raw = exc.stdout or ""
+        partial = raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+        log_path.write_text(partial, encoding="utf-8")
+        return f"{label} timed out after {timeout // 60} min (partial log: {log_path})"
+    output = (proc.stdout or "") + (proc.stderr or "")
+    log_path.write_text(output, encoding="utf-8")
+    if proc.returncode == 0:
+        return ""
+    tail = "\n".join(output.splitlines()[-40:])
+    return f"{label} exited {proc.returncode} — full log: {log_path}\n--- last 40 lines ---\n{tail}"
+
+
+def run_web_tests(env: RigEnv, known_hosts: Path, *, label: str) -> str:
+    """Run the Playwright web-UI suite (``testing/web-tests``) against the live device.
+
+    Returns ``""`` on success or a diagnostic on failure.  The dashboard URL
+    targets the backend port directly (no dependency on the 80→8080 redirect);
+    the destructive spec is opt-in (``RUN_DESTRUCTIVE`` unset → self-skips) and
+    ``samba.spec.js`` self-skips without ``smbclient``.
+    """
+    npx = shutil.which("npx")
+    if not npx:
+        return (
+            "web-UI suite: npx not found on PATH — install Node.js on the "
+            "workstation, or pass --no-extra-suites"
+        )
+    web_dir = _PI_DIR.parent / "web-tests"
+    if not (web_dir / "package.json").is_file():
+        return f"web-UI suite: testing/web-tests not found at {web_dir}"
+    shim = _ssh_shim_dir(env, known_hosts)
+    extra_env = {
+        **_shim_path_env(shim),
+        # Port 80, NOT :8080.  The dashboard is reached through the iptables
+        # 80→8080 REDIRECT (reconcile.sh), and ssl.spec.js derives its HTTPS
+        # base from page.url() — a :8080 base would make it TLS-handshake the
+        # plain-HTTP Flask port.  Port 80 is what the whole suite is written
+        # against (the README default).
+        "METIXEL_URL": f"http://{env.pi_host}",
+        "METIXEL_HOST": env.pi_host,
+        "METIXEL_SSH_USER": env.pi_user,
+    }
+    return _run_child_suite(
+        [npx, "playwright", "test"],
+        cwd=web_dir,
+        label="web-UI suite",
+        log_path=_SUITE_LOG_DIR / f"metixel-rig-web-{label}.log",
+        timeout=WEB_TESTS_TIMEOUT,
+        extra_env=extra_env,
+    )
+
+
+def run_functional_tests(env: RigEnv, known_hosts: Path, *, label: str) -> str:
+    """Run the on-device functional suite via ``scripts/run_functional_tests.sh``.
+
+    Returns ``""`` on success or a diagnostic on failure.  The script copies
+    the latest local tests to the Pi and drives Wi-Fi/AP, sudo and the
+    media/API stack over SSH; it treats skipped tests as failures (a skipped
+    functional test proves nothing), so a green result means the device
+    genuinely exercised every suite.  Needs ``testing/functional/.env`` with
+    the Wi-Fi test credentials on the workstation (pushed to the device).
+    """
+    script = _REPO_DIR / "scripts" / "run_functional_tests.sh"
+    if not script.is_file():
+        return f"functional suite: launcher not found at {script}"
+    shim = _ssh_shim_dir(env, known_hosts)
+    return _run_child_suite(
+        ["bash", str(script), env.pi_host, env.pi_user],
+        cwd=_REPO_DIR,
+        label="functional suite",
+        log_path=_SUITE_LOG_DIR / f"metixel-rig-functional-{label}.log",
+        timeout=FUNCTIONAL_TESTS_TIMEOUT,
+        extra_env=_shim_path_env(shim),
+    )

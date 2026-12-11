@@ -147,6 +147,28 @@ async function expectSaveToast(page, toastText) {
     await expect(page.locator(".toast", { hasText: toastText }).first()).toBeVisible();
 }
 
+// The local-sync save button offers to create each missing watch folder through
+// a confirm dialog before it posts the config (sync-page.js
+// _offerToCreateMissingFolders).  On a freshly-imaged frame those default
+// folders do not exist yet, so the dialog appears and would otherwise block the
+// save before the success toast ever renders.  Click through it (Yes — the
+// watch folders are meant to exist); the success toast may then carry a
+// " Created N folder(s)." suffix, which expectSaveToast's content match still
+// hits.  No-op when nothing is missing (the dialog never appears).
+// NOTE: named differently from the assertSaveRestores option so the destructured
+// boolean does not shadow this function.
+async function clickThroughFolderDialogs(page) {
+    for (let i = 0; i < 15; i++) {
+        try {
+            await page.locator("#confirm-modal.open").waitFor({ state: "visible", timeout: 2500 });
+        } catch {
+            return; // no pending folder dialog — the save flow has moved on
+        }
+        await page.locator("#confirm-ok").click();
+        await page.waitForTimeout(150);
+    }
+}
+
 // Capture a field's value, change it to a sentinel, save, verify the sentinel
 // PERSISTED after a reload, then restore the original value and verify THAT
 // persisted too — so neither a broken save button nor a failed restore can
@@ -158,7 +180,12 @@ async function expectSaveToast(page, toastText) {
 // makes the backend schedule a restart, so each of the two saves is followed by
 // a wait for the service to come back.  Without it the scheduled restart lands
 // in a LATER test and surfaces there as a random connection error.
-async function assertSaveRestores(page, { field, saveBtn, value, toastText, restartsBackend = false }) {
+//
+// Set `acceptFolderDialogs` for a save button that offers to create missing
+// watch folders through a confirm dialog first (local sync) — see
+// clickThroughFolderDialogs.  Without it the dialog blocks the save and the
+// success toast never appears.
+async function assertSaveRestores(page, { field, saveBtn, value, toastText, restartsBackend = false, acceptFolderDialogs = false }) {
     const original = await page.locator(field).inputValue();
     // A sentinel equal to the current value would hide a broken save button:
     // the reload would re-read the same old value and the persistence
@@ -177,6 +204,7 @@ async function assertSaveRestores(page, { field, saveBtn, value, toastText, rest
     // 1. Change → save → the frame must persist the NEW value.
     await setFieldValue(page, field, sentinel);
     await page.locator(saveBtn).click();
+    if (acceptFolderDialogs) await clickThroughFolderDialogs(page);
     await expectSaveToast(page, toastText);
     if (restartsBackend) await waitForBackendRestart();
     // Reload → the saved value should have persisted on the frame.  Wait for
@@ -191,6 +219,7 @@ async function assertSaveRestores(page, { field, saveBtn, value, toastText, rest
     //    restore can never silently leave the test config on the frame.
     await setFieldValue(page, field, original);
     await page.locator(saveBtn).click();
+    if (acceptFolderDialogs) await clickThroughFolderDialogs(page);
     await expectSaveToast(page, toastText);
     if (restartsBackend) await waitForBackendRestart();
     await page.reload();

@@ -12,6 +12,7 @@ version changing and the stack coming back healthy on the new release.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,12 +23,16 @@ from .rig import (
     SshTarget,
     boot_new_tree,
     installed_release,
+    is_version_folder,
     journal_gate_problems,
     ota_apply,
     prepare_image,
     resolve_ota_target,
+    run_functional_tests,
+    run_web_tests,
     update_status,
     verify_stack,
+    wait_for_processing_complete,
     wait_for_update,
 )
 
@@ -71,6 +76,11 @@ def scenario(
     ota_apply(rig_env, target)
     final_status = wait_for_update(pi, rig_env, previous=old_version, timeout=rig_env.ota_timeout)
     new_report = verify_stack(pi, timeout=rig_env.service_timeout)
+    # The post-OTA release gets a fresh first-boot processing pass on the
+    # preserved data tree; let it settle before the new-release tests run.
+    # (Deliberately NOT gated on the old side above — an old image may
+    # crash-loop its frontend and never fill a playlist.)
+    wait_for_processing_complete(pi)
     # The error gate scans only the post-OTA era: the OLD image's journal
     # legitimately contains crash-loop noise (the EGL defect), and the boot
     # journal is cumulative across both eras.  The backend's main-process
@@ -98,6 +108,12 @@ def scenario(
 def test_ota_installed_new_version(scenario: dict[str, Any]) -> None:
     new_release = scenario["new_release"]
     assert new_release, "live symlink is gone after the update"
+    # A dev/branch OTA lands in releases/<commit-hash>; a tagged one in
+    # releases/<tag>.  Both are valid release folders — recognise whichever the
+    # update targeted rather than assuming a tag.
+    assert is_version_folder(new_release), (
+        f"live release {new_release!r} is neither a tagged version nor a dev commit hash"
+    )
     assert new_release != scenario["old_release"], (
         f"live release did not change ({scenario['old_release']!r} → {new_release!r}); "
         "the update may have rolled back"
@@ -133,3 +149,30 @@ def test_ota_journal_clean(scenario: dict[str, Any], pi: SshTarget) -> None:
     backend's post-swap restart timestamp."""
     problems = journal_gate_problems(pi, since=scenario["new_era_since"])
     assert not problems, "journal error gate (post-OTA):\n  " + "\n  ".join(problems)
+
+
+# The two external suites run LAST in every scenario module (definition order
+# is run order), so the journal gate above only ever scans the scenario's own
+# era — never the service restarts / AP churn these suites deliberately cause.
+
+
+def test_web_ui_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The Playwright web-UI suite passes against the device in this scenario's state."""
+    problems = run_web_tests(rig_env, rig_known_hosts, label="ota-upgrade")
+    assert not problems, problems
+
+
+def test_functional_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The on-device functional suite passes against the device in this scenario's state."""
+    problems = run_functional_tests(rig_env, rig_known_hosts, label="ota-upgrade")
+    assert not problems, problems

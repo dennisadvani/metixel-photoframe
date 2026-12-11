@@ -14,6 +14,7 @@ that starts from nothing.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,12 +25,16 @@ from .rig import (
     SshTarget,
     assert_bare,
     boot_new_tree,
+    is_commit_dir,
     journal_gate_problems,
     prepare_image,
     run_bootstrap_install,
+    run_functional_tests,
+    run_web_tests,
     verify_stack,
     wait_for_boot,
     wait_for_bootstrap,
+    wait_for_processing_complete,
 )
 
 pytestmark = pytest.mark.pi
@@ -59,6 +64,10 @@ def scenario(
     # are looking at a freshly booted system before verifying.
     wait_for_boot(pi, rig_env)
     report = verify_stack(pi, timeout=rig_env.service_timeout)
+    # Let the freshly installed stack finish any first-boot media processing
+    # before the tests run.  A vanilla install has no sample media, so this
+    # resolves via the no-media grace path rather than hanging.
+    wait_for_processing_complete(pi)
     return {
         "prepared": prepared,
         "bare": bare,
@@ -75,10 +84,19 @@ def test_vanilla_booted_bare(scenario: dict[str, Any]) -> None:
 
 
 def test_bootstrap_installed_release(scenario: dict[str, Any]) -> None:
-    version = scenario["installed_version"]
-    assert version, "bootstrap.sh did not report an installed version"
+    reported = scenario["installed_version"]
+    assert reported, "bootstrap.sh did not report an installed version"
     live = scenario["report"]["version"]
-    assert live == version, f"live symlink {live!r} != bootstrap-reported version {version!r}"
+    assert live, "live symlink does not resolve to a release after bootstrap"
+    # A dev (or other non-tag) channel lands in a release folder named after the
+    # resolved commit hash, so the reported ref ("dev") legitimately differs from
+    # the live folder name ("0e867e4").  Accept an exact match (tagged release)
+    # or a live commit-hash folder (dev/branch install).
+    if live != reported:
+        assert is_commit_dir(live), (
+            f"live release {live!r} matches neither the reported version "
+            f"{reported!r} nor a commit-hash folder name"
+        )
 
 
 def test_bootstrap_stack_healthy(scenario: dict[str, Any]) -> None:
@@ -98,7 +116,11 @@ def test_no_journal_errors(scenario: dict[str, Any], pi: SshTarget) -> None:
 
 def test_bootstrap_layout(pi: SshTarget, scenario: dict[str, Any]) -> None:
     """The install produced the documented Blue/Green layout on the device."""
-    version = scenario["installed_version"]
+    # Check the ACTUAL live release folder (the live symlink's target), not the
+    # bootstrap-reported ref: a dev install reports "dev" but lands in
+    # releases/<commit-hash>, so the reported string is not a folder name.
+    version = scenario["report"]["version"]
+    assert version, "live symlink did not resolve to a release folder"
     checks = pi.run(
         f"test -d /opt/metixel/releases/{version} && echo RELEASE_OK || echo RELEASE_MISSING; "
         "test -L /opt/metixel/live && echo LINK_OK || echo LINK_MISSING; "
@@ -111,3 +133,30 @@ def test_bootstrap_layout(pi: SshTarget, scenario: dict[str, Any]) -> None:
     assert "LINK_OK" in out, f"live symlink missing:\n{out}"
     assert "DATA_OK" in out, f"data directory missing:\n{out}"
     assert "enabled" in out, f"metixel-backend not enabled:\n{out}"
+
+
+# The two external suites run LAST in every scenario module (definition order
+# is run order), so the journal gate above only ever scans the scenario's own
+# era — never the service restarts / AP churn these suites deliberately cause.
+
+
+def test_web_ui_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The Playwright web-UI suite passes against the device in this scenario's state."""
+    problems = run_web_tests(rig_env, rig_known_hosts, label="bootstrap")
+    assert not problems, problems
+
+
+def test_functional_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The on-device functional suite passes against the device in this scenario's state."""
+    problems = run_functional_tests(rig_env, rig_known_hosts, label="bootstrap")
+    assert not problems, problems

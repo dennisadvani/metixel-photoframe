@@ -17,6 +17,7 @@ Prerequisites (see ``testing/pi/README.md``):
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 from pathlib import Path
 
@@ -30,8 +31,86 @@ def _require(cond: bool, message: str) -> None:
         pytest.skip(message)
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Per-run selection of the rig's images and target branches/channels.
+
+    Each option overrides the corresponding ``testing/pi/.env`` value for a
+    single run, so a scenario can be aimed at a different image or branch
+    without editing the file (and without the choice leaking into other runs).
+    The branch-shaped options (``--ota-target``, ``--bootstrap-channel``) accept
+    a release tag, a branch name such as ``dev``, or a commit SHA — ``dev`` is
+    how you install unreleased fixes (e.g. the Mesa/EGL shim) that no stable
+    release carries yet.
+    """
+    group = parser.getgroup("metixel-pi-rig", "Metixel Pi netboot rig selection")
+    group.addoption(
+        "--image-new",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="scenario A image (overrides IMAGE_NEW): path to a pi-gen image",
+    )
+    group.addoption(
+        "--image-old",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="scenario B 'old' image (overrides IMAGE_OLD): path to a pi-gen image",
+    )
+    group.addoption(
+        "--image-vanilla",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="scenario C base image (overrides IMAGE_VANILLA): path to a vanilla OS image",
+    )
+    group.addoption(
+        "--ota-target",
+        action="store",
+        default=None,
+        metavar="REF",
+        help="scenario B OTA target (overrides OTA_TARGET_VERSION): a release tag, "
+        "a branch (e.g. dev), or a commit SHA",
+    )
+    group.addoption(
+        "--bootstrap-channel",
+        action="store",
+        default=None,
+        metavar="CHANNEL",
+        help="scenario C bootstrap channel (overrides BOOTSTRAP_CHANNEL): "
+        "stable | beta | dev — dev installs the latest dev branch, including "
+        "unreleased fixes such as the Mesa/EGL shim",
+    )
+    group.addoption(
+        "--bootstrap-local",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="scenario C: push this local bootstrap.sh instead of downloading it "
+        "(overrides BOOTSTRAP_LOCAL)",
+    )
+    group.addoption(
+        "--no-extra-suites",
+        action="store_true",
+        default=False,
+        help="skip the web-UI (Playwright) and on-device functional suites that "
+        "otherwise run after every scenario",
+    )
+
+
+#: CLI option → RigEnv field it overrides (see :func:`pytest_addoption`).
+_CLI_OVERRIDES: tuple[tuple[str, str], ...] = (
+    ("--image-new", "image_new"),
+    ("--image-old", "image_old"),
+    ("--image-vanilla", "image_vanilla"),
+    ("--ota-target", "ota_target_version"),
+    ("--bootstrap-channel", "bootstrap_channel"),
+    ("--bootstrap-local", "bootstrap_local"),
+)
+
+
 @pytest.fixture(scope="session")
-def rig_env() -> RigEnv:
+def rig_env(pytestconfig: pytest.Config) -> RigEnv:
     env_path = Path(__file__).parent / ".env"
     _require(
         env_path.is_file(),
@@ -50,6 +129,16 @@ def rig_env() -> RigEnv:
         if not value
     ]
     _require(not missing, f"testing/pi/.env is missing required values: {', '.join(missing)}")
+    # Per-run branch/image selection overrides the .env values (see
+    # pytest_addoption).  Only options actually passed on the command line are
+    # applied, so an unset option leaves the .env value untouched.
+    overrides = {
+        field: value
+        for option, field in _CLI_OVERRIDES
+        if (value := pytestconfig.getoption(option)) is not None
+    }
+    if overrides:
+        env = dataclasses.replace(env, **overrides)
     return env
 
 
@@ -60,6 +149,18 @@ def sudo_session() -> None:
         proc.returncode == 0,
         "workstation sudo session required (loop-mount + root rsync) — run: sudo -v",
     )
+
+
+@pytest.fixture(scope="session")
+def extra_suites(pytestconfig: pytest.Config) -> None:
+    """Skip gate for the post-scenario web-UI/functional suites.
+
+    The suites run after every scenario by default (they close the coverage
+    gap the rig tests cannot — real dashboard E2E and on-device hardware);
+    ``--no-extra-suites`` opts out for a quick iteration run.
+    """
+    if pytestconfig.getoption("--no-extra-suites"):
+        pytest.skip("--no-extra-suites given — web/functional suites disabled for this run")
 
 
 @pytest.fixture(scope="session")

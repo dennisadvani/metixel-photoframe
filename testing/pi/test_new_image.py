@@ -11,6 +11,7 @@ that the Dec-2026 Mesa/pi3d EGL regression used to crash-loop.
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -23,7 +24,10 @@ from .rig import (
     collect_findings,
     journal_gate_problems,
     prepare_image,
+    run_functional_tests,
+    run_web_tests,
     verify_stack,
+    wait_for_processing_complete,
     wait_for_slideshow_evidence,
 )
 
@@ -45,6 +49,10 @@ def scenario(
     )
     boot = boot_new_tree(pi, rig_env, known_hosts=rig_known_hosts)
     report = verify_stack(pi, timeout=rig_env.service_timeout)
+    # Let the device finish first-boot media processing before any test runs —
+    # otherwise tests race the optimisation queue (the display stays on the boot
+    # screen until the playlist fills).
+    wait_for_processing_complete(pi)
     return {"prepared": prepared, "boot": boot, "report": report}
 
 
@@ -115,3 +123,30 @@ def test_image_health_findings(scenario: dict[str, Any], pi: SshTarget) -> None:
     findings = collect_findings(pi)
     if findings:
         warnings.warn("image health findings:\n  - " + "\n  - ".join(findings), stacklevel=1)
+
+
+# The two external suites run LAST in every scenario module (definition order
+# is run order), so the journal gate above only ever scans the scenario's own
+# era — never the service restarts / AP churn these suites deliberately cause.
+
+
+def test_web_ui_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The Playwright web-UI suite passes against the device in this scenario's state."""
+    problems = run_web_tests(rig_env, rig_known_hosts, label="new-image")
+    assert not problems, problems
+
+
+def test_functional_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The on-device functional suite passes against the device in this scenario's state."""
+    problems = run_functional_tests(rig_env, rig_known_hosts, label="new-image")
+    assert not problems, problems

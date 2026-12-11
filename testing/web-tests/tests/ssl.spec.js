@@ -82,6 +82,27 @@ async function waitApi(page, predicate, what, timeoutMs = 30_000) {
     return status;
 }
 
+// The nginx systemd unit can report `active` before its worker has finished
+// binding :443, so a single-shot TLS GET right after waitApi can hit
+// ECONNREFUSED mid-startup.  Poll the TLS health endpoint until it answers ok
+// (or the deadline passes), absorbing that startup window.  If TLS never comes
+// up the loop still fails after the timeout with the last concrete error.
+async function waitTlsHealth(page, url, timeoutMs = 30_000) {
+    const deadline = Date.now() + timeoutMs;
+    let lastErr = null;
+    while (Date.now() <= deadline) {
+        try {
+            const resp = await page.request.get(url);
+            if (resp.ok()) return resp;
+            lastErr = new Error(`TLS health returned HTTP ${resp.status()}`);
+        } catch (err) {
+            lastErr = err;
+        }
+        await page.waitForTimeout(500);
+    }
+    throw new Error(`TLS :443 never became ready: ${lastErr ? lastErr.message : "unknown error"}`);
+}
+
 async function apiDeleteCa(page, name) {
     await page.request.delete(`/api/ssl/ca/${encodeURIComponent(name)}`);
 }
@@ -312,8 +333,9 @@ test.describe("enable cycle (real nginx + iptables hand-off)", () => {
             const health = await page.request.get("/api/health");
             expect(health.ok()).toBeTruthy();
             // ...and over TLS on 443 (self-signed accepted by this context).
+            // Polled: the nginx unit can report active before :443 is bound.
             const httpsBase = page.url().replace(/^http:/, "https:");
-            const tlsHealth = await page.request.get(new URL("/api/health", httpsBase).href);
+            const tlsHealth = await waitTlsHealth(page, new URL("/api/health", httpsBase).href);
             expect(tlsHealth.ok(), "dashboard must be served over TLS :443").toBeTruthy();
 
             // NOTE: the HTTP→HTTPS redirect is deliberately NOT toggled here.
