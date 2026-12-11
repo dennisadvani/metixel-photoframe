@@ -181,6 +181,80 @@ class TestIsWifiConnected:
         assert nm.is_wifi_connected() is False
 
 
+class TestConnectedStateMatching:
+    """nmcli reports ``connected (externally)`` when another manager owns the
+    link — e.g. systemd-networkd configuring eth0 from the netboot kernel's
+    ``ip=dhcp`` parameter.  Exact ``== "connected"`` matching missed that
+    state and reported a healthy upstream as disconnected: the dashboard
+    showed "disconnected" and the captive-portal AP fallback fired on a
+    working network."""
+
+    @pytest.mark.parametrize(
+        ("state", "expected"),
+        [
+            ("connected", True),
+            ("connected (externally)", True),
+            ("connecting", False),
+            ("connecting (getting IP configuration)", False),
+            ("disconnected", False),
+            ("unavailable", False),
+            ("unmanaged", False),
+            ("sleeping", False),
+        ],
+    )
+    def test_is_connected_state(self, state: str, expected: bool) -> None:
+        assert nm._is_connected_state(state) is expected
+
+    def test_is_connected_accepts_externally_managed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        run, _ = _fake_run(stdout="lo:unmanaged\neth0:connected (externally)\n")
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        monkeypatch.setattr(nm, "_interface_has_real_ip", lambda _dev: True)
+        assert nm.is_connected() is True
+
+    def test_is_connected_still_rejects_ap_only_ip(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The external state alone is not enough — the AP-subnet IP guard
+        # still applies, so the captive portal's own IP never counts as uplink.
+        run, _ = _fake_run(stdout="lo:unmanaged\neth0:connected (externally)\n")
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        monkeypatch.setattr(nm, "_interface_has_real_ip", lambda _dev: False)
+        assert nm.is_connected() is False
+
+    def test_is_ethernet_connected_accepts_externally_managed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run, _ = _fake_run(stdout="eth0:ethernet:connected (externally)\n")
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        assert nm.is_ethernet_connected() is True
+
+    def test_is_wifi_connected_accepts_externally_managed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run, _ = _fake_run(stdout="wlan0:wifi:connected (externally)\n")
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        assert nm.is_wifi_connected() is True
+
+    def test_get_connection_status_accepts_externally_managed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if cmd[4:6] == ["device", "status"]:
+                stdout = "lo:unmanaged\neth0:ethernet:connected (externally)\n"
+            elif len(cmd) > 3 and cmd[3] == "GENERAL.CONNECTION":
+                stdout = "GENERAL.CONNECTION:Wired connection 1\n"
+            elif len(cmd) > 3 and cmd[3] == "IP4.ADDRESS":
+                stdout = "IP4.ADDRESS[1]:192.168.1.50/24\n"
+            else:
+                stdout = ""
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        monkeypatch.setattr(nm.subprocess, "run", fake_run)
+        status = nm.get_connection_status()
+        assert status["connected"] is True
+        assert status["interface"] == "eth0"
+        assert status["interface_type"] == "ethernet"
+        assert status["ip"] == "192.168.1.50"
+
+
 class TestFindRfkillBinary:
     """The rfkill binary lives in /usr/sbin, which is NOT on the PATH of a
     non-login shell — the original cause of a silent WiFi-enablement failure.

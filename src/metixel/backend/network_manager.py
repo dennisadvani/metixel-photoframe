@@ -96,6 +96,19 @@ def _split_terse(line: str, maxsplit: int = -1) -> list[str]:
     return fields
 
 
+def _is_connected_state(state: str) -> bool:
+    """Whether an nmcli device STATE means the link is genuinely up.
+
+    NetworkManager reports ``connected`` for devices it manages itself, but
+    ``connected (externally)`` when another manager owns the link — e.g.
+    systemd-networkd configuring eth0 from the netboot kernel's ``ip=dhcp``
+    parameter.  Both are real upstream connectivity; an exact
+    ``state == "connected"`` match misses the external case and reports a
+    healthy link as disconnected (triggering the captive-portal AP fallback).
+    """
+    return state == "connected" or state.startswith("connected ")
+
+
 def is_wifi_radio_enabled() -> bool:
     """Check whether the Wi-Fi radio is enabled at the OS level.
 
@@ -358,7 +371,7 @@ def is_connected() -> bool:
                 dev, state = parts[0], parts[1]
                 # Exclude the AP's own IP — 192.168.42.x is the
                 # captive portal subnet, not a real upstream link.
-                if dev != "lo" and state == "connected" and _interface_has_real_ip(dev):
+                if dev != "lo" and _is_connected_state(state) and _interface_has_real_ip(dev):
                     return True
         return False
     except Exception:
@@ -382,7 +395,7 @@ def is_ethernet_connected() -> bool:
         )
         for line in result.stdout.strip().splitlines():
             parts = _split_terse(line)
-            if len(parts) >= 3 and parts[1] == "ethernet" and parts[2] == "connected":
+            if len(parts) >= 3 and parts[1] == "ethernet" and _is_connected_state(parts[2]):
                 return True
         return False
     except Exception:
@@ -406,7 +419,7 @@ def is_wifi_connected() -> bool:
         )
         for line in result.stdout.strip().splitlines():
             parts = _split_terse(line)
-            if len(parts) >= 3 and parts[1] == "wifi" and parts[2] == "connected":
+            if len(parts) >= 3 and parts[1] == "wifi" and _is_connected_state(parts[2]):
                 return True
         return False
     except Exception:
@@ -793,7 +806,7 @@ def get_connection_status() -> dict[str, Any]:
             parts = _split_terse(line)
             if len(parts) >= 3:
                 dev, dev_type, state = parts[0], parts[1], parts[2]
-                if dev != "lo" and state == "connected":
+                if dev != "lo" and _is_connected_state(state):
                     connected_ifaces.append(
                         {
                             "device": dev,
