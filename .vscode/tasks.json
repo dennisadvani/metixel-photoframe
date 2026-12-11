@@ -411,6 +411,20 @@
 			"problemMatcher": []
 		},
 		{
+			"label": "[Pi] Shut Down + Power Off",
+			"detail": "Rig Pi only — the target comes from testing/pi/.env, not the picker. Cleanly shuts the Pi down over SSH (systemd syncs and unmounts the NFS root), waits for it to stop answering, then cuts mains power via the Tasmota smart plug (MAC-verified first) — a halted Pi keeps its power rails live, so the plug is what actually turns it off. Idempotent: an already-off device goes straight to the plug. Power it back up with '[Pi] Netboot Pi With Image' (it power-cycles through the same plug, so it works from a powered-off state).",
+			"type": "shell",
+			"command": "${workspaceFolder}/.venv/bin/python -m testing.pi.power_off",
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"presentation": {
+				"reveal": "always",
+				"clear": true
+			},
+			"problemMatcher": []
+		},
+		{
 			"label": "[Local] Run Backend",
 			"detail": "Runs the metixel backend daemon on this PC (scans media, builds the playlist, serves the web UI on :8080).",
 			"type": "shell",

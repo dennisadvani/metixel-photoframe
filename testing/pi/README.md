@@ -95,6 +95,16 @@ them, and the LAN DNS doesn't carry the lease).  So:
 The plug is driven over its HTTP console API (`GET /cm?cmnd=<urlencoded>`,
 Tasmota 10.x); `Power OFF` → wait `TASMOTA_OFF_WAIT` → `Power ON` is one cycle.
 
+The same plug (and the same MAC gate) backs the **clean power-off** path:
+`python -m testing.pi.power_off` — wrapped by the VS Code task **[Pi] Shut
+Down + Power Off** — first shuts the Pi down over SSH (systemd syncs and
+unmounts the NFS root, so the NAS export never sees a dirty unmount), then
+cuts the relay.  A halted Pi keeps its power rails live, so the plug cut is
+what actually turns it off; the task is idempotent and works on an
+already-off device.  The matching power-on is **[Pi] Netboot Pi With Image**,
+which power-cycles through the same plug and therefore also boots a
+powered-off rig.
+
 ## Prerequisites
 
 1. **A netbooting Pi rig** — building one from scratch (DHCP option 66, TFTP

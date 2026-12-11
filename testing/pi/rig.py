@@ -1084,6 +1084,65 @@ def power_cycle_pi(pi: SshTarget, env: RigEnv, *, known_hosts: Path) -> dict[str
     return wait_for_boot(pi, env)
 
 
+#: How long :func:`shutdown_pi` waits for the device to stop answering SSH
+#: after requesting the shutdown.  A healthy Pi stops within seconds; the
+#: bound only matters for a hung shutdown.
+_SHUTDOWN_DOWN_TIMEOUT = 90
+
+#: Extra wait after SSH stops answering, before cutting power: the final
+#: ``systemd-shutdown`` phase (sync + unmount of the NFS root) runs after
+#: sshd itself is gone, and cutting power mid-unmount is exactly what the
+#: clean-shutdown step exists to avoid.
+_SHUTDOWN_GRACE = 10
+
+
+def shutdown_pi(
+    pi: SshTarget,
+    env: RigEnv,
+    *,
+    known_hosts: Path,
+    down_timeout: int = _SHUTDOWN_DOWN_TIMEOUT,
+) -> dict[str, Any]:
+    """Cleanly shut the Pi down over SSH, then cut its mains power via the plug.
+
+    Order matters: ``sudo poweroff`` lets systemd sync and unmount the NFS
+    root before the rails go, so the NAS-side export never sees a dirty
+    unmount; the plug cut that follows is what actually turns the board off
+    (a halted Pi keeps its power rails live).  The plug is MAC-verified
+    first — the same gate every other power action passes — and the SSH host
+    key is forgotten afterwards, like every other power operation.
+
+    Idempotent: a device already unreachable skips the shutdown entirely and
+    goes straight to the plug.  Without ``TASMOTA_HOST`` the device is left
+    halted but still powered (``method: "halt-only"``).  Returns
+    ``{"method", "state"}`` where state is ``"down"`` (shutdown completed),
+    ``"already-off"`` (was unreachable up front) or ``"still-answering"``
+    (kept answering SSH until *down_timeout* — the shutdown may have hung;
+    the power cut happens anyway).
+    """
+    if pi.run("true", timeout=10).ok:
+        # Best effort: the connection may die mid-command as sshd stops —
+        # that IS the shutdown starting.
+        pi.run("sudo -n poweroff", timeout=20)
+        state = "still-answering"
+        deadline = time.monotonic() + down_timeout
+        while time.monotonic() < deadline:
+            if not pi.run("true", timeout=10).ok:
+                state = "down"
+                break
+            time.sleep(2)
+        if state == "down":
+            time.sleep(_SHUTDOWN_GRACE)  # let the final sync + unmount finish
+    else:
+        state = "already-off"
+    if not env.tasmota_host:
+        return {"method": "halt-only", "state": state}
+    verify_plug(env)
+    tasmota_command(env, "Power OFF")
+    forget_host_key(known_hosts)
+    return {"method": "tasmota-plug", "state": state}
+
+
 # ---------------------------------------------------------------------------
 # Boot + stack verification
 # ---------------------------------------------------------------------------
