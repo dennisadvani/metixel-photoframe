@@ -119,6 +119,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   orientation turns them a quarter, because layout used the unrotated size.
 - A photo needing rotation was rejected ("Image optimisation failed") if any
   unrelated EXIF tag was malformed. Such photos now play, preview and rotate.
+- **DSI panels (Raspberry Pi Touch Display 2) now work.** Built-in DSI/DPI
+  panels have no EDID, so `cage_launch.sh` and
+  `WlrOutput.disable_empty_outputs()` treated them as phantom HDMI ports and
+  switched them off. Cage was left with no output and the frontend restarted
+  in a loop (screen flicker, slideshow never appeared). DSI/DPI outputs are
+  now never disabled, and `DisplayPower` accepts a DSI/DPI connector without
+  an EDID.
+- **Display sleep on DSI panels.** `DisplayPower.set()` now tries the panel
+  backlight (`/sys/class/backlight/*/bl_power`) first, so sleep schedules work
+  without removing cage's only output. HDMI-only frames have no backlight
+  device and keep the existing behaviour.
 
 ## [1.2.6]
 
