@@ -120,10 +120,13 @@ NOISE_PATTERNS=(
 
 #: Informational counters: expected to appear, and worth watching, but not failures.
 #: A strict album sync deletes media the queue has already picked up, so "gone" lines are
-#: the honest version of what used to be a traceback per file.
+#: the honest version of what used to be a traceback per file.  "too small for the GPU" is
+#: the frame upsampling a 1px image instead of going black on it.
 INFO_PATTERNS=(
     '\[OPTQ\] (IMG|VID) gone'
     'State: '
+    'Slide is no longer on disk'
+    'too small for the GPU'
 )
 
 #: Count journal lines for a unit inside one run's window.
@@ -213,11 +216,25 @@ done
 if [[ "${WITH_WEB}" -eq 1 && "${overall}" -eq 0 ]]; then
     echo ""
     echo "############### WEB SUITE (Playwright) against http://${PI_HOST}"
+    web_since=$(ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "date +%Y-%m-%dT%H:%M:%S")
     (cd "${REPO_ROOT}/testing/web-tests" && METIXEL_URL="http://${PI_HOST}" \
         npx playwright test) >"${LOG_DIR}/web.log" 2>&1
     web_rc=$?
     echo "    rc=${web_rc}   log: ${LOG_DIR}/web.log"
     tail -15 "${LOG_DIR}/web.log" | sed 's/^/      /'
+    # The web suite uploads and deletes real media through the dashboard, so the frame's
+    # log during it is part of the gate: the 1x1 fixtures and the delete-and-reload cycles
+    # are exactly the paths the functional suites cannot reach.
+    echo "    journal for the web run (noise that must stay at zero):"
+    for pat in "${NOISE_PATTERNS[@]}"; do
+        journal_count metixel-backend "${web_since}" "${pat}"
+        journal_count metixel-cage.service "${web_since}" "${pat}"
+    done
+    echo "    journal for the web run (informational):"
+    for pat in "${INFO_PATTERNS[@]}"; do
+        journal_count metixel-backend "${web_since}" "${pat}"
+        journal_count metixel-cage.service "${web_since}" "${pat}"
+    done
     if [[ "${web_rc}" -ne 0 ]]; then
         overall=1
     fi
