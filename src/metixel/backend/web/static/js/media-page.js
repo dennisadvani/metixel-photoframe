@@ -244,6 +244,17 @@ import {
                     + '<img src="' + escapeHtml(item.thumbnail_url) + '" alt="' + escapeHtml(item.name) + '" loading="lazy"'
                     + ' onerror="this.parentElement.style.display=\'none\'" />'
                     + '</div>';
+            } else {
+                // Media that exists but has no thumbnail yet — a file the pipeline has not
+                // reached, or one whose thumbnail went with a cache clear.  Rendering no
+                // thumbnail at all makes the grid re-flow when the picture appears, and the
+                // thumbnail element is what hover-preview, opening the picture and the rotate
+                // affordance hang off, so the tile silently gains and loses behaviour too.
+                // Keep the geometry and say what the state is.
+                thumbHtml = '<div class="media-thumb media-thumb--empty"'
+                    + ' title="No thumbnail generated yet">'
+                    + '<span class="material-symbols-outlined">image</span>'
+                    + '</div>';
             }
 
             // Build type + status badges
