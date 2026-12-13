@@ -53,7 +53,7 @@ scripts/run_functional_tests.sh <pi-host> [<pi-user>] [--wifi-only]
 | `test_mqtt.py` | MQTT / Home Assistant: config round-trips through the API, `/api/system/mqtt-status` reports a sane state, direct broker connectivity (needs broker credentials in `.env`) |
 | `test_ddc.py` | DDC/CI monitor control end-to-end via `/api/ddc/*` against real hardware: each write verified by polled readback, values captured before destructive steps and restored, factory-reset test last and verified against a pre-reset capture |
 | `test_device_password.py` | Synced device password: console (`chpasswd`) + Samba (`smbpasswd`) change together; the restore step **raises** if the original password did not take effect (a leaked test password fails the run, never prints) |
-| `test_google_photos.py` | Google Photos source: OAuth token round-trips through the API, the source status endpoint reports a sane state (needs credentials in `.env`) |
+| `test_google_photos.py` | Google Photos source: OAuth token round-trips through the API, the source status endpoint reports a sane state, downloads land in per-album folders, and a strict sync mirrors the configured album — switching albums deletes the previous album's files *and* its folder (needs credentials in `.env`) |
 | `test_ssl.py` | HTTPS enable/disable through the API + nginx host state: cert generate/upload paths, site config applied, HTTP redirect follows `web.https_enabled` |
 
 ### Host state the network suites depend on
@@ -91,6 +91,27 @@ sudo systemctl restart metixel-cage.service metixel-backend
 sudo systemctl stop hostapd dnsmasq; sudo nmcli device set wlan0 managed yes  # wlan0 still an AP?
 sudo reboot                                                                  # radio/driver genuinely wedged
 ```
+
+### Host state the media-sync suites depend on
+
+`test_google_photos.py` and `test_immich.py` rewrite `sync.*` config and write real files
+under `/opt/metixel/data/media/sync/`, so what a previous run left there is part of the
+state the next run reads:
+
+* **An `album_*` folder is an assertion.** The strict-mirror test switches the frame from a
+  first album to a second and then requires the first album's folder to be gone.  A folder
+  left behind by an interrupted run is indistinguishable from an album that still has media
+  in it, so it must not be left behind: a strict sync now removes the folder it emptied and
+  reports it as a sync error if something is still in the way, instead of suppressing the
+  failed `rmdir()` and leaving the next run to wonder why the folder exists.
+* **Queue noise is a test signal.** On a live frame the suites delete a lot of media while
+  the optimisation queue is working through it.  A queued file that has already gone is
+  dropped (`[OPTQ] IMG gone`) rather than marked `failed`: the old behaviour wrote one
+  `Failed to process image` traceback per pruned photo, which looked exactly like the media
+  pipeline breaking, and left `failed` entries for files that no longer exist.
+* **Do not hand-clean `media/sync/` between runs.** The suites compare the on-disk set with
+  the library the API reports; deleting files out from under the watcher leaves the two
+  disagreeing in ways that read as product failures.  Teardown is the suites' job.
 
 ### Planned (high value)
 
