@@ -61,6 +61,13 @@ BASE = f"http://127.0.0.1:{BACKEND_PORT}"
 #: How long to allow the direct broker connect to settle (seconds).
 _CONNECT_WAIT = 30
 
+#: TCP-connect attempts before giving up.  A single transient timeout against
+#: the broker once failed an otherwise-green functional run (the broker host
+#: stopped answering SYNs for a few minutes while everything else on the LAN
+#: was fine), so a small retry budget absorbs those hiccups — a genuinely dead
+#: broker still fails the test after the last attempt.
+_CONNECT_ATTEMPTS = 3
+
 
 def _broker_connects(
     broker: str, port: int, username: str, password: str, timeout: int = _CONNECT_WAIT
@@ -70,6 +77,12 @@ def _broker_connects(
     Returns the CONNACK result: ``'connected'`` on success, ``'auth_error'``
     when the broker rejects credentials (CONNACK 4/5), or ``'not_responding'``
     when no CONNACK arrives within *timeout*.
+
+    A TCP-level failure (timeout/refused/unreachable) is retried up to
+    ``_CONNECT_ATTEMPTS`` times before the last error is raised — the broker
+    host has been observed to stop answering SYNs transiently, and one
+    hiccup should not fail an otherwise-green run.  A genuinely dead broker
+    still fails the test.
 
     This exercises the broker + credentials exactly like the real backend
     would, but from the test process — no service restart required.
@@ -93,22 +106,48 @@ def _broker_connects(
     kwargs: dict = {}
     if hasattr(mqtt_client, "CallbackAPIVersion"):
         kwargs["callback_api_version"] = mqtt_client.CallbackAPIVersion.VERSION2
-    client = mqtt_client.Client(**kwargs, client_id="metixel-functional-test")
-    client.on_connect = _on_connect  # type: ignore[attr-defined]
-    if username:
-        client.username_pw_set(username, password or "")  # type: ignore[attr-defined]
 
-    client.connect(broker, port, keepalive=15)  # type: ignore[attr-defined]
-    client.loop_start()  # type: ignore[attr-defined]
+    last_error: BaseException | None = None
+    for attempt in range(1, _CONNECT_ATTEMPTS + 1):
+        result[0] = "error"
+        client = mqtt_client.Client(**kwargs, client_id="metixel-functional-test")
+        client.on_connect = _on_connect  # type: ignore[attr-defined]
+        if username:
+            client.username_pw_set(username, password or "")  # type: ignore[attr-defined]
 
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and result[0] == "error":
-        time.sleep(0.2)
+        try:
+            client.connect(broker, port, keepalive=15)  # type: ignore[attr-defined]
+        except OSError as exc:
+            # TCP-level failure (timeout/refused/unreachable): the broker or
+            # the LAN path glitched.  Retry within the attempt budget before
+            # giving up.
+            last_error = exc
+            logger.warning(
+                "Broker TCP connect attempt %d/%d to %s:%s failed: %s",
+                attempt,
+                _CONNECT_ATTEMPTS,
+                broker,
+                port,
+                exc,
+            )
+            time.sleep(2)
+            continue
 
-    client.loop_stop()  # type: ignore[attr-defined]
-    with contextlib.suppress(Exception):
-        client.disconnect()  # type: ignore[attr-defined]
-    return result[0]
+        client.loop_start()  # type: ignore[attr-defined]
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and result[0] == "error":
+            time.sleep(0.2)
+
+        client.loop_stop()  # type: ignore[attr-defined]
+        with contextlib.suppress(Exception):
+            client.disconnect()  # type: ignore[attr-defined]
+        return result[0]
+
+    # Every attempt failed at the TCP level — surface the last error so the
+    # test fails exactly like a single-shot connect would have.
+    assert last_error is not None  # noqa: S101  (loop always sets it before falling through)
+    raise last_error
 
 
 def _api_get(path: str) -> dict:

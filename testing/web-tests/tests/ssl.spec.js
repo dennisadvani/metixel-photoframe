@@ -332,6 +332,22 @@ test.describe("enable cycle (real nginx + iptables hand-off)", () => {
         try {
             await goToPage(page, "system");
 
+            // Determinism: the enable POST carries whatever #cfg-https-redirect
+            // shows, so a device with a persisted redirect_http_to_https=true
+            // would flip port 80 into a 308→https redirect mid-cycle and block
+            // the rest of the test with the connection overlay (see the note
+            // below).  #https-status is rendered AFTER both checkboxes are set
+            // (ssl-page.js _renderStatus), so waiting for it rules out the
+            // load race; setting .checked programmatically fires no change
+            // event, so no stray /ssl/redirect call is made and the enable
+            // carries redirect=false regardless of the persisted preference.
+            await expect(page.locator("#https-status")).toContainText(/HTTPS is off/, {
+                timeout: 20_000,
+            });
+            await page.locator("#cfg-https-redirect").evaluate((el) => {
+                el.checked = false;
+            });
+
             // -- Enable via the checkbox (auto-generates a cert if needed) ----
             await page.locator("#cfg-https-enabled").check();
             await expect(page.locator(".toast").first()).toContainText(/HTTPS enabled/i, {

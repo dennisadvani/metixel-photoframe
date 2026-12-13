@@ -2,9 +2,45 @@
 // Targets a LIVE frame — every page/field here is the real SPA served by
 // the frame's backend (see playwright.config.js for METIXEL_URL).
 const { expect } = require("@playwright/test");
-const { waitForHealth, isHealthy } = require("../ssh-utils");
+const { waitForHealth, isHealthy, getFrameHealth } = require("../ssh-utils");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Wait until the backend is up AND has no restart still scheduled.
+ *
+ * Saving pipeline-affecting settings restarts the backend ~2 s AFTER the save's
+ * own response has flushed (routes/config.py → schedule_sudo).  So a health
+ * probe taken immediately after such a save answers "healthy" about the server
+ * that is about to be replaced, and the restart lands inside whichever test
+ * runs next — the single most confusing failure shape this suite has.
+ *
+ * The backend now publishes that schedule as `restart_pending`, so settling is a
+ * check instead of a guessed sleep.  Older backends omit the field, which is
+ * treated as "nothing pending": the requirement then degrades to two consecutive
+ * successful probes (a restart in flight breaks the streak).
+ */
+async function waitForBackendSettled(timeoutMs = 45_000) {
+    const deadline = Date.now() + timeoutMs;
+    let streak = 0;
+    while (Date.now() < deadline) {
+        const health = getFrameHealth();
+        if (!health) {
+            streak = 0;
+            await sleep(2000);
+            continue;
+        }
+        if (health.restart_pending) {
+            streak = 0;
+            await sleep(2000);
+            continue;
+        }
+        streak += 1;
+        if (streak >= 2) return true;
+        await sleep(500);
+    }
+    return false;
+}
 
 // Navigating can lose a race with the frame's server and fail with a raw
 // transport error (`net::ERR_CONNECTION_REFUSED` / `_RESET`) instead of an HTTP
@@ -24,6 +60,12 @@ const _TRANSIENT_NAV_ERROR =
 // Navigate to a hash-based SPA route and wait until the page section is
 // active and the API connection overlay has cleared.
 async function goToPage(page, pageName) {
+    // Settle BEFORE navigating: the previous test may have saved a setting that
+    // restarts the backend a couple of seconds after its own response.  The
+    // retry loop below is the backstop for a race that slips through, not the
+    // plan — every navigation eating a transport error and retrying is what made
+    // failures move between tests run to run.
+    await waitForBackendSettled();
     for (let attempt = 0; ; attempt++) {
         try {
             await page.goto("/#" + pageName);
@@ -234,5 +276,6 @@ module.exports = {
     relevantErrors,
     assertSaveRestores,
     waitForBackendRestart,
+    waitForBackendSettled,
 };
 

@@ -41,6 +41,7 @@ import os
 import subprocess
 import time
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -66,10 +67,16 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def _wait_for_connected(timeout: int = _CONNECT_WAIT) -> bool:
-    """Poll nm.is_connected() until the Wi-Fi link is up or timeout."""
+    """Poll until the Wi-Fi LINK specifically is up, or timeout.
+
+    ``nm.is_connected()`` accepts any interface with a real IP — Ethernet
+    included — and this suite keeps Ethernet up for SSH control, so it would
+    report "connected" no matter what Wi-Fi did.  ``is_wifi_connected()`` is the
+    assertion the suite actually needs.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if nm.is_connected():
+        if nm.is_wifi_connected():
             return True
         time.sleep(2)
     return False
@@ -83,6 +90,52 @@ def _wait_for_ap(timeout: int = _AP_WAIT) -> bool:
             return True
         time.sleep(2)
     return False
+
+
+def _ensure_ap_down(reason: str) -> None:
+    """Stop a leftover AP so that a LIVE Wi-Fi scan is legal.
+
+    scan_networks() refuses to scan while hostapd broadcasts (it would drop
+    captive-portal clients) and serves its cached pre-scan instead — a cache
+    this freshly started pytest process does not have.  An AP left up by an
+    earlier run therefore used to make the scan test fail with an empty list.
+    """
+    if not nm.is_ap_mode_active():
+        return
+    logger.warning("AP is active (%s) — stopping it so a live scan is possible", reason)
+    nm.stop_ap_mode()
+    deadline = time.monotonic() + _AP_WAIT
+    while time.monotonic() < deadline:
+        if not nm.is_ap_mode_active():
+            time.sleep(3)  # wlan0 needs a moment back in managed mode
+            return
+        time.sleep(2)
+    pytest.fail(
+        "hostapd could not be stopped — a live Wi-Fi scan is impossible while the "
+        "AP is broadcasting. Check `systemctl status hostapd` on the Pi."
+    )
+
+
+def _scan_until_found(ssid: str, attempts: int = 2) -> list[dict[str, Any]]:
+    """scan_networks() until *ssid* shows up, or attempts run out.
+
+    A single scan is now internally patient, but the radio still needs a moment
+    after an AP teardown, so one more bounded round keeps the test honest about
+    the environment instead of about a 2-second window.
+    """
+    networks: list[dict[str, Any]] = []
+    for attempt in range(1, attempts + 1):
+        networks = nm.scan_networks()
+        if any(n.get("ssid") == ssid for n in networks):
+            return networks
+        logger.warning(
+            "scan attempt %d/%d found %d network(s), not %r",
+            attempt,
+            attempts,
+            len(networks),
+            ssid,
+        )
+    return networks
 
 
 def _list_wifi_connections() -> list[str]:
@@ -225,7 +278,11 @@ def test_wifi_scan_finds_test_network(wifi_creds: dict[str, str]) -> None:
         "Turn it on from the web UI (Network -> WiFi Radio), or run "
         "`sudo rfkill unblock wifi && sudo nmcli radio wifi on`."
     )
-    networks = nm.scan_networks()
+    # An AP left up by an earlier run makes a live scan impossible, so clear it
+    # before asking for one.
+    _ensure_ap_down("left over from an earlier run")
+
+    networks = _scan_until_found(wifi_creds["ssid"])
     ssids = {n["ssid"] for n in networks}
     assert wifi_creds["ssid"] in ssids, (
         f"test SSID {wifi_creds['ssid']!r} not found in scan; found: {sorted(ssids)}"
@@ -291,6 +348,13 @@ def test_connect_transitions_to_connected_and_generates_welcome(
 
     # Connect to the test network (stops the AP, connects WiFi).
     ok, message = nm.connect_to_network(wifi_creds["ssid"], wifi_creds["password"])
+    if not ok and "no network with ssid" in message.lower():
+        # Leaving AP mode hands wlan0 back to NetworkManager, and the chip needs
+        # a moment before its scan list is populated again.  One bounded retry
+        # (with a fresh scan) separates that race from a genuinely wrong SSID.
+        logger.warning("connect failed (%s) — rescanning and retrying once", message)
+        _scan_until_found(wifi_creds["ssid"])
+        ok, message = nm.connect_to_network(wifi_creds["ssid"], wifi_creds["password"])
     assert ok, f"connect_to_network failed: {message}"
     assert _wait_for_connected(), "Wi-Fi did not reach a connected state in time"
 

@@ -14,6 +14,11 @@ import subprocess
 import time
 
 import pytest
+from conftest import (
+    raise_ap_through_backend,
+    stop_ap_through_backend,
+    wait_ap_broadcast,
+)
 
 from metixel.backend import network_manager as nm
 
@@ -38,8 +43,24 @@ def _wait_for_ap(timeout: int = _AP_WAIT) -> bool:
 
 
 def test_ap_start_broadcasts() -> None:
-    """Starting AP mode must bring up hostapd and the AP subnet."""
-    assert nm.start_ap_mode(), "start_ap_mode() returned False"
+    """Raising the AP must put hostapd, the interface, and the AP subnet up.
+
+    Driven THROUGH the backend, for the same reason ``test_ap_dhcp.py``'s fixture is:
+    the daemon's NetworkController polls ``systemctl is-active hostapd`` every 5s and
+    reads a unit disappearing as "AP died unexpectedly" → AP_EXHAUSTED (terminal).  A
+    test raising hostapd in its own process is a second controller on the same unit,
+    and the daemon then tears down the very AP the test is asserting on — which is how
+    these tests came to fail as "hostapd broadcasts ''" on a healthy device.
+
+    The assertions still check the real hostapd unit, the real interface, and the real
+    AP address: only the *trigger* goes through the controller.
+    """
+    ok, detail = raise_ap_through_backend()
+    assert ok, (
+        f"the backend could not raise the AP: {detail}\n"
+        "This suite needs the running backend in network test mode — run it via "
+        "scripts/run_functional_tests.sh."
+    )
 
     assert _wait_for_ap(), "hostapd did not become active in time"
 
@@ -47,11 +68,16 @@ def test_ap_start_broadcasts() -> None:
     result = _run(["systemctl", "is-active", nm.HOSTAPD_UNIT])
     assert result.stdout.strip() == "active", "hostapd is not active"
 
-    # wlan0 must be in master (AP) mode.  iw lives in /usr/sbin, which is not
-    # on the pi user's PATH — use the full path (read-only query, no sudo).
-    result = _run(["/usr/sbin/iw", "dev", "wlan0", "info"])
-    assert "type AP" in result.stdout or "type master" in result.stdout, (
-        "wlan0 is not in AP/master mode"
+    # wlan0 must be in master (AP) mode.  This is the assertion that matters: hostapd
+    # reports AP-ENABLED even when the driver left the interface in managed mode, in
+    # which case the frame shows a PIN for a network no client can see.  iw lives in
+    # /usr/sbin, which is not on the pi user's PATH — use the full path (read-only
+    # query, no sudo).
+    observed = wait_ap_broadcast()
+    assert observed is not None, "wlan0's interface mode could not be read (`iw dev wlan0 info`)"
+    assert observed[0], (
+        f"wlan0 never entered AP/master mode (SSID on air: {observed[1]!r}). Diagnostics: "
+        "`iw dev wlan0 info`, `sudo journalctl -u hostapd -n 30`, `iw dev wlan0 get power_save`"
     )
 
     # The AP subnet IP must be present.
@@ -61,7 +87,8 @@ def test_ap_start_broadcasts() -> None:
 
 def test_ap_stop_cleans_up() -> None:
     """Stopping AP mode must stop hostapd and return wlan0 to managed mode."""
-    assert nm.stop_ap_mode(), "stop_ap_mode() returned False"
+    ok, detail = stop_ap_through_backend()
+    assert ok, f"the backend could not stop the AP: {detail}"
 
     # hostapd must be stopped — and dnsmasq with it (stop_ap_mode stops both).
     result = _run(["systemctl", "is-active", nm.HOSTAPD_UNIT])

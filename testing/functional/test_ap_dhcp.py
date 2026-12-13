@@ -40,6 +40,7 @@ import time
 from collections.abc import Iterator
 
 import pytest
+from conftest import raise_ap_through_backend, wait_ap_broadcast
 
 from metixel.backend import network_manager as nm
 
@@ -115,28 +116,47 @@ def _hostapd_ssid() -> str:
 
 @pytest.fixture(scope="module")
 def ap_up() -> str:
-    """Start the AP once for this module and return an error string ("" = ok).
+    """Raise the captive-portal AP THROUGH the backend, and return its SSID.
 
-    ``start_ap_mode()`` is now itself the first line of defence: it refuses to
-    start when it cannot see a usable dhcp-range, so a failure here is already
-    meaningful rather than a silent half-start.
+    Only the backend's NetworkController may own the AP.  It raises hostapd, holds
+    the portal PIN, and — critically — its monitor thread polls ``systemctl
+    is-active hostapd`` every 5s and treats a unit it did not expect to disappear as
+    "AP died unexpectedly" → AP_EXHAUSTED, a terminal state.  A test that called
+    ``start_ap_mode()`` in its own process was therefore a second controller on the
+    same unit: its start/stop churn read as a crash, the daemon tore the AP down
+    mid-suite, and the failures landed on whichever test happened to be running.
+
+    Going through ``POST /api/network/ap-start`` makes the daemon the single writer
+    and gives the portal its PIN, which is also why the captive-portal tests in this
+    same invocation could rely on ``pin_active``.  Run this suite through
+    ``scripts/run_functional_tests.sh``, which puts the backend in network test mode
+    so the AP can be held while Ethernet keeps the Pi reachable.
+
+    The returned SSID is what the radio was OBSERVED broadcasting: tests request the
+    fixture for that guarantee, not for the value.
     """
-    if not nm.start_ap_mode():
+    ok, detail = raise_ap_through_backend()
+    if not ok:
         pytest.fail(
-            "start_ap_mode() returned False — either the AP is genuinely broken "
-            "or dnsmasq is missing its dhcp-range (both are the bug this file "
-            "guards). Check: sudo journalctl -u dnsmasq -n 30"
+            f"the backend could not raise the captive-portal AP: {detail}\n"
+            "This suite needs the running backend in network test mode — run it via "
+            "scripts/run_functional_tests.sh."
         )
-    deadline = time.monotonic() + _AP_WAIT
-    while time.monotonic() < deadline:
-        if nm.is_ap_mode_active():
-            break
-        time.sleep(2)
-    else:
-        pytest.fail("hostapd did not become active in time")
-    # dnsmasq is started after wlan0 has its AP address.
-    time.sleep(2)
-    return ""
+
+    observed = wait_ap_broadcast()
+    if observed is None:
+        pytest.fail(
+            "wlan0's interface mode could not be read (`/usr/sbin/iw dev wlan0 info` failed) "
+            "— the AP's state is unverifiable, so no assertion below means anything"
+        )
+    if not observed[0]:
+        pytest.fail(
+            "the AP is running but wlan0 never entered AP mode — the hotspot is invisible. "
+            "Diagnostics: `iw dev wlan0 info` (expect `type AP`), "
+            "`sudo journalctl -u hostapd -n 30`, `iw dev wlan0 get power_save`"
+        )
+    time.sleep(2)  # dnsmasq binds the interface once it has its AP address
+    return observed[1] or nm.ap_ssid()
 
 
 class TestDnsmasqConfigurationIsEffective:

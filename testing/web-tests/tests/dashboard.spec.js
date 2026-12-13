@@ -101,27 +101,49 @@ test.describe("dashboard", () => {
         await page.locator("#btn-prev").click();
         expect((await prevRes).ok()).toBe(true);
 
-        const before = await healthCurrentMedia();
-        const playing = Boolean(before && before.file);
+        // The pause button decides pause-vs-resume by reading LIVE state from
+        // /api/health at click time (dashboard-page.js) — its second click
+        // only sends "resume" once the backend actually reports
+        // current_media.paused.  A backend restart (the fps-limit test above
+        // schedules two) can leave the playlist still converging when this
+        // test starts: with no media playing there is nothing to pause, the
+        // state never flips, and a second click re-sends "pause" — failing a
+        // waitForResponse("resume") as a race, not a product fault.  Wait
+        // (bounded) for the playlist to converge first; a frame with a
+        // genuinely empty library times out here and skips the pause/resume
+        // phase — the next/prev assertions above still verify the wiring.
+        let playing = false;
+        const convergeDeadline = Date.now() + 45_000;
+        while (Date.now() < convergeDeadline) {
+            const cm = await healthCurrentMedia().catch(() => null);
+            if (cm && cm.file) {
+                playing = true;
+                break;
+            }
+            await page.waitForTimeout(1000);
+        }
+        if (!playing) {
+            console.warn(
+                "[dashboard] no media playing within 45s — skipping pause/resume state assertions"
+            );
+        }
 
         const pauseRes = controlResponse("pause");
         await page.locator("#btn-pause-toggle").click();
         expect((await pauseRes).ok()).toBe(true);
         if (playing) {
             await expect
-                .poll(async () => Boolean((await healthCurrentMedia()).paused), {
+                .poll(async () => Boolean((await healthCurrentMedia())?.paused), {
                     timeout: 20_000,
                     message: "backend should report current_media.paused after pause",
                 })
                 .toBe(true);
-        }
 
-        const resumeRes = controlResponse("resume");
-        await page.locator("#btn-pause-toggle").click();
-        expect((await resumeRes).ok()).toBe(true);
-        if (playing) {
+            const resumeRes = controlResponse("resume");
+            await page.locator("#btn-pause-toggle").click();
+            expect((await resumeRes).ok()).toBe(true);
             await expect
-                .poll(async () => !(await healthCurrentMedia()).paused, {
+                .poll(async () => !(await healthCurrentMedia())?.paused, {
                     timeout: 20_000,
                     message: "backend should report current_media running again after resume",
                 })

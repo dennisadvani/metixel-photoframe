@@ -65,13 +65,41 @@ def _ap_active() -> bool:
         return False
 
 
-def _wait_for_ap(timeout: int = 30) -> bool:
-    """Poll the backend until the portal reports active, or timeout."""
+def _pin_active() -> bool:
+    """Whether the portal can actually be USED: a PIN is live.
+
+    ``active`` only says a hotspot is broadcasting.  hostapd can be up without
+    the controller having generated a PIN — a restart that tore down a stale AP,
+    or another module raising the hotspot through ``start_ap_mode()`` directly —
+    and such a portal rejects every code.  Validating PINs against it produces
+    "No PIN active", which looks exactly like a test bug.
+
+    Newer backends answer this directly with ``pin_active``.  Older ones do not,
+    so fall back to probing validation: a PIN-less portal says "No PIN active",
+    a PIN-holding one says the attempt failed (or that it is locked).
+    """
+    try:
+        data = _api_get("/api/network/ap-status")
+    except Exception:
+        return False
+    if "pin_active" in data:
+        return bool(data["pin_active"])
+    try:
+        _status, body = _api_post("/api/network/validate-pin", {"pin": "1111"})
+    except Exception:
+        return False
+    return "no pin active" not in str(body.get("message", "")).lower()
+
+
+def _wait_for_pin(timeout: int = 90) -> bool:
+    """Poll until the controller holds a PIN, re-asking it to get there."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if _ap_active():
+        if _pin_active():
             return True
-        time.sleep(2)
+        with contextlib.suppress(Exception):
+            _api_post("/api/network/ap-start", {})
+        time.sleep(3)
     return False
 
 
@@ -101,21 +129,41 @@ def ap_active() -> Iterator[bool]:
          ignored, so the controller will actually sit in ``AP_ACTIVE`` rather
          than immediately falling back to ``CLIENT_CONNECTED``.
 
-    Skips only when the controller cannot reach ``AP_ACTIVE`` at all (e.g. no
-    wlan0) — a genuine "cannot test on this device" condition.
+      4. ``test_ap.py`` used to raise hostapd through ``start_ap_mode()`` directly,
+         so when this module started the hotspot could be up while the controller was
+         nowhere near ``AP_ACTIVE`` and held **no** PIN.  ``ap-status`` then
+         reports ``active: true`` (it is broadcasting) and the old fixture
+         happily ran the PIN tests against a portal that rejects everything —
+         failing with "No PIN active — network may have reconnected".  The
+         fixture now requires ``pin_active``, and drops a PIN-less hotspot before
+         asking the controller to raise its own.  ``test_ap.py`` now raises the AP
+         through the same endpoint, so the daemon is the only controller in the run.
+
+     Skips only when the controller cannot reach ``AP_ACTIVE`` with a PIN at all
+     (e.g. no wlan0, or the backend is not in network test mode so its monitor
+     reverts the AP the moment it sees the Ethernet uplink) — a genuine "cannot
+     test on this device" condition.
     """
     started_by_us = False
-    if not _ap_active():
+    if not _pin_active():
+        if _ap_active():
+            # Broadcasting, but nobody owns it: take it down so the controller
+            # can raise (and PIN) its own.
+            with contextlib.suppress(Exception):
+                _api_post("/api/network/ap-stop", {})
         with contextlib.suppress(Exception):
             _api_post("/api/network/ap-start", {})
-        if _wait_for_ap():
-            started_by_us = True
-    active = _ap_active()
+        started_by_us = _wait_for_pin()
 
-    if not active:
-        pytest.skip("AP/captive portal could not be activated on this device")
+    usable = _pin_active()
 
-    yield active
+    if not usable:
+        pytest.skip(
+            "captive portal has no live PIN on this device — the controller could "
+            "not hold AP_ACTIVE (is the backend running with METIXEL_NETWORK_TEST_MODE=1?)"
+        )
+
+    yield usable
 
     if started_by_us:
         # Best-effort: leave the device as we found it.
