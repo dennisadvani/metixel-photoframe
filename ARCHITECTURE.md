@@ -641,6 +641,14 @@ next slide is already on the GPU when the crossfade begins:
 
 At most three textures are GPU-resident at any time (current, next, blend).
 
+**No texture is narrower than four pixels.** pi3d coerces every texture's width down to a
+multiple of four before uploading it, so a 1-, 2- or 3-pixel-wide image coerces to a width of
+zero and the texture load raises inside pi3d — the slide has no texture and the frame draws
+black for its whole duration.  The preloader therefore grows anything too small to the
+smallest size the GPU accepts (integer factor, so the item's measured aspect ratio still
+matches the texture).  The constraint is pi3d's, not Metixel's: a Phase 2 backend is free to
+drop the upscale, but it must not reintroduce the black screen.
+
 **A slide whose file is gone is skipped, not shown.** The playlist is the backend's, so it
 can hold an item whose file has already been deleted — the Media page, the Samba share, or
 a strict album sync pruning an album the frame no longer mirrors — and the render loop only

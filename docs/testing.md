@@ -52,9 +52,11 @@ tracebacks into a healthy device's log has a defect that no assertion noticed.  
 "the optimisation queue was processing media a sync had just deleted" and "a deleted photo
 blacked the screen at 30 attempts a second" were found.  Noise that must stay at zero:
 `AP died unexpectedly`, `Failed to process image|Failed to scan video|IMG failed`,
-`rendering blank frame`, and any `[ERROR]`/`Traceback` on either unit.  `[OPTQ] IMG gone`
-and `[OPTQ] VID gone` are expected: they are the honest replacement for the per-file
-tracebacks.
+`rendering blank frame`, and any `[ERROR]`/`Traceback` on either unit.  `[OPTQ] IMG gone`,
+`[OPTQ] VID gone`, `Slide is no longer on disk — skipping it` and `too small for the GPU`
+are expected: they are the honest replacements for what used to arrive as tracebacks.  The
+web suite gets the same journal window, because uploading and deleting real media through the
+dashboard is a path the functional suites cannot reach.
 
 ### Implemented
 
