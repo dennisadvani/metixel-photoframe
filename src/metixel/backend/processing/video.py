@@ -32,6 +32,7 @@ from metixel.backend.processing.frames import (
     extract_video_frames,
 )
 from metixel.backend.processing.probe import (
+    VideoProbeError,
     available_ram_bytes,
     probe_video,
     validate_cached_video,
@@ -531,6 +532,19 @@ class VideoProcessor:
             # the file or the pipeline.
             logger.info("Video was removed before it could be scanned: %s", source_path)
             return None
+        except VideoProbeError as exc:
+            # ffprobe said why, so say it.  The old shape of this failure was a JSONDecodeError
+            # on an empty string — the traceback filled several log lines and named neither the
+            # file's problem nor its name.
+            if exc.vanished:
+                logger.info("Video was removed before it could be scanned: %s", source_path)
+            else:
+                logger.warning(
+                    "Could not read video %s: %s — it is excluded from the slideshow",
+                    source_path.name,
+                    exc.reason,
+                )
+            return None
         except Exception:
             logger.exception("Failed to scan video: %s", source_path)
             return None
@@ -576,8 +590,8 @@ class VideoProcessor:
         # cached files too large / wrong codec — they must be re-transcoded.
         if cached_path.exists():
             if self._validate_cached_video(cached_path):
-                cached_info = self._probe(cached_path)
-                if not VideoProcessor.needs_optimisation(
+                cached_info = self._probe_cached(cached_path)
+                if cached_info is not None and not VideoProcessor.needs_optimisation(
                     cached_info, profile, accept_fallback_codecs=True
                 ):
                     logger.debug("Cached video still valid for current profile: %s", file_hash)
@@ -666,9 +680,24 @@ class VideoProcessor:
             return True
         if not self._validate_cached_video(cached_path):
             return True
-        cached_info = self._probe(cached_path)
+        cached_info = self._probe_cached(cached_path)
+        if cached_info is None:
+            return True
         profile = self._resolve_profile()
         return VideoProcessor.needs_optimisation(cached_info, profile, accept_fallback_codecs=True)
+
+    def _probe_cached(self, path: Path) -> dict | None:
+        """Probe a cached transcode, or return None if it cannot be read.
+
+        A cache file the frame cannot read is a cache file to rebuild — not a fault to raise.
+        Both callers treat an unreadable cache as "encode it again", so that is what this
+        reports instead of an exception.
+        """
+        try:
+            return self._probe(path)
+        except VideoProbeError as exc:
+            logger.info("Cached video could not be read (%s): %s", path.name, exc.reason)
+            return None
 
     @staticmethod
     def _hash_file(path: Path) -> str:
