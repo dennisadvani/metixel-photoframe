@@ -121,11 +121,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (interface not in AP mode, or no live PIN), asking the radio as well as the API. The
   other half of that noise was not the harness's to fix: every intentional stop was
   misreported by the daemon itself, and that is fixed in the product (see **Fixed** — a
-  deliberate AP stop was logged as a crash).
+  deliberate AP stop was logged as a crash).  Measured on the frame: the AP +
+  captive-portal invocation went from 2 `AP died unexpectedly` entries in the device's
+  journal to 0, with the same 13 tests passing.
 - **An AP failure now quotes the daemon's own state transitions.** The suite attaches the
   last few `network_controller` / `network_manager` journal lines to the message, so "the
   AP never came up" becomes "`ap_exhausted → ap_active` never ran", or "auto-stopped after
   `ap_max_duration_seconds`".
+- **`docs/testing.md` gained the host-state contract** the network suites depend on: the
+  daemon owns the AP, `AP_EXHAUSTED` is expected terminal behaviour, suites settle instead
+  of sleeping, and there is a recovery ladder (restart both services → release wlan0 from
+  AP mode → reboot) for a run that leaves the frame mid-transition. It also records how to
+  run the gates against **unreleased** code: the suites talk to the running backend, so a
+  change to the daemon's own behaviour has to reach the frame through `update.sh`
+  (`--staged-dir`) or the gate passes against the previous release — and a bundle made from
+  a named ref needs `git clone -b`, or the clone is silently empty.
 - **The functional runner now checks the frame before and after a run.** A
   pre-flight removes a test-mode drop-in left behind by an interrupted run
   (it silently changes what the Wi-Fi suites measure), stops a hotspot still
