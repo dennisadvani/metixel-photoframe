@@ -51,13 +51,21 @@ and the counters are part of the verdict, not decoration: a run that passes whil
 tracebacks into a healthy device's log has a defect that no assertion noticed.  That is how
 "the optimisation queue was processing media a sync had just deleted" and "a deleted photo
 blacked the screen at 30 attempts a second" were found.  Noise that must stay at zero:
-`AP died unexpectedly`, `Failed to process image|Failed to scan video|IMG failed`,
+`AP died unexpectedly`, `Failed to process image|Failed to scan video|IMG failed|Could not read video`,
 `rendering blank frame`, and any `[ERROR]`/`Traceback` on either unit.  `[OPTQ] IMG gone`,
 `[OPTQ] VID gone`, `Slide is no longer on disk — skipping it`, `too small for the GPU` and
 `Deferring N file(s) … still being processed` are expected: they are the honest replacements
 for what used to arrive as tracebacks.  The web suite gets the same journal window, because
 uploading and deleting real media through the dashboard is a path the functional suites
 cannot reach.
+
+`Could not read video` is the phrasing that replaced a JSON-decode traceback.  ffprobe used to
+run with `-v quiet`, so its explanation was discarded before the failure reached the log and
+the only trace was `Expecting value: line 1 column 1` — a deleted file, a truncated download
+and a genuinely corrupt file looked identical, and nothing was greppable.  It runs with
+`-v error` now and `probe_video` carries ffprobe's own reason, so when this counter is nonzero
+the journal says *which* file and *why*.  If it ever names a file that reads fine afterwards,
+the interesting question is what the frame was doing to it at that moment.
 
 One line is excluded from the ERROR counter and counted separately as host noise: cage's
 `[ERROR] [libinput] … event processing lagging behind by 21ms` about the cursor-hider's
@@ -189,6 +197,18 @@ The Playwright suite runs from the workstation against a live frame (see
 | `security.spec.js` | Web-password login gate + device-password validation |
 | `samba.spec.js` | Device password + SMB share reachable (Windows host only) |
 | `destructive.spec.js` | Opt-in: restart-services button — arms a `waitForResponse` on the restart POST, then proves the service bounced via a down→up `/api/health` transition (`npm run test:destructive`) |
+
+**Host contract.** `global-setup.js` normalises the frame before anything runs (no web password,
+HTTPS off, nginx stopped, port 80 serving plain HTTP) and then **settles** it: it waits for any
+Google Photos cycle in flight and *then* for the media pipeline to be genuinely idle — nothing
+queued, no file open, held across two consecutive reads.  A cycle in flight guarantees the
+pipeline cannot stay idle, because every download is queued the moment the watcher sees it, and
+the functional suites leave real albums configured behind them.  Media tests re-check both
+themselves, but a suite that starts against a frame still rebuilding judges a frame that is
+mid-work: fixtures listed late, tiles with no thumbnail, a filtered list smaller than the set a
+test had just seeded — which surfaces as a missing control, not as the precondition that failed.
+A test that needs a thumbnail waits for a thumbnail, because a file reaches the media list
+before the optimiser reaches the file.
 
 ## Netboot rig suites (`testing/pi/`)
 
