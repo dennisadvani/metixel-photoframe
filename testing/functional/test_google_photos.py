@@ -228,11 +228,47 @@ def _wait_for_sync_done(timeout: int = _SYNC_WAIT) -> dict:
     pytest.fail("Google Photos sync did not complete within timeout")
 
 
+def _sync_is_running() -> bool:
+    """Whether the backend has a Google Photos cycle in flight right now."""
+    status = _api_get("/api/google-photos/status")
+    live = status.get("syncing")
+    if live is None:
+        # Older backend: the live progress file is the only in-flight signal it offers.
+        return bool(status.get("progress"))
+    return bool(live)
+
+
+def _wait_for_sync_idle(timeout: int = _SYNC_WAIT) -> bool:
+    """Wait for a cycle this test did not start to finish.
+
+    The syncer runs a cycle on backend startup, and the runner restarts the backend between
+    suites, so a test that POSTs /sync immediately collides with a cycle it never triggered.
+    The syncer drops the duplicate, so the trigger's own result would never arrive and the
+    only symptom would be a timeout.  Waiting for the in-flight cycle is what makes that
+    collision visible as what it is — a collision — instead of a hung sync.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _sync_is_running():
+            return True
+        time.sleep(3)
+    return False
+
+
 def _trigger_sync_and_wait() -> dict:
     """Start a manual sync cycle and return its result."""
-    resp = _api_post("/api/google-photos/sync", {})
-    assert resp.get("status") == "started", f"sync did not start: {resp}"
-    return _wait_for_sync_done()
+    _wait_for_sync_idle()
+    for _ in range(3):
+        resp = _api_post("/api/google-photos/sync", {})
+        if resp.get("status") == "already_running":
+            # A cycle began between the idle check and the POST.  Let it finish and retry —
+            # the backend now says this out loud instead of claiming it started something.
+            logger.warning("a Google Photos cycle was already running — retrying the trigger")
+            _wait_for_sync_idle()
+            continue
+        assert resp.get("status") == "started", f"sync did not start: {resp}"
+        return _wait_for_sync_done()
+    pytest.fail("could not start a Google Photos sync cycle — one was always already running")
 
 
 @pytest.fixture(scope="module")
@@ -267,6 +303,14 @@ def gphotos_configured(gphotos_creds: dict[str, str]) -> Iterator[dict[str, str]
         )
         yield gphotos_creds
     finally:
+        # Stop any cycle still running BEFORE clearing files.  Deleting a download folder out
+        # from under an in-flight cycle leaves ``.gphoto_*.tmp`` partials behind — which is how
+        # one teardown created the very leftover its own cleanup then reported.
+        _api_post("/api/google-photos/cancel", {})
+        if not _wait_for_sync_idle():
+            logger.warning(
+                "a Google Photos cycle was still running at teardown — cleanup may be partial"
+            )
         _api_put("/api/config/sync", {"google_photos": original})
         _clear_gphoto_files()
         _restore_sync_dir(snapshot)

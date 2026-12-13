@@ -225,6 +225,15 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
             startSyncPolling();
             return true;
         }
+        if (result && result.status === "already_running") {
+            // Not a failure: the backend's own poll cycle got there first, and its result is
+            // about to land.  Saying so beats both a red error toast and waiting for a sync
+            // that was never started.
+            if (!opts || !opts.silent) showToast("A sync is already running", "info");
+            _syncWasActive = true;
+            startSyncPolling();
+            return true;
+        }
         showToast(
             "Could not start sync: " +
                 ((result && (result.error || result.message)) || apiLastError() || "unknown error"),

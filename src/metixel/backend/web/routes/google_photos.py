@@ -34,7 +34,13 @@ google_photos_bp = Blueprint("google_photos", __name__)
 
 @google_photos_bp.route("/status", methods=["GET"])
 def sync_status():
-    """Return the last sync result and live progress."""
+    """Return the last sync result and live progress.
+
+    ``syncing`` says whether a cycle is in flight *right now* — the daemon's poll cycle, the
+    dashboard's Sync Now, and a test can all want the same album at the same moment, and a
+    caller waiting for its own trigger needs to know it is not finished yet rather than
+    guessing from the progress file.
+    """
     state = current_app.config["METIXEL_STATE"]
     syncer = _get_or_create_syncer(state)
     result = syncer.get_last_result()
@@ -43,6 +49,7 @@ def sync_status():
     payload: dict[str, Any] = {
         "status": "ok" if result is not None else "never_run",
         "configured": syncer.is_configured(),
+        "syncing": syncer.is_syncing,
         "last_sync": result.to_dict() if result is not None else None,
         "progress": progress,
     }
@@ -58,6 +65,12 @@ def trigger_sync():
 
     Returns quickly; progress and the outcome are polled from
     ``GET /api/google-photos/status``.
+
+    A cycle that cannot start is reported as such.  The backend's own poll cycle, a manual
+    trigger from the dashboard, and a trigger from a test can all want the same album at the
+    same moment, and the syncer's overlap guard drops the duplicate — so answering
+    ``"started"`` unconditionally was a lie the caller could only discover by timing out
+    while waiting for a result that would never arrive.
     """
     state = current_app.config["METIXEL_STATE"]
     syncer = _get_or_create_syncer(state)
@@ -67,6 +80,17 @@ def trigger_sync():
             "No Google Photos shared album link is set",
             400,
             hint="Paste the album's share link, then test the connection",
+        )
+
+    if syncer.is_syncing:
+        return jsonify(
+            {
+                "status": "already_running",
+                "message": (
+                    "A sync cycle is already running — its progress and result are on "
+                    "GET /api/google-photos/status"
+                ),
+            }
         )
 
     def _run():

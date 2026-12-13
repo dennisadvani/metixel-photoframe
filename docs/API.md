@@ -374,9 +374,13 @@ clear sync error.
 
 - `POST /api/google-photos/sync` — Re-read every album and download
   what is new (runs in the background; poll `GET /api/google-photos/status`).
-  `400` when no album row is set
-- `GET /api/google-photos/status` — `{"status", "configured", "last_sync",
-  "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
+  `400` when no album row is set.  `{"status": "already_running"}` when a cycle
+  is mid-album — the backend's own poll cycle, the dashboard button and an API
+  caller can all want the same album at the same moment, and the syncer drops
+  the duplicate; saying so is what lets a caller wait instead of time out
+  waiting for a result that was never going to be written.
+- `GET /api/google-photos/status` — `{"status", "configured", "syncing",
+  "last_sync", "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
   carries an `albums` array (one entry per album: `album_key`, `title`,
   `album_pages`, `total_remote`, `downloaded`, `skipped`, `deleted`, `deferred`,
   `errors`, `success`) plus aggregate `total_remote`, `downloaded`, `skipped`,

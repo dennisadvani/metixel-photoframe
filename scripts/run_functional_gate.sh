@@ -131,6 +131,19 @@ INFO_PATTERNS=(
     'Deferring .* still being processed'
 )
 
+#: Host noise that is not Metixel's, excluded from the ERROR counter but still counted.
+#:
+#: ``[ERROR] [libinput] … client bug: event processing lagging behind by 21ms`` comes from
+#: cage's libinput, about the cursor-hider's virtual mouse while the machine is loaded (a
+#: backend restart plus ffmpeg).  Metixel's own ERROR rule stays absolute; this is a
+#: compositor complaining about scheduling, and it must not be able to mask or manufacture a
+#: Metixel failure.  If it starts appearing on a quiet frame, the cursor hider's rate is the
+#: thing to look at.
+HOST_NOISE_EXCLUDE='\[ERROR\] \[libinput\].*lagging behind'
+INFO_PATTERNS+=(
+    '\[ERROR\] \[libinput\].*lagging behind'
+)
+
 #: Count journal lines for a unit inside one run's window.
 #:
 #: The window is measured on the FRAME's clock: journalctl selects by the journal's
@@ -138,9 +151,12 @@ INFO_PATTERNS=(
 #: includes the previous one.  `journalctl | grep -c` exits 1 when the answer is 0, which
 #: IS the answer we want, so the exit status is not useful here.
 journal_count() {
-    local unit="$1" since="$2" pattern="$3" n
+    local unit="$1" since="$2" pattern="$3" exclude="${4:-}" n drop=""
+    if [[ -n "${exclude}" ]]; then
+        drop="grep -vE '${exclude}' | "
+    fi
     n=$(ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
-        "sudo journalctl -u ${unit} --since '${since}' --no-pager 2>/dev/null | grep -cE '${pattern}'")
+        "sudo journalctl -u ${unit} --since '${since}' --no-pager 2>/dev/null | ${drop}grep -cE '${pattern}'")
     printf '      %-58s %s\n' "${unit} ${pattern}:" "${n:-0}"
 }
 
@@ -188,12 +204,17 @@ for run in $(seq 1 "${RUNS}"); do
 
     echo "    journal for this run (noise that must stay at zero):"
     for pat in "${NOISE_PATTERNS[@]}"; do
-        journal_count metixel-backend "${since}" "${pat}"
-        journal_count metixel-cage.service "${since}" "${pat}"
+        excl=""
+        if [[ "${pat}" == *'Traceback'* ]]; then
+            excl="${HOST_NOISE_EXCLUDE}"
+        fi
+        journal_count metixel-backend "${since}" "${pat}" "${excl}"
+        journal_count metixel-cage.service "${since}" "${pat}" "${excl}"
     done
     echo "    journal for this run (informational):"
     for pat in "${INFO_PATTERNS[@]}"; do
         journal_count metixel-backend "${since}" "${pat}"
+        journal_count metixel-cage.service "${since}" "${pat}"
     done
 
     echo "    frame state at the end of the run:"
@@ -229,8 +250,12 @@ if [[ "${WITH_WEB}" -eq 1 && "${overall}" -eq 0 ]]; then
     # are exactly the paths the functional suites cannot reach.
     echo "    journal for the web run (noise that must stay at zero):"
     for pat in "${NOISE_PATTERNS[@]}"; do
-        journal_count metixel-backend "${web_since}" "${pat}"
-        journal_count metixel-cage.service "${web_since}" "${pat}"
+        excl=""
+        if [[ "${pat}" == *'Traceback'* ]]; then
+            excl="${HOST_NOISE_EXCLUDE}"
+        fi
+        journal_count metixel-backend "${web_since}" "${pat}" "${excl}"
+        journal_count metixel-cage.service "${web_since}" "${pat}" "${excl}"
     done
     echo "    journal for the web run (informational):"
     for pat in "${INFO_PATTERNS[@]}"; do
