@@ -321,6 +321,11 @@ def _pin_is_live(status: dict) -> bool:
     return bool(status.get("active"))
 
 
+#: Whether THIS pytest session raised the captive-portal AP.  Drives the
+#: session-scoped cleanup below; see ``ap_left_clean``.
+_AP_RAISED_BY_SESSION = False
+
+
 def raise_ap_through_backend(timeout: int = 90) -> tuple[bool, str]:
     """Bring the captive-portal AP up THROUGH the backend, and wait for it.
 
@@ -344,6 +349,8 @@ def raise_ap_through_backend(timeout: int = 90) -> tuple[bool, str]:
 
     Returns ``(ok, detail)``.  ``detail`` is the backend's own explanation on failure.
     """
+    global _AP_RAISED_BY_SESSION
+
     stopped, why = stop_ap_through_backend()
     if not stopped:
         logger.debug("ap-stop pre-flight failed — continuing: %s", why)
@@ -366,6 +373,7 @@ def raise_ap_through_backend(timeout: int = 90) -> tuple[bool, str]:
     while time.monotonic() < deadline:
         last = _ap_status() or last
         if last.get("active") and _pin_is_live(last):
+            _AP_RAISED_BY_SESSION = True
             return True, str(last.get("ssid", ""))
         # Ask again rather than only polling.  The pre-flight above stops the AP, and
         # the controller notices that ~5 s later and marks itself exhausted; an
@@ -400,6 +408,29 @@ def stop_ap_through_backend() -> tuple[bool, str]:
     if status_code >= 400:
         return False, str(body.get("message", f"ap-stop returned HTTP {status_code}"))
     return True, str(body.get("message", ""))
+
+
+@pytest.fixture(autouse=True, scope="session")
+def ap_left_clean() -> Iterator[None]:
+    """Do not leave a captive-portal AP broadcasting after the invocation.
+
+    The AP modules deliberately leave the hotspot up between themselves — the
+    captive-portal tests in the same invocation need it — but the run as a whole must
+    not end with wlan0 as an access point: the runner's post-run report has to stop it,
+    and a hot AP at the START of the next run changes what the Wi-Fi suite measures
+    (a live scan is illegal in AP mode, so it would come back empty for a reason that
+    has nothing to do with the test).
+
+    Only acts when this invocation actually raised the AP, so the Wi-Fi invocation —
+    which runs with the backend deliberately paused — never tries to call it.
+    """
+    yield
+
+    if not _AP_RAISED_BY_SESSION:
+        return
+    ok, why = stop_ap_through_backend()
+    if not ok:
+        logger.warning("could not stop the AP at session end: %s", why)
 
 
 @pytest.fixture(autouse=True, scope="module")

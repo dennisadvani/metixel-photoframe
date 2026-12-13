@@ -75,9 +75,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   unexpectedly" → `AP_EXHAUSTED`, so it tore down the AP mid-suite and the failure landed
   on whichever test happened to be running. `test_ap.py` and the `ap_up` fixture now raise
   it through `POST /api/network/ap-start`, which is also the only path that mints the
-  portal PIN. They take the AP down first and wait for the daemon to notice, so the
-  controller's `ap_max_duration_seconds` clock is fresh and a start is never a no-op that
-  only *looks* like one.
+  portal PIN. They take the AP down first and then **keep asking** while they wait: an
+  `ap-start` that lands before the daemon has noticed that stop is answered as a no-op
+  ("already `AP_ACTIVE`, still holding the old PIN") for an interface that is already
+  down, and a single ask cannot tell that from "still starting" — the suite used to sit
+  in its poll for the full timeout.
+- **The functional suite no longer ends with a hotspot broadcasting.** The AP modules
+  leave the portal up between themselves (the PIN tests need it) but the invocation now
+  tears it down at session end. Left running, it has to be repaired by the runner's
+  post-run report — and a hot AP at the *start* of the next run changes what the Wi-Fi
+  suite measures, because a live scan is illegal in AP mode.
 - **The AP tests now wait for the radio, not the systemd unit.** They read the interface
   mode and SSID off `iw dev wlan0 info`, which stays empty until wlan0 has actually
   entered AP mode — so a freshly raised AP made three of them fail as "hostapd broadcasts
