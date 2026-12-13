@@ -156,7 +156,12 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   Body: `{"pin": "1234"}`.  After 3 wrong attempts the PIN locks for 10 minutes.
 - `POST /api/network/ap-start` / `POST /api/network/ap-stop` — Manually
   start/stop the access point (debugging only — the NetworkController
-  manages the AP lifecycle automatically).
+  manages the AP lifecycle automatically).  Both act **through** the
+  controller: `ap-start` is the only path that also mints the portal PIN, and
+  `ap-stop` moves `AP_ACTIVE → AP_EXHAUSTED` itself rather than leaving the
+  monitor to notice hostapd vanished.  Stopping is terminal by design —
+  `AP_EXHAUSTED` is re-armed only by a live upstream connection or a new
+  `ap-start`.
 
 ### Updates
 - `GET /api/updates/status` — Version, channel, available releases, schedule

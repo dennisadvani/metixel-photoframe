@@ -43,7 +43,7 @@ scripts/run_functional_tests.sh <pi-host> [<pi-user>] [--wifi-only]
 | `test_smoke.py` | Running backend/frontend stack: services active (no crash-loop), `/api/health` serves real data, frontend rendering |
 | `test_sudo.py` | Passwordless sudo + privileged commands + hostapd/dnsmasq units present |
 | `test_wifi.py` | WiFi scan/connect/forget + network state-machine transitions that drive the welcome/no-network/connected messages (ordered sequence; user-connection autoconnect is captured, suppressed, and restored) |
-| `test_ap.py` | AP start broadcasts (hostapd active, wlan0 master, `192.168.42.1`); stop leaves hostapd/dnsmasq inactive, the AP IP gone, and wlan0 re-adopted by NetworkManager |
+| `test_ap.py` | AP start broadcasts (hostapd active, wlan0 in AP mode with a real SSID, `192.168.42.1`); stop leaves hostapd/dnsmasq inactive, the AP IP gone, and wlan0 re-adopted by NetworkManager — both directions driven through the backend's `ap-start` / `ap-stop` |
 | `test_ap_dhcp.py` | The AP is *usable*, not just broadcasting: dnsmasq parsed a DHCP range for the AP subnet, is bound to UDP/67, and completes a real DHCP exchange (guards the 1.2.4/1.2.5 conf-dir regression) |
 | `test_media.py` | Core experience: a media file dropped into a watch folder is scanned, processed, and appears in the playlist; the slideshow advances on a `next` command (fails loudly if no baseline item exists) |
 | `test_rotate_show.py` | Per-image actions end to end: rotate updates the file on disk and the playlist carries the new dimensions; "Show now" switches the running slideshow; the full-picture preview endpoint serves a real JPEG |
@@ -55,6 +55,42 @@ scripts/run_functional_tests.sh <pi-host> [<pi-user>] [--wifi-only]
 | `test_device_password.py` | Synced device password: console (`chpasswd`) + Samba (`smbpasswd`) change together; the restore step **raises** if the original password did not take effect (a leaked test password fails the run, never prints) |
 | `test_google_photos.py` | Google Photos source: OAuth token round-trips through the API, the source status endpoint reports a sane state (needs credentials in `.env`) |
 | `test_ssl.py` | HTTPS enable/disable through the API + nginx host state: cert generate/upload paths, site config applied, HTTP redirect follows `web.https_enabled` |
+
+### Host state the network suites depend on
+
+`test_wifi.py`, `test_ap.py`, `test_ap_dhcp.py` and `test_captive_portal.py` all act on
+one wlan0 and one hostapd unit, so the state the frame is left in matters as much as the
+code under test:
+
+* **The daemon owns the AP.** `NetworkController` polls `systemctl is-active hostapd`
+  every 5 s and reads a unit disappearing by itself as "AP died unexpectedly" →
+  `AP_EXHAUSTED`.  Every suite therefore raises and stops the hotspot through
+  `POST /api/network/ap-start` / `POST /api/network/ap-stop`, never by calling
+  `start_ap_mode()` in its own process — and `ap-start` is also the only path that mints
+  the portal PIN the captive-portal tests need.  `ap-stop` is the controller's own exit
+  from `AP_ACTIVE`, so the stops a suite performs read in the journal as the ordinary
+  `ap_active → ap_exhausted` transition; anything still logged as "died unexpectedly" is
+  the radio genuinely failing, which is the signal worth having.
+* **`AP_EXHAUSTED` is intended terminal behaviour, not a bug.** A disconnected frame must
+  not broadcast a setup hotspot forever (`network.ap_max_duration_seconds`).  Nothing in
+  the product re-arms it: the only ways out are a live upstream connection, `ap-start`,
+  or a fresh process.  `run_functional_tests.sh` therefore restarts the backend — and the
+  frontend with it, because `metixel-cage.service` declares
+  `Requires=metixel-backend.service` — before the network suites: a fresh process builds
+  a fresh state machine and stops a stale AP at init.
+* **Settle instead of sleeping.** Wait for `GET /api/health?require=render` (the frontend
+  actually beating, not merely Flask bound) and let the monitor's boot tick pass before
+  raising an AP.  A suite that starts inside that window gets its `AP_ACTIVE` reverted
+  and its PIN cleared, which shows up as "No PIN active" three tests later.
+
+If a network suite failed and the frame is left mid-transition, work down this ladder —
+in this order, and do not "fix" `AP_EXHAUSTED` in the product:
+
+```bash
+sudo systemctl restart metixel-cage.service metixel-backend
+sudo systemctl stop hostapd dnsmasq; sudo nmcli device set wlan0 managed yes  # wlan0 still an AP?
+sudo reboot                                                                  # radio/driver genuinely wedged
+```
 
 ### Planned (high value)
 

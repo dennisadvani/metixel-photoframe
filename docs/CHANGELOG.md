@@ -66,6 +66,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   flap as "AP died unexpectedly" → `AP_EXHAUSTED`, which is terminal and would turn a
   maybe-invisible hotspot into a guaranteed absent one. Activation still fails **open**.
 
+- **A deliberate AP stop was logged as a crash.** `POST /api/network/ap-stop` called
+  `stop_ap_mode()` directly, i.e. it took hostapd down behind the state machine's back.
+  The monitor's only known exits from `AP_ACTIVE` are a reconnect, the
+  `ap_max_duration_seconds` timer and a guarded connection attempt, so it reported the
+  disappearance as `AP died unexpectedly — marking exhausted`: a WARNING claiming a hostapd
+  failure on a frame doing exactly what it had just been told to do, indistinguishable in
+  the journal from the real crash it exists to catch. Stopping now goes through
+  `NetworkController.stop_ap()`, which leaves `AP_ACTIVE` under the same lock and logs the
+  ordinary `ap_active → ap_exhausted` transition. The terminal outcome is unchanged on
+  purpose — a hotspot the user switched off stays off until connectivity returns or
+  `ap-start` is called again — and a genuine crash is still reported, which the tests now
+  pin from both sides.
+
 ### Testing
 
 - **The AP suites stopped racing the daemon for one hostapd unit.** They raised the
@@ -90,6 +103,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   entered AP mode — so a freshly raised AP made three of them fail as "hostapd broadcasts
   `''`" on a device that was fine a second later. They now poll for it, and fail with the
   commands that diagnose a radio that never starts beaming.
+- **The runner now hands the network suites a fresh controller, and stops stranding the
+  display while it does it.** `AP_EXHAUSTED` is intentional terminal behaviour — a
+  disconnected frame must not broadcast a setup hotspot forever — and nothing in the
+  product re-arms it, so the only reliable reset is a new process: the state machine is
+  rebuilt and a stale AP is stopped at init. `run_functional_tests.sh` now restarts the
+  services that way before the network suites. Doing so exposed a real trap in the runner
+  itself: enabling and disabling network test mode restarted **only** `metixel-backend`,
+  and because `metixel-cage.service` declares `Requires=metixel-backend.service`, that
+  stopped the frontend and never brought it back — the AP suite ran against a black frame
+  and the post-run repair step hid it. Service restarts now name both units in one
+  transaction.
+- **The AP fixture no longer tears down a hotspot that is already working.** Tearing down
+  a healthy AP is what writes `AP died unexpectedly — marking exhausted` into the log of a
+  device that is fine, and that is precisely the line that sends the next person debugging
+  the wrong thing. It now re-raises only when the portal is not demonstrably usable
+  (interface not in AP mode, or no live PIN), asking the radio as well as the API. The
+  other half of that noise was not the harness's to fix: every intentional stop was
+  misreported by the daemon itself, and that is fixed in the product (see **Fixed** — a
+  deliberate AP stop was logged as a crash).
+- **An AP failure now quotes the daemon's own state transitions.** The suite attaches the
+  last few `network_controller` / `network_manager` journal lines to the message, so "the
+  AP never came up" becomes "`ap_exhausted → ap_active` never ran", or "auto-stopped after
+  `ap_max_duration_seconds`".
 - **The functional runner now checks the frame before and after a run.** A
   pre-flight removes a test-mode drop-in left behind by an interrupted run
   (it silently changes what the Wi-Fi suites measure), stops a hotspot still
