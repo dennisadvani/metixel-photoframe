@@ -100,6 +100,13 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
       | `unknown`.  `alive` is `null` when tracking is unavailable.
     - `healthy` / `status` — the overall verdict for the *requested* checks.
     - `required` — the checks this request enforced (`[]` by default).
+    - `restart_pending` — `null`, or `{units, reason, due_in_seconds}` when this
+      backend has scheduled a restart that has not run yet.  Saving
+      pipeline-affecting settings restarts the service ~2 s **after** the save's
+      own response flushes, so a caller that only checks `healthy` will get a
+      truthful answer from a process about to be replaced and then race the
+      restart.  Poll until this is `null` and the endpoint keeps answering.  A
+      restart that failed stops being advertised, so it can never stick.
     - `unhealthy_checks` — present only on a `503`.
   - Liveness comes from the frontend's heartbeat
     (`/run/metixel/frontend_heartbeat.json`, rewritten every ~10 s).  Because
@@ -136,8 +143,15 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
     user-owned state: the backend enables it once on a device's first boot
     (latched by `network.wifi_radio_first_run_done`) and never re-asserts it on
     boot or on an OTA.  `scripts/reconcile.sh` intentionally does not manage it.
-- `GET /api/network/ap-status` — `{active}`: whether the setup hotspot / PIN
-  gate is currently up.
+- `GET /api/network/ap-status` — `{active, pin_active, interface_ap_mode, ssid}`:
+  `active` is the setup hotspot (`Metixel-Setup-<MAC suffix>`) being the way in right
+  now; `pin_active` says the portal can actually be used; `interface_ap_mode` says a
+  client can actually SEE it.  They each fail for a different reason: hostapd can be up
+  while the controller holds no PIN (such a hotspot rejects every code, so PIN
+  validation must check `pin_active`), and hostapd can report AP-ENABLED while the
+  driver left wlan0 in managed mode (`interface_ap_mode: false` — the frame is showing a
+  PIN for a network nobody can join).  `null` means the interface could not be read, or
+  there is no AP up.
 - `POST /api/network/validate-pin` — Validate the AP PIN shown on the frame.
   Body: `{"pin": "1234"}`.  After 3 wrong attempts the PIN locks for 10 minutes.
 - `POST /api/network/ap-start` / `POST /api/network/ap-stop` — Manually
