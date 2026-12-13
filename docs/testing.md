@@ -165,3 +165,32 @@ post-OTA era so the old image's legitimate crash-loop noise cannot trip it.
 5. Run Playwright E2E (testing/web-tests/)      ← catches web UI issues
 6. Release (OTA health-check + rollback)       ← safety net
 ```
+
+### Running the functional gates against code that is not released yet
+
+Steps 4 and 5 run against what the **frame is running**, not what your working tree
+contains: the functional suites talk to the live backend over HTTP, and the runner's
+`METIXEL_SRC` points at `/opt/metixel/live/src`.  A `Sync Code (scp)` copy is enough for
+the smoke and dashboard tests, but anything that exercises the **daemon's own behaviour**
+(the network controller, restarts, OTA) has to be deployed the way a release is, or the
+gate passes against the old code.
+
+Commit first — including to a branch that is not merged — and ship that commit through the
+real updater:
+
+```bash
+git bundle create /tmp/metixel-deploy.bundle HEAD
+scp /tmp/metixel-deploy.bundle pi@<frame>:/home/pi/
+ssh pi@<frame> "git clone -b <branch> /home/pi/metixel-deploy.bundle /home/pi/staged"
+ssh pi@<frame> "sudo bash /home/pi/staged/scripts/update.sh <short-sha> --staged-dir /home/pi/staged"
+```
+
+`update.sh` stages `/opt/metixel/releases/<short-sha>`, installs strictly, reconciles the
+host, flips `live`, health-checks and rolls back if the new release does not come up — so
+the previous release is still there as the rollback target, and a test deploy is not a
+risky act.
+
+**Name the branch on the clone.** A bundle made from a named ref does not carry a HEAD
+`git clone` can resolve: it warns `remote HEAD refers to nonexistent ref`, leaves an empty
+tree, and the failure surfaces later as `scripts/update.sh: No such file or directory` —
+after the bundle has already crossed the network.
