@@ -481,8 +481,10 @@ test.describe("media", () => {
     });
 
     test("infinite scroll loads the next page without clicking Load more", async ({ page }) => {
-        // Seeds 25 files, each of which must survive the cache TTL.
-        test.setTimeout(UPLOAD_TEST_TIMEOUT_MS);
+        // Seeds 25 files, each of which must survive the cache TTL, then waits for
+        // all of them to be listed — on a frame that just restarted the scan lags
+        // unevenly, so this budget covers the uploads AND the settle.
+        test.setTimeout(480_000);
         // The auto-load is an IntersectionObserver watching #media-load-more —
         // unreachable from the unit suite, and the reason this test exists.
         //
@@ -630,7 +632,9 @@ test.describe("media", () => {
     });
 
     test("rotating an image updates the file on disk and the tile", async ({ page }) => {
-        test.setTimeout(UPLOAD_TEST_TIMEOUT_MS);
+        // Upload → listed → thumbnail generated.  The last of those is the queue's
+        // work, not the upload's, and on a busy frame it is the slow one.
+        test.setTimeout(420_000);
         const errors = collectErrors(page);
         const name = `${TEST_PREFIX}rotate-me.png`;
 
@@ -675,7 +679,9 @@ test.describe("media", () => {
     });
 
     test("hovering a thumbnail opens the full-picture preview", async ({ page }) => {
-        test.setTimeout(UPLOAD_TEST_TIMEOUT_MS);
+        // Same chain as rotate: the hover preview binds to the thumbnail, so the
+        // test waits for the optimiser to reach the file.
+        test.setTimeout(420_000);
         const errors = collectErrors(page);
         const name = `${TEST_PREFIX}hover-me.png`;
 
