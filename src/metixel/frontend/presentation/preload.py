@@ -22,6 +22,39 @@ from metixel.shared.models import MediaItem, MediaType
 logger = logging.getLogger(__name__)
 
 
+#: pi3d coerces every texture's width down to a multiple of four before uploading it
+#: (``new_w = new_w // 4 * 4``, then resizes the image to that width).  An image narrower
+#: than four pixels coerces to a width of **zero**, PIL raises
+#: ``ValueError: height and width must be > 0`` inside ``pi3d.Texture``, and the slide then
+#: has no texture at all: the frame draws black for the whole duration of that item and
+#: logs a traceback per attempt.
+_MIN_TEXTURE_EDGE = 4
+
+
+def _ensure_texture_size(img: Image.Image) -> Image.Image:
+    """Give the GPU a texture it is actually able to hold.
+
+    A 1-, 2- or 3-pixel-wide image is legal media — an icon, a thumbnail, a placeholder
+    someone dropped on the Samba share — and the frame has to display it rather than go
+    black while it is queued.  Integer upscaling keeps the aspect ratio the layout engine
+    already measured from the item, and a stretched tiny image looks like what it is: a
+    tiny image shown large.
+    """
+    shortest = max(min(img.width, img.height), 1)
+    if shortest >= _MIN_TEXTURE_EDGE:
+        return img
+    factor = -(-_MIN_TEXTURE_EDGE // shortest)  # ceil division
+    size = (img.width * factor, img.height * factor)
+    logger.info(
+        "Image is too small for the GPU (%dx%d) — upscaled to %dx%d for display",
+        img.width,
+        img.height,
+        size[0],
+        size[1],
+    )
+    return img.resize(size, Image.Resampling.NEAREST)
+
+
 class TexturePreloaderMixin(BaseEngineState):
     """Media pipeline helper — CPU decode thread plus GPU upload for the next texture."""
 
@@ -91,6 +124,8 @@ class TexturePreloaderMixin(BaseEngineState):
             elif img.mode not in ("RGB", "L") or img.mode == "L":
                 img = img.convert("RGB")
 
+            img = _ensure_texture_size(img)
+
             if img.width > max_w or img.height > max_h:
                 orig_w, orig_h = img.width, img.height
                 img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
@@ -116,6 +151,13 @@ class TexturePreloaderMixin(BaseEngineState):
                     os.unlink(tmp.name)
             logger.debug("Texture loaded [%s]: tex=%s", path_to_load, id(texture))
             return texture
+        except FileNotFoundError:
+            # The slide was deleted after it entered the playlist.  Nothing is broken:
+            # the slideshow steps past a slide that is not there (see the scheduler), and
+            # the backend drops it from the playlist on its next scan.  A traceback per
+            # attempt made a deleted photo look like a failing renderer.
+            logger.info("Nothing to preload — the file is gone: %s", path_to_load)
+            return None
         except Exception:
             logger.exception("Failed to load texture: %s", path_to_load)
             return None
@@ -225,6 +267,8 @@ class TexturePreloaderMixin(BaseEngineState):
             elif img.mode not in ("RGB", "L") or img.mode == "L":
                 img = img.convert("RGB")
 
+            img = _ensure_texture_size(img)
+
             max_w = int(self._backend.width * 1.2)
             max_h = int(self._backend.height * 1.2)
             if img.width > max_w or img.height > max_h:
@@ -249,6 +293,22 @@ class TexturePreloaderMixin(BaseEngineState):
                 self._preload_array = arr
                 self._preload_cache_key = str(path_to_load)
             logger.debug("Preload ready [%s]", path_to_load)
+        except FileNotFoundError:
+            # The file was deleted after it entered the playlist — the Media page, the
+            # Samba share, a strict album sync pruning an album the frame no longer
+            # mirrors.  The slideshow steps past a slide that is not there (see the
+            # scheduler), so this is news about the queue rather than a fault in the
+            # renderer, and a traceback made a routine deletion look like one.  The pending
+            # slot is still cleared: a render loop that believed a preload was on its way
+            # would hold the current slide forever.
+            logger.info(
+                "Nothing to preload — the file is gone: %s",
+                getattr(item, "cached_path", item.original_path),
+            )
+            if cancel is not None and cancel.is_set():
+                return  # a replacement worker owns the pending slot now
+            with self._preload_lock:
+                self._preload_array = None
         except Exception:
             logger.exception("Preload failed: %s", getattr(item, "cached_path", item.original_path))
             if cancel is not None and cancel.is_set():

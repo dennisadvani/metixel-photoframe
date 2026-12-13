@@ -80,6 +80,76 @@ function getFrameHealth() {
     }
 }
 
+// Poll until no Google Photos cycle is in flight.
+//
+// A cycle in flight guarantees the media pipeline cannot stay idle: every download is queued
+// for the optimiser the moment the watcher sees it.  The functional suites restart the backend
+// and the syncer syncs on startup, so a web suite that starts mid-cycle spends its whole
+// timeout chasing a pipeline that is being fed from behind.
+async function waitForSyncIdle(timeoutMs = 180000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        let syncing = false;
+        try {
+            const d = JSON.parse(
+                ssh("curl -fsS --max-time 5 http://127.0.0.1:8080/api/google-photos/status")
+            );
+            syncing = Boolean(d.syncing);
+        } catch {
+            syncing = false;
+        }
+        if (!syncing) return true;
+        await sleep(5000);
+    }
+    return false;
+}
+
+// Poll the frame until its media pipeline is genuinely idle — nothing queued and no file
+// open — rather than until the progress bar last said "complete".
+//
+// global-setup restarts the backend (clearing the web password needs a restart), and a
+// restarted syncer/scanner re-reads the library, so the suite would otherwise start against
+// a frame that is still re-optimising.  That is what made the media block's fixtures appear
+// late: tiles without thumbnails, a smaller-than-seeded list, a "Load more" that was never
+// rendered.  The answer has to hold twice, because the folder watcher polls every 30s and a
+// single idle reading can sit right before a scan queues more media.
+//
+// Returns false on timeout.  A busy frame is worth reporting, not a reason to refuse to run
+// the whole suite.
+async function waitForPipelineIdle(timeoutMs = 420000) {
+    const deadline = Date.now() + timeoutMs;
+    let steady = 0;
+    while (Date.now() < deadline) {
+        let d = null;
+        try {
+            d = JSON.parse(
+                ssh("curl -fsS --max-time 5 http://127.0.0.1:8080/api/health/processing-status")
+            );
+        } catch {
+            steady = 0;
+            await sleep(5000);
+            continue;
+        }
+        const barIdle = !d.active || d.active === "complete";
+        const live = d.pipeline;
+        const idle =
+            live === undefined || live === null
+                ? barIdle
+                : barIdle &&
+                  !live.busy &&
+                  (live.pending ?? 0) === 0 &&
+                  (!live.processing || live.processing.length === 0);
+        if (idle) {
+            steady += 1;
+            if (steady >= 2) return true;
+        } else {
+            steady = 0;
+        }
+        await sleep(5000);
+    }
+    return false;
+}
+
 // The frame's SSL status straight from the backend on :8080 (port 80 may be
 // 308-redirecting to a self-signed HTTPS while the state is being
 // normalised, which would make an HTTP check lie).  Throws when the backend
@@ -194,6 +264,8 @@ module.exports = {
     clearWebPasswordAndRestart,
     waitForHealth,
     waitForDirectHealth,
+    waitForPipelineIdle,
+    waitForSyncIdle,
     isHealthy,
     isDirectHealthy,
     getFrameSslStatus,

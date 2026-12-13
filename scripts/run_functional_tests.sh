@@ -124,6 +124,48 @@ else
     echo "==> No local .env found — using the Pi's existing one (if any)"
 fi
 
+#: Restart both Metixel services as ONE transaction.
+#:
+#: `metixel-cage.service` declares `Requires=metixel-backend.service`, so restarting the
+#: backend on its own takes the frontend down and does NOT bring it back: a later plain
+#: `systemctl start metixel-backend` leaves the frame black, with a healthy-looking API
+#: and no heartbeat.  Every step that restarts the backend must name both units and let
+#: systemd order them (frontend down first, backend up first).
+restart_services() {
+    ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
+        "sudo -n systemctl restart ${FRONTEND_UNIT} metixel-backend"
+}
+
+#: Shared readiness wait: the STRICT health gate, then the monitor boot window.
+#:
+#: Plain /api/health answers 200 the moment Flask binds — before anything is rendering,
+#: and before the network monitor has finished its boot sequence.  That sequence sleeps
+#: ~10 s and then ticks, and a tick that still sees an upstream connection reverts
+#: AP_ACTIVE -> CLIENT_CONNECTED and clears the portal PIN; a suite that starts inside
+#: that window has its AP torn down mid-run, so the first captive-portal test passes and
+#: the rest fail with "No PIN active".  `require=render` is what proves the frontend is
+#: back, which matters because a backend restart took it down on purpose.
+wait_ready() {
+    local timeout="${1:-60}"
+    local settle="${2:-20}"
+    local waited=0
+    while [[ "${waited}" -lt "${timeout}" ]]; do
+        if ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
+            "curl -fsS --max-time 3 'http://127.0.0.1:8080/api/health?require=render' >/dev/null 2>&1"; then
+            echo "    backend serving with a beating frontend after ${waited}s"
+            if [[ "${settle}" -gt 0 ]]; then
+                echo "    waiting ${settle}s for the network monitor to settle"
+                sleep "${settle}"
+            fi
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    echo "    ! services were not both healthy within ${timeout}s" >&2
+    return 1
+}
+
 #: Pre-flight: put the frame in the state the suites assume.
 #:
 #: Several suites assert device state, so state left behind by an interrupted
@@ -138,16 +180,15 @@ preflight_host() {
     if ! ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
         "systemctl is-active --quiet metixel-backend && systemctl is-active --quiet ${FRONTEND_UNIT}"; then
         echo "    ! metixel-backend or ${FRONTEND_UNIT} is not running — starting them before anything else"
-        ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
-            "sudo -n systemctl restart metixel-backend; sudo -n systemctl restart ${FRONTEND_UNIT}" >/dev/null 2>&1
+        restart_services >/dev/null 2>&1
         sleep 15
     fi
 
     if ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "test -f ${TESTMODE_DROPIN}"; then
         echo "    ! leftover network test-mode drop-in from an interrupted run — removing it"
         ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
-            "sudo -n rm -f ${TESTMODE_DROPIN}; sudo -n systemctl daemon-reload; sudo -n systemctl restart metixel-backend; sudo -n systemctl restart ${FRONTEND_UNIT}" \
-            >/dev/null 2>&1
+            "sudo -n rm -f ${TESTMODE_DROPIN}; sudo -n systemctl daemon-reload" >/dev/null 2>&1
+        restart_services >/dev/null 2>&1
         sleep 15
     fi
 
@@ -316,48 +357,38 @@ run_suite "Google Photos sync test" \
     test_google_photos.py || true
 run_suite "MQTT / Home Assistant test" \
     test_mqtt.py || true
+
 # Put the backend into network test mode (Ethernet ignored for connectivity, so
 # the AP can be exercised while the Pi stays reachable over SSH).  Restores the
 # previous state on exit, including on Ctrl-C.
+#
+# This doubles as the reset that the network suites need: restarting the backend builds
+# a NEW NetworkController, and that is the only reliable way out of a state machine left
+# wherever an earlier run stopped.  `AP_EXHAUSTED` in particular is intentional terminal
+# behaviour — a disconnected frame does not broadcast a setup hotspot forever — and the
+# only things that leave it are a live connection, `POST /api/network/ap-start`, or a
+# fresh process.  A fresh process also self-cleans: the controller stops a stale AP it
+# finds at init.
 backend_test_mode_on() {
-    echo "==> Enabling backend network test mode (AP can run alongside Ethernet)"
+    echo "==> Enabling backend network test mode + resetting the controller"
     ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "sudo -n mkdir -p \"\$(dirname ${TESTMODE_DROPIN})\" && \
         printf '[Service]\nEnvironment=METIXEL_NETWORK_TEST_MODE=1\n' | sudo -n tee ${TESTMODE_DROPIN} >/dev/null && \
-        sudo -n systemctl daemon-reload && sudo -n systemctl restart metixel-backend" || {
+        sudo -n systemctl daemon-reload && sudo -n systemctl restart ${FRONTEND_UNIT} metixel-backend" || {
         echo "    ! could not enable backend test mode — AP/portal tests will skip" >&2
         return 1
     }
-    # The backend needs a moment to bind :8080 again; the suites poll /api/health
-    # themselves, but waiting here keeps the failure (if any) attributable.
-    local waited=0
-    while [[ "${waited}" -lt 30 ]]; do
-        if ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "curl -fsS --max-time 3 http://127.0.0.1:8080/api/health >/dev/null 2>&1"; then
-            echo "    backend restarted in test mode"
-            # /api/health answers as soon as Flask binds, which is BEFORE the
-            # network monitor has finished its boot sequence.  That sequence
-            # sleeps 10s and then ticks, and a tick that still sees an upstream
-            # connection reverts AP_ACTIVE -> CLIENT_CONNECTED and clears the
-            # PIN.  If a suite raises the AP during that window the boot tick
-            # silently tears it down mid-run: the first captive-portal test
-            # passes and the rest fail with "No PIN active".  Wait out the
-            # boot window so the monitor is quiescent before any test runs.
-            local settle=20
-            echo "    waiting ${settle}s for the network monitor to settle"
-            sleep "${settle}"
-            return 0
-        fi
-        sleep 2
-        waited=$((waited + 2))
-    done
-    echo "    ! backend did not come back within 30s" >&2
-    return 1
+    if ! wait_ready 60; then
+        echo "    ! backend did not come back healthy in test mode" >&2
+        return 1
+    fi
+    return 0
 }
 
 backend_test_mode_off() {
     echo ""
     echo "==> Disabling backend network test mode (restoring the shipped unit)"
     ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "sudo -n rm -f ${TESTMODE_DROPIN}; \
-        sudo -n systemctl daemon-reload; sudo -n systemctl restart metixel-backend" 2>/dev/null \
+        sudo -n systemctl daemon-reload; sudo -n systemctl restart ${FRONTEND_UNIT} metixel-backend" 2>/dev/null \
         || echo "    ! could not restore the backend — check it manually" >&2
 }
 
@@ -401,19 +432,11 @@ backend_pause() {
 }
 
 backend_resume() {
-    ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
-        "sudo -n systemctl restart metixel-backend; sudo -n systemctl restart ${FRONTEND_UNIT}" >/dev/null 2>&1 \
+    restart_services >/dev/null 2>&1 \
         || echo "    ! could not restart the backend/frontend — check them manually" >&2
-    local waited=0
-    while [[ "${waited}" -lt 60 ]]; do
-        if ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "curl -fsS --max-time 3 http://127.0.0.1:8080/api/health >/dev/null 2>&1 && systemctl is-active --quiet ${FRONTEND_UNIT}"; then
-            echo "    backend and frontend back up"
-            return 0
-        fi
-        sleep 2
-        waited=$((waited + 2))
-    done
-    echo "    ! backend/frontend did not come back within 60s" >&2
+    # No settle here: the AP suite that follows restarts the backend again (in test
+    # mode) and waits out the monitor boot window itself.
+    wait_ready 60 0 || echo "    ! backend/frontend did not come back healthy" >&2
 }
 
 # test_sudo/test_wifi need the network test mode flag and the source on the
@@ -472,6 +495,21 @@ echo ""
 if [[ "${#FAILED_SUITES[@]}" -gt 0 ]]; then
     echo "==> Functional tests FAILED (${#FAILED_SUITES[@]} suite(s)):"
     printf '      - %s\n' "${FAILED_SUITES[@]}"
+    #: The network suites act on real radio state, so a failure there can leave the frame
+    #: mid-transition: a hotspot still broadcasting, wlan0 still released from
+    #: NetworkManager, or a controller sitting in `AP_EXHAUSTED`.  That last one is
+    #: INTENTIONAL terminal behaviour — a disconnected frame must not broadcast a setup
+    #: hotspot forever — so the fix is never to change the product: it is to hand the
+    #: device back in a known state, because a leftover is what makes the NEXT run fail
+    #: for a reason that has nothing to do with the code under test.
+    if printf '%s\n' "${FAILED_SUITES[@]}" | grep -qiE 'wi-fi|ap functional|portal'; then
+        echo "    network suites failed — recovery ladder for the frame:"
+        echo "      1. ssh ${PI_USER}@${PI_HOST} \"sudo systemctl restart ${FRONTEND_UNIT} metixel-backend\""
+        echo "         (a fresh process builds a fresh NetworkController, and stops a stale AP at init)"
+        echo "      2. if wlan0 is still an access point:"
+        echo "         sudo systemctl stop hostapd dnsmasq; sudo nmcli device set wlan0 managed yes"
+        echo "      3. last resort, only if the radio itself is wedged: sudo reboot"
+    fi
     echo "==> Functional tests complete"
     exit 1
 fi

@@ -64,6 +64,14 @@ class TestStatus:
         assert "session" not in data
         assert "mode" not in data
 
+    def test_status_says_whether_a_cycle_is_in_flight(self, client, fake_syncer) -> None:
+        """A caller waiting for its own trigger must be able to see someone else's cycle."""
+        fake_syncer.is_syncing = True
+        assert json.loads(client.get("/api/google-photos/status").data)["syncing"] is True
+
+        fake_syncer.is_syncing = False
+        assert json.loads(client.get("/api/google-photos/status").data)["syncing"] is False
+
 
 class TestRetiredPickerEndpoints:
     @pytest.mark.parametrize(
@@ -102,6 +110,23 @@ class TestSync:
                 break
             time.sleep(0.01)
         assert fake_syncer.sync_once.called
+
+    def test_a_cycle_already_running_is_reported_as_such(self, client, fake_syncer) -> None:
+        """The backend's own poll cycle can be mid-album when Sync Now is pressed.
+
+        The syncer drops the duplicate, so answering ``started`` anyway left the caller
+        waiting for a ``last_sync`` that would never be written — which is how a functional
+        run spent its whole timeout on a sync that had been refused in one second.
+        """
+        fake_syncer.is_syncing = True
+
+        resp = client.post("/api/google-photos/sync", json={})
+
+        assert resp.status_code == 200
+        data = json.loads(resp.data)
+        assert data["status"] == "already_running"
+        assert "already running" in data["message"]
+        fake_syncer.sync_once.assert_not_called()
 
     def test_requires_an_album_link(self, client, fake_syncer) -> None:
         fake_syncer.is_configured.return_value = False

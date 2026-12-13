@@ -133,6 +133,27 @@ def _is_newer(candidate: str, current: str) -> bool:
     return c > cur
 
 
+def _describe_transport_failure(exc: BaseException) -> str:
+    """One readable line for a request that never reached GitHub.
+
+    ``requests`` derives its whole exception hierarchy from ``IOError``, so an
+    unreachable host, a refused connection, a DNS failure and a timeout are all
+    :class:`OSError` — which lets the backend name the condition without importing
+    the third-party library into core.  The chained exception text is deliberately
+    dropped: it is four blocks of library frames per check, and on a frame with a
+    dead uplink it buried the one fact that mattered.
+    """
+    reason = str(exc).strip() or repr(exc)
+    # A requests ConnectionError wraps the urllib3 cause in quotes; the innermost
+    # cause is the shorter and more useful half.
+    for marker in ("Caused by ", "Failed to resolve ", "Failed to establish "):
+        idx = reason.find(marker)
+        if idx != -1:
+            reason = reason[idx:]
+            break
+    return reason[:220]
+
+
 # ---------------------------------------------------------------------------
 # UpdateManager
 # ---------------------------------------------------------------------------
@@ -444,6 +465,12 @@ class UpdateManager:
             )
             available: dict[str, dict[str, Any]] = {}
             release_list: list[dict[str, Any]] = []
+            # A fetch that never reached GitHub.  A frame behind a dead uplink is a
+            # routine state, not a fault, and it used to arrive as a four-block chained
+            # requests traceback per check while the log went on to announce an update
+            # from whatever was cached.  One line here, and the check stops claiming
+            # anything it did not learn.
+            unreachable: str | None = None
 
             # ── Stable channel: latest non-prerelease tag ──────────
             try:
@@ -471,8 +498,16 @@ class UpdateManager:
                 # Only atomic-era releases (>= 1.2.3) are installable via the
                 # Blue/Green release dirs, so filter out older monolithic ones.
                 release_list = self._build_release_list(releases)
+            except OSError as exc:
+                # DNS failure, refused connection, timeout.  ``requests`` derives its
+                # entire exception hierarchy from IOError, so naming a transport failure
+                # as an OSError keeps the third-party library out of core (ports/adapters
+                # rule) while still separating it from a real bug in this code.
+                unreachable = _describe_transport_failure(exc)
+                logger.warning("Could not reach GitHub for the update check: %s", unreachable)
             except Exception:
-                logger.warning("Failed to fetch GitHub releases", exc_info=True)
+                logger.warning("Failed to read the GitHub release list", exc_info=True)
+                unreachable = "GitHub release list could not be read (see logs)"
 
             # ── Dev channel: HEAD of dev branch ────────────────────
             try:
@@ -486,15 +521,26 @@ class UpdateManager:
                         "date": dev_commit["date"],
                         "is_newer": True,  # dev is always considered newer
                     }
+            except OSError as exc:
+                reason = _describe_transport_failure(exc)
+                unreachable = unreachable or reason
+                logger.warning("Could not reach GitHub for the dev channel: %s", reason)
             except Exception:
                 logger.warning("Failed to fetch dev branch commit", exc_info=True)
+                unreachable = unreachable or "dev branch commit could not be read (see logs)"
 
             # ── Update cache and config ────────────────────────────
             now_iso = datetime.now(UTC).isoformat()
             with self._lock:
-                self._cache["available"] = available
-                self._cache["releases"] = release_list
-                self._cache_time = time.monotonic()
+                self._last_error = unreachable
+                # A check that learned nothing must not replace what the last one
+                # learned, and must not refresh the cache window either: keeping the
+                # old timestamp means the next check tries again instead of trusting
+                # an empty result for another TTL.
+                if available or not unreachable:
+                    self._cache["available"] = available
+                    self._cache["releases"] = release_list
+                    self._cache_time = time.monotonic()
                 self._check_in_progress = False
 
             # Persist last_check to TMPFS, not config.json.  This value is
@@ -504,10 +550,17 @@ class UpdateManager:
             write_runtime_state({"last_check": now_iso})
 
             # Log findings
-            for ch, info in available.items():
-                if info.get("is_newer"):
-                    logger.info("Update available on %s channel: %s", ch, info.get("version"))
-            if not any(v.get("is_newer") for v in available.values()):
+            if available:
+                for ch, info in available.items():
+                    if info.get("is_newer"):
+                        logger.info("Update available on %s channel: %s", ch, info.get("version"))
+                if not any(v.get("is_newer") for v in available.values()):
+                    logger.info("Metixel is up to date (installed=%s)", self.installed_version)
+            elif unreachable:
+                # GitHub was not reached, so nothing is known about this device.
+                # Reporting "up to date" here is a claim the check never made.
+                logger.info("Update check incomplete: %s", unreachable)
+            else:
                 logger.info("Metixel is up to date (installed=%s)", self.installed_version)
 
         except Exception:

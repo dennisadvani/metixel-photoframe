@@ -32,11 +32,16 @@ def _scale_filter(screen_w: int, screen_h: int) -> str:
 
 
 def probe_cmd(path: Path) -> list[str]:
-    """ffprobe JSON command for a video file."""
+    """ffprobe JSON command for a video file.
+
+    ``-v error`` and not ``-v quiet``: JSON stays on stdout either way, but a failure has to
+    leave its reason on stderr.  With ``quiet``, the only trace left in the log was an empty
+    JSON decode error, which told the reader nothing about *why* the file could not be read.
+    """
     return [
         "ffprobe",
         "-v",
-        "quiet",
+        "error",
         "-print_format",
         "json",
         "-show_format",

@@ -110,21 +110,43 @@ def _gphoto_files() -> set[str]:
 
 
 def _clear_gphoto_files() -> None:
-    """Delete everything a previous sync downloaded, for a clean cycle."""
+    """Delete everything a previous sync downloaded, for a clean cycle.
+
+    Settles the pipeline first.  Unlinking a file the optimiser has open does not empty the
+    folder on this device — the client keeps it alive inside that folder until the last handle
+    closes — so a cleanup that races the queue leaves ``album_*`` folders behind for the next
+    suite to trip over, which is exactly how a passing run contaminates the run after it.
+    """
+    wait_for_pipeline_idle()
     for rel in _gphoto_files():
         try:
             (_sync_dir() / rel).unlink()
         except OSError as e:  # pragma: no cover — best-effort cleanup
             logger.warning("Could not remove %s: %s", rel, e)
-    # Remove the (now empty) album subfolders too.
-    d = _sync_dir()
-    if d.exists():
-        for entry in sorted(d.iterdir(), reverse=True):
-            if entry.is_dir() and entry.name.startswith("album_"):
-                try:
-                    entry.rmdir()  # only succeeds when empty
-                except OSError:
-                    logger.warning("Could not remove album folder %s", entry)
+    # Remove the (now empty) album subfolders too, with one retry: a leftover from a handle
+    # that is closing is gone a moment later, and there is nothing to fix in the meantime.
+    for attempt in (1, 2):
+        d = _sync_dir()
+        if not d.exists():
+            return
+        remaining = [
+            entry
+            for entry in sorted(d.iterdir(), reverse=True)
+            if entry.is_dir() and entry.name.startswith("album_")
+        ]
+        if not remaining:
+            return
+        for entry in remaining:
+            try:
+                entry.rmdir()  # only succeeds when empty
+            except OSError:
+                if attempt == 2:
+                    logger.warning(
+                        "Album folder %s still holds: %s",
+                        entry.name,
+                        ", ".join(child.name for child in entry.iterdir()),
+                    )
+        time.sleep(5)
 
 
 def _snapshot_sync_dir(dest: Path) -> None:
@@ -206,11 +228,47 @@ def _wait_for_sync_done(timeout: int = _SYNC_WAIT) -> dict:
     pytest.fail("Google Photos sync did not complete within timeout")
 
 
+def _sync_is_running() -> bool:
+    """Whether the backend has a Google Photos cycle in flight right now."""
+    status = _api_get("/api/google-photos/status")
+    live = status.get("syncing")
+    if live is None:
+        # Older backend: the live progress file is the only in-flight signal it offers.
+        return bool(status.get("progress"))
+    return bool(live)
+
+
+def _wait_for_sync_idle(timeout: int = _SYNC_WAIT) -> bool:
+    """Wait for a cycle this test did not start to finish.
+
+    The syncer runs a cycle on backend startup, and the runner restarts the backend between
+    suites, so a test that POSTs /sync immediately collides with a cycle it never triggered.
+    The syncer drops the duplicate, so the trigger's own result would never arrive and the
+    only symptom would be a timeout.  Waiting for the in-flight cycle is what makes that
+    collision visible as what it is — a collision — instead of a hung sync.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _sync_is_running():
+            return True
+        time.sleep(3)
+    return False
+
+
 def _trigger_sync_and_wait() -> dict:
     """Start a manual sync cycle and return its result."""
-    resp = _api_post("/api/google-photos/sync", {})
-    assert resp.get("status") == "started", f"sync did not start: {resp}"
-    return _wait_for_sync_done()
+    _wait_for_sync_idle()
+    for _ in range(3):
+        resp = _api_post("/api/google-photos/sync", {})
+        if resp.get("status") == "already_running":
+            # A cycle began between the idle check and the POST.  Let it finish and retry —
+            # the backend now says this out loud instead of claiming it started something.
+            logger.warning("a Google Photos cycle was already running — retrying the trigger")
+            _wait_for_sync_idle()
+            continue
+        assert resp.get("status") == "started", f"sync did not start: {resp}"
+        return _wait_for_sync_done()
+    pytest.fail("could not start a Google Photos sync cycle — one was always already running")
 
 
 @pytest.fixture(scope="module")
@@ -245,6 +303,14 @@ def gphotos_configured(gphotos_creds: dict[str, str]) -> Iterator[dict[str, str]
         )
         yield gphotos_creds
     finally:
+        # Stop any cycle still running BEFORE clearing files.  Deleting a download folder out
+        # from under an in-flight cycle leaves ``.gphoto_*.tmp`` partials behind — which is how
+        # one teardown created the very leftover its own cleanup then reported.
+        _api_post("/api/google-photos/cancel", {})
+        if not _wait_for_sync_idle():
+            logger.warning(
+                "a Google Photos cycle was still running at teardown — cleanup may be partial"
+            )
         _api_put("/api/config/sync", {"google_photos": original})
         _clear_gphoto_files()
         _restore_sync_dir(snapshot)
@@ -335,13 +401,37 @@ def test_gphotos_strict_mirror(gphotos_configured: dict[str, str]) -> None:
     assert album1_files, "album 1 downloaded nothing — cannot test the mirror"
 
     # Point the frame at the second album and sync again.
+    #
+    # Settle first: the prune at the end of this cycle deletes album 1's photos, and those
+    # are the very files the optimiser is chewing through after the previous sync.  Deleting
+    # under a live reader is the bug that used to leave the folder stranded.  A busy frame is
+    # not a reason to fail the test, though: the product now DEFERS whatever it cannot safely
+    # unlink, so a settle that times out is logged and the deferral is honoured below by
+    # running the next cycle rather than calling a healthy frame failed.
+    if not wait_for_pipeline_idle(timeout=600):
+        logger.warning(
+            "Pipeline still busy before the album switch — the prune will defer what it "
+            "cannot safely delete and this test will run another cycle for it"
+        )
     _api_put(
         "/api/config/sync",
         {"google_photos": {"albums": [{"url": gphotos_configured["url_2"]}]}},
     )
     second = _trigger_sync_and_wait()
     assert second.get("success") is True, f"album-2 sync failed: {second}"
-    assert second.get("deleted", 0) >= 1, f"strict sync deleted nothing: {second}"
+    cycles = [second]
+    attempts = 0
+    while second.get("deferred") and attempts < 4:
+        attempts += 1
+        assert wait_for_pipeline_idle(timeout=600), "the deferred media never went idle"
+        second = _trigger_sync_and_wait()
+        assert second.get("success") is True, f"follow-up sync failed: {second}"
+        cycles.append(second)
+    assert not second.get("deferred"), (
+        f"strict sync was still deferring media after {len(cycles)} cycles: {cycles}"
+    )
+    deleted = sum(int(c.get("deleted", 0)) for c in cycles)
+    assert deleted >= 1, f"strict sync deleted nothing: {cycles}"
 
     # Every album-1 file must be gone; album 2's files must be present.
     remaining = _gphoto_files()

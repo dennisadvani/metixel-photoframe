@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,13 @@ class OptimisationQueue:
 
         # Event to wake the worker when new items arrive.
         self._wake = threading.Event()
+
+        # Paths a worker is inside right now — an open source file, a live ffmpeg run.
+        # Deleting a file while something has it open is not a clean delete (see
+        # :meth:`active_paths`), so the parts of the backend that remove media — the
+        # strict album syncs, the Media page — ask this before unlinking.
+        self._active_lock = threading.Lock()
+        self._active_paths: set[Path] = set()
 
         # Processors (lazy-init)
         self._image_processor: ImageProcessor | None = None
@@ -261,13 +269,49 @@ class OptimisationQueue:
         when the optimiser is busy, the watcher adds extra delay between
         scans so the two threads don't compete for CPU.
         """
+        counts = self._queue_counts()
+        return counts["queued"] > 0 or counts["working"] > 0
+
+    def pipeline_status(self) -> dict[str, Any]:
+        """Live view of the pipeline, for the web API.
+
+        ``processing_status.json`` is the boot progress bar: it describes the current batch
+        and reads ``complete`` in the gap between batches.  This is the queue itself, so a
+        caller can tell "the last batch finished" apart from "nothing is being read or
+        written right now" — and only the second one is safe to delete media into.
+
+        Keys: ``busy``, ``pending`` (items still waiting), ``processing`` (the file names a
+        worker is inside right now).
+        """
+        counts = self._queue_counts()
+        with self._active_lock:
+            processing = sorted(path.name for path in self._active_paths)
+        return {
+            "busy": counts["queued"] > 0 or counts["working"] > 0,
+            "pending": counts["queued"],
+            "processing": processing,
+        }
+
+    def _queue_counts(self) -> dict[str, int]:
+        """How much work is waiting here, and how much a worker is inside right now.
+
+        The two are counted separately on purpose.  A batch is drained out of
+        ``_image_queue``/``_video_queue`` before it is processed, so the queue lengths alone
+        read zero while the *last* file is still being resized — precisely the window a
+        strict album sync or a cache clear falls into.  ``_video_processing`` is the older
+        answer to the same problem for ffmpeg runs and is kept for the case where a worker
+        has not registered a path yet.
+        """
         with self._queue_lock:
-            pending = len(self._image_queue) + len(self._video_queue)
-            if self._video_processing:
-                pending += 1
+            queued = len(self._image_queue) + len(self._video_queue)
+            video_running = self._video_processing
         with self._incoming_lock:
-            pending += len(self._incoming)
-        return pending > 0
+            queued += len(self._incoming)
+        with self._active_lock:
+            working = len(self._active_paths)
+        if working == 0 and video_running:
+            working = 1
+        return {"queued": queued, "working": working}
 
     def remove_items(self, item_ids: set[str]) -> int:
         """Remove items from all internal queues by media item ID.
@@ -305,6 +349,89 @@ class OptimisationQueue:
                 len(self._video_queue),
             )
         return removed
+
+    def forget_paths(self, paths: Iterable[Path]) -> int:
+        """Drop queued-but-unstarted items by source path (see :meth:`remove_items`).
+
+        The strict album syncs know which *files* they are about to delete; the queue is
+        keyed by content hash.  Matching on path is what they can offer, and it is enough:
+        without this, the queue keeps optimising a photo the album sync has just pruned,
+        and the only thing that ever cleans it out is the next folder-watcher scan.
+
+        A file already inside a worker is not touched — that work has to finish and notice
+        the file is gone (see :meth:`_drop_vanished`).
+        """
+        targets = set(paths)
+        if not targets:
+            return 0
+        removed = 0
+        with self._incoming_lock:
+            before = len(self._incoming)
+            self._incoming = [item for item in self._incoming if item.original_path not in targets]
+            removed += before - len(self._incoming)
+        with self._queue_lock:
+            before_img = len(self._image_queue)
+            before_vid = len(self._video_queue)
+            self._image_queue = [
+                item for item in self._image_queue if item.original_path not in targets
+            ]
+            self._video_queue = [
+                item for item in self._video_queue if item.original_path not in targets
+            ]
+            removed += (before_img - len(self._image_queue)) + (before_vid - len(self._video_queue))
+        if removed:
+            logger.info("[OPTQ] -%d item(s) dropped — the source was removed", removed)
+        return removed
+
+    def active_paths(self) -> set[Path]:
+        """Paths a worker is inside right now — an open file, a live ffmpeg run.
+
+        This exists because *deleting* media is not a private act on this device.  The
+        strict album syncs and the Media page remove files the pipeline may be reading at
+        the same instant, and the result depends on the storage underneath:
+
+        * on a local filesystem the unlink succeeds and the reader keeps a handle to a
+          file that no longer exists — the queue then has to log a vanished file and the
+          frontend has to skip a slide;
+        * on the NFS-mounted data tree some frames use, the client renames the open file to
+          ``.nfs<inode>`` *inside its own directory* and only releases it when the last
+          handle closes, so a folder the sync has just emptied refuses to be removed
+          (``ENOTEMPTY``) and the leftover reads as someone else's file.
+
+        Both are the same ordering mistake, and it is cheaper to ask than to clean up.
+        """
+        with self._active_lock:
+            return set(self._active_paths)
+
+    def _mark_active(self, path: Path) -> None:
+        with self._active_lock:
+            self._active_paths.add(path)
+
+    def _clear_active(self, path: Path) -> None:
+        with self._active_lock:
+            self._active_paths.discard(path)
+
+    def _drop_vanished(self, path: Path, kind: str) -> None:
+        """Forget a queued file that is no longer on disk, without calling it a failure.
+
+        Media is removed from under the queue routinely: a strict Google Photos sync
+        prunes an album it no longer mirrors, the Media page deletes a file, someone
+        deletes it over Samba.  The queue works from the folder watcher's last scan, so
+        it holds items for files that have already gone, and :meth:`remove_items` can
+        only un-queue what has not been dispatched yet — an item already in the worker is
+        beyond it.
+
+        Calling that a processing failure is wrong twice over.  It writes an ERROR (with
+        a traceback) that reads as the frame malfunctioning, and it records the file as
+        failed in the processing journal, where the dashboard offers a Retry that can
+        never succeed because there is nothing left to retry.
+        """
+        logger.info(
+            "[OPTQ] %s gone | %s — removed after it was queued",
+            kind,
+            path.name,
+        )
+        self._state.journal.remove(path)
 
     def get_video_queue_status(self) -> dict[str, str]:
         """Return the current transcoding status of every known video.
@@ -721,6 +848,9 @@ class OptimisationQueue:
         batch_real = [self._image_requires_optimisation(item) for item in batch]
         real_done = 0
         for idx, item in enumerate(batch):
+            if not item.original_path.is_file():
+                self._drop_vanished(item.original_path, "IMG")
+                continue
             _img_start = time.monotonic()
             logger.debug(
                 "[OPTQ] IMG opt  | %4dx%-4d | (%d/%d) | %s",
@@ -730,6 +860,7 @@ class OptimisationQueue:
                 len(batch),
                 item.original_path.name,
             )
+            self._mark_active(item.original_path)
             try:
                 result = processor.process(item.original_path, source=item.source)
                 _img_elapsed = time.monotonic() - _img_start
@@ -742,6 +873,9 @@ class OptimisationQueue:
                         _img_elapsed,
                         item.original_path.name,
                     )
+                elif not item.original_path.is_file():
+                    # Deleted while this batch was working on it.
+                    self._drop_vanished(item.original_path, "IMG")
                 else:
                     # ImageProcessor returns None only on failure (corrupt /
                     # worker error / timeout) — cache hits return a MediaItem.
@@ -762,6 +896,8 @@ class OptimisationQueue:
                     item.original_path,
                     "Image optimisation error",
                 )
+            finally:
+                self._clear_active(item.original_path)
             # Yield between items so the frontend gets CPU time.
             # Sleep duration scales with system load to prevent the
             # Pi from becoming unresponsive during batch processing.
@@ -865,7 +1001,11 @@ class OptimisationQueue:
             scan_total = self._vid_scanned + len(batch)
             pending_encode: list[VideoScan] = []
             for item in batch:
-                self._scan_video(item, pending_encode, scan_total)
+                self._mark_active(item.original_path)
+                try:
+                    self._scan_video(item, pending_encode, scan_total)
+                finally:
+                    self._clear_active(item.original_path)
 
             # ── Phase B: encode only the videos that actually need it ──
             transcode_total = self._vid_transcoded + len(pending_encode)
@@ -874,7 +1014,11 @@ class OptimisationQueue:
             # the first encode finishes.
             _write_progress("transcoding", transcode_total, 0, "")
             for scan in pending_encode:
-                self._transcode_video(scan, transcode_total)
+                self._mark_active(scan.source_path)
+                try:
+                    self._transcode_video(scan, transcode_total)
+                finally:
+                    self._clear_active(scan.source_path)
         finally:
             with self._queue_lock:
                 self._video_processing = False
@@ -906,6 +1050,9 @@ class OptimisationQueue:
             return
 
         journal = self._state.journal
+        if not item.original_path.is_file():
+            self._drop_vanished(item.original_path, "VID")
+            return
         journal.mark_processing(item.original_path)
 
         current = self._vid_scanned + 1
@@ -928,6 +1075,9 @@ class OptimisationQueue:
         try:
             scan = processor.scan(item.original_path, source=item.source)
             if scan is None:
+                if not item.original_path.is_file():
+                    self._drop_vanished(item.original_path, "VID")
+                    return
                 journal.mark_failed(item.original_path, "Could not read video metadata")
                 return
             if scan.errors or not scan.has_frames:
@@ -982,6 +1132,10 @@ class OptimisationQueue:
             return
         journal = self._state.journal
         item_path = scan.source_path
+
+        if not item_path.is_file():
+            self._drop_vanished(item_path, "VID")
+            return
 
         # Guardrail: skip if already transcoding this file
         if processor.is_transcoding(scan.file_hash):

@@ -49,9 +49,10 @@ import requests
 from metixel.backend.ssl_manager import resolve_ca_path
 from metixel.backend.state import StateManager
 from metixel.backend.sync import google_photos_album as album
+from metixel.backend.sync.prune import defer_busy_media
 from metixel.shared.adapters import RequestsHttpGateway
 from metixel.shared.paths import resolve_install_path, run_path
-from metixel.shared.ports import HttpGateway
+from metixel.shared.ports import HttpGateway, MediaPipeline
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,9 @@ class AlbumSyncResult:
     downloaded: int = 0
     skipped: int = 0
     deleted: int = 0
+    #: Prune candidates left in place this cycle because a worker is inside them.
+    #: Not a failure: the next cycle removes them with nothing reading them.
+    deferred: int = 0
     errors: list[str] = field(default_factory=list)
     success: bool = False
 
@@ -190,6 +194,7 @@ class AlbumSyncResult:
             "downloaded": self.downloaded,
             "skipped": self.skipped,
             "deleted": self.deleted,
+            "deferred": self.deferred,
             "errors": self.errors,
             "success": self.success,
         }
@@ -218,6 +223,9 @@ class SyncResult:
     downloaded: int = 0
     skipped: int = 0
     deleted: int = 0
+    #: Files the prune left for the next cycle because the pipeline was still working on
+    #: them (see :meth:`GooglePhotosSyncer._pipeline_busy`).
+    deferred: int = 0
     errors: list[str] = field(default_factory=list)
     success: bool = False
 
@@ -235,6 +243,7 @@ class SyncResult:
             "downloaded": self.downloaded,
             "skipped": self.skipped,
             "deleted": self.deleted,
+            "deferred": self.deferred,
             "errors": self.errors,
             "success": self.success,
         }
@@ -260,9 +269,18 @@ class GooglePhotosSyncer:
       album's folder are downloaded; everything already there is left alone.
     """
 
-    def __init__(self, state: StateManager, http: HttpGateway | None = None) -> None:
+    def __init__(
+        self,
+        state: StateManager,
+        http: HttpGateway | None = None,
+        pipeline: MediaPipeline | None = None,
+    ) -> None:
         self._state = state
         self._http = http if http is not None else RequestsHttpGateway()
+        #: The optimisation pipeline, when one is running in this process.  A strict prune
+        #: asks it what it is reading before unlinking anything (see _pipeline_busy); with
+        #: nothing injected the prune deletes what it finds, as before.
+        self._pipeline = pipeline
         self._reload_config()
         self._running: bool = False
         self._last_result: SyncResult | None = None
@@ -461,6 +479,7 @@ class GooglePhotosSyncer:
             result.downloaded += album_result.downloaded
             result.skipped += album_result.skipped
             result.deleted += album_result.deleted
+            result.deferred += album_result.deferred
             prefix = f"{album_result.title or album_result.album_key}: " if multi else ""
             result.errors.extend(prefix + e for e in album_result.errors)
 
@@ -676,17 +695,24 @@ class GooglePhotosSyncer:
             )
         elif self._strict_sync and not self._is_cancel_requested():
             self._write_progress("cleaning", 0, 0, "", res.title or url)
-            for stem in sorted(set(local_by_stem) - set(remote_map)):
+            doomed = [
+                album_dir / name
+                for stem in sorted(set(local_by_stem) - set(remote_map))
+                for name in local_by_stem[stem]
+            ]
+            busy = self._pipeline_busy(doomed, res)
+            for path in doomed:
                 if self._is_cancel_requested():
                     break
-                for name in local_by_stem[stem]:
-                    try:
-                        (album_dir / name).unlink()
-                        logger.info("Deleted (no longer in the shared album): %s", name)
-                        res.deleted += 1
-                    except OSError as e:
-                        logger.error("Failed to delete %s: %s", name, e)
-                        res.errors.append(f"Delete failed for {name}: {e}")
+                if path in busy:
+                    continue  # a worker has this file open — the next cycle prunes it
+                try:
+                    path.unlink()
+                    logger.info("Deleted (no longer in the shared album): %s", path.name)
+                    res.deleted += 1
+                except OSError as e:
+                    logger.error("Failed to delete %s: %s", path.name, e)
+                    res.errors.append(f"Delete failed for {path.name}: {e}")
 
         res.success = not res.errors
         return res
@@ -720,6 +746,21 @@ class GooglePhotosSyncer:
                 logger.info("Moved legacy flat download into the album folder: %s", entry.name)
             except OSError as e:
                 logger.warning("Could not move %s into the album folder: %s", entry.name, e)
+
+    def _pipeline_busy(
+        self,
+        candidates: list[Path],
+        result: SyncResult | AlbumSyncResult,
+    ) -> set[Path]:
+        """Split prune candidates into what the frame is reading, and the rest.
+
+        The mechanism — and what it costs when a prune ignores it — is documented in
+        :mod:`metixel.backend.sync.prune`.  Returns the paths to leave in place this cycle;
+        the next one, seconds later, removes them with nothing reading them.
+        """
+        busy, deferred = defer_busy_media(self._pipeline, candidates, label="Google Photos prune")
+        result.deferred += deferred
+        return busy
 
     def _remove_orphan_album_dirs(self, resolved_keys: set[str], result: SyncResult) -> None:
         """Delete album folders that no configured row references.
@@ -772,9 +813,12 @@ class GooglePhotosSyncer:
                     entry.name,
                 )
                 continue
+            busy = self._pipeline_busy(children, result)
             for c in children:
                 if self._is_cancel_requested():
                     break
+                if c in busy:
+                    continue  # a worker has this file open — the next cycle takes it
                 try:
                     c.unlink()
                     logger.info("Deleted (no configured album references it): %s", c.name)
@@ -782,9 +826,97 @@ class GooglePhotosSyncer:
                 except OSError as e:
                     logger.error("Failed to delete %s: %s", c.name, e)
                     result.errors.append(f"Delete failed for {c.name}: {e}")
-            if not self._is_cancel_requested():
-                with contextlib.suppress(OSError):
-                    entry.rmdir()
+            if busy:
+                # Nothing to gain from attempting the removal: the folder really is not
+                # empty yet.  Saying so at INFO keeps this out of the failure column — the
+                # next cycle, seconds later, finds these files idle and removes the folder.
+                logger.info(
+                    "Album folder %s stays for now — %d file(s) are still being processed",
+                    entry.name,
+                    len(busy),
+                )
+            elif not self._is_cancel_requested():
+                self._remove_empty_album_dir(entry, result)
+
+    def _remove_empty_album_dir(self, entry: Path, result: SyncResult) -> None:
+        """Remove an album folder this syncer has emptied — and say so if it cannot.
+
+        Deleting the photos is only half the job.  The empty ``album_*`` folder is what
+        the Media page lists and what the next cycle's scan walks, so a leftover is
+        indistinguishable from an album that still has media in it.
+
+        The folder is re-listed rather than trusted: an entry can appear while the prune
+        runs (a download's ``.gphoto_*.tmp`` from a cycle that overlapped it, or one a
+        cancelled download abandoned).  Those are files this syncer wrote, so they go too
+        and the removal is tried again.  Anything else in the way is left alone and
+        reported — but a failure to remove is now an outcome the sync actually reports,
+        instead of a suppressed error that leaves a stale folder behind with nothing in the
+        log to explain it.
+
+        A folder this syncer has *just* emptied can also refuse removal for a moment without
+        anything being wrong.  A file unlinked while something on this device still has it
+        open does not leave the directory until that handle closes — on a network-mounted
+        data tree the client renames it aside, inside the same folder, instead of removing
+        it.  So the removal gets a few attempts, with a sweep for this syncer's own leftovers
+        and half a second between them, before anything is called a failure.
+        """
+        for attempt in (1, 2, 3):
+            try:
+                entry.rmdir()
+                return
+            except FileNotFoundError:
+                return  # somebody else removed it — that is the outcome we wanted
+            except OSError as e:
+                if attempt == 3:
+                    blockers = self._folder_blockers(entry)
+                    logger.warning(
+                        "Album folder %s is still in place: %s — it still holds: %s",
+                        entry.name,
+                        e,
+                        blockers,
+                    )
+                    result.errors.append(
+                        f"Could not remove album folder {entry.name}: {e} (holds: {blockers})"
+                    )
+                    return
+                try:
+                    stragglers = [
+                        c
+                        for c in entry.iterdir()
+                        if c.name.startswith(_FILENAME_PREFIX)
+                        or c.name.startswith("." + _FILENAME_PREFIX)
+                    ]
+                except OSError:
+                    continue
+                for c in stragglers:
+                    with contextlib.suppress(OSError):
+                        c.unlink()
+                        logger.info(
+                            "Deleted (left behind mid-prune): %s",
+                            c.name,
+                        )
+                        result.deleted += 1
+                time.sleep(0.5)  # a handle on its way closed releases the folder
+
+    def _folder_blockers(self, entry: Path) -> str:
+        """Name whatever is standing in the way of removing a folder.
+
+        A failure to remove a folder used to be suppressed, which is why this case took
+        several runs to characterise at all: the photos were gone, the folder stayed, and
+        nothing in the log said why.  Naming the leftovers makes the difference visible —
+        a download temp this syncer abandoned, a folder someone else put in the way, or a
+        file appearing while the prune was running.
+        """
+        try:
+            children = list(entry.iterdir())
+        except OSError as e:
+            return f"could not list the folder: {e}"
+        if not children:
+            return "nothing — the folder changed while it was being removed"
+        named = ", ".join(f"{c.name}{' [dir]' if c.is_dir() else ''}" for c in children[:8])
+        if len(children) > 8:
+            named += f", +{len(children) - 8} more"
+        return named
 
     def _finish(self, result: SyncResult, *, cancelled: bool = False) -> SyncResult:
         """Stamp, log and persist a completed cycle."""

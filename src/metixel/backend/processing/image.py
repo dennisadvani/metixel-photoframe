@@ -302,6 +302,14 @@ class ImageProcessor:
         except subprocess.TimeoutExpired:
             logger.error("Worker timed out after 120s: %s", source_path.name)
             return None
+        except FileNotFoundError:
+            # Nothing was there to process.  A queued file can be deleted before its
+            # turn comes — by a strict album sync, the Media page, or the Samba share —
+            # and the queue only learns about it when it looks.  That is a vanished
+            # file, not a broken one, and a traceback here is what makes a healthy frame
+            # look faulty in the log.
+            logger.info("Image was removed before it could be processed: %s", source_path)
+            return None
         except Exception:
             logger.exception("Failed to process image: %s", source_path)
             return None

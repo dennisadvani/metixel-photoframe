@@ -495,6 +495,64 @@ test.describe("google photos card (stubbed API)", () => {
         expectNoErrors(errors);
     });
 
+    test("sync now while a cycle is already running says so instead of failing", async ({ page }) => {
+        const errors = collectErrors(page);
+        await goToPage(page, "sources");
+
+        // The backend's own poll cycle reached the album first.  The API used to answer
+        // "started" regardless, and the card then waited for a result that was never going
+        // to be written.
+        await page.route("**/api/google-photos/sync", (route) =>
+            fulfillJson(route, {
+                status: "already_running",
+                message:
+                    "A sync cycle is already running — its progress and result are on " +
+                    "GET /api/google-photos/status",
+            })
+        );
+        await page.route("**/api/google-photos/status", (route) => {
+            const now = Date.now() / 1000;
+            return fulfillJson(route, {
+                status: "ok",
+                configured: true,
+                syncing: false,
+                last_sync: {
+                    started_at: now - 4,
+                    finished_at: now,
+                    duration_seconds: 4,
+                    albums: [
+                        {
+                            album_key: "KEY1",
+                            title: "Holiday",
+                            album_pages: 1,
+                            total_remote: 3,
+                            downloaded: 0,
+                            skipped: 3,
+                            deleted: 0,
+                            deferred: 0,
+                            errors: [],
+                            success: true,
+                        },
+                    ],
+                    total_remote: 3,
+                    downloaded: 0,
+                    skipped: 3,
+                    deleted: 0,
+                    deferred: 0,
+                    errors: [],
+                    success: true,
+                },
+                progress: null,
+            });
+        });
+
+        await page.locator("#btn-gphotos-sync-now").click();
+
+        await expect(page.locator(".toast--info")).toContainText("already running");
+        await expect(page.locator(".toast--error")).toHaveCount(0);
+        expectNoErrors(errors);
+    });
+
     test("sync now without an album link surfaces the backend's error", async ({ page }) => {
         // The 400 is deliberate, so collectErrors would flag it as a network
         // error — no expectNoErrors here.

@@ -175,6 +175,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
         if (s.downloaded > 0) parts.push(s.downloaded + " downloaded");
         if (s.skipped > 0) parts.push(s.skipped + " already here");
         if (s.deleted > 0) parts.push(s.deleted + " deleted");
+        if (s.deferred > 0) parts.push(s.deferred + " deferred");
         if (s.duration_seconds) parts.push("took " + s.duration_seconds + "s");
         detailEl.textContent = parts.join(" · ");
 
@@ -221,6 +222,15 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
         if (result && result.status === "started") {
             if (!opts || !opts.silent) showToast("Sync started — check status below", "info");
             _syncWasActive = true;  // sync may finish before the first poll
+            startSyncPolling();
+            return true;
+        }
+        if (result && result.status === "already_running") {
+            // Not a failure: the backend's own poll cycle got there first, and its result is
+            // about to land.  Saying so beats both a red error toast and waiting for a sync
+            // that was never started.
+            if (!opts || !opts.silent) showToast("A sync is already running", "info");
+            _syncWasActive = true;
             startSyncPolling();
             return true;
         }

@@ -288,7 +288,11 @@ class BackendDaemon:
         logger.info("Starting Immich sync engine")
         from metixel.backend.sync.immich import ImmichSyncer
 
-        syncer = ImmichSyncer(self._state, http=self._ports.http)
+        syncer = ImmichSyncer(
+            self._state,
+            http=self._ports.http,
+            pipeline=getattr(self, "_opt_queue", None),
+        )
         t = threading.Thread(target=syncer.run, name="immich-syncer", daemon=True)
         t.start()
         self._threads.append(t)
@@ -299,7 +303,11 @@ class BackendDaemon:
         logger.info("Starting Google Photos sync engine")
         from metixel.backend.sync.google_photos import GooglePhotosSyncer
 
-        gphotos_syncer = GooglePhotosSyncer(self._state, http=self._ports.http)
+        gphotos_syncer = GooglePhotosSyncer(
+            self._state,
+            http=self._ports.http,
+            pipeline=getattr(self, "_opt_queue", None),
+        )
         # The web routes drive this same instance (Sync Now, Cancel, picking),
         # so its overlap guard and cancel flag cover manual and scheduled runs.
         self.google_photos_syncer = gphotos_syncer

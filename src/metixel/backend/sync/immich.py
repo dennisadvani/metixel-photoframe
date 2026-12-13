@@ -28,9 +28,10 @@ import requests
 
 from metixel.backend.ssl_manager import resolve_ca_path
 from metixel.backend.state import StateManager
+from metixel.backend.sync.prune import defer_busy_media
 from metixel.shared.adapters import RequestsHttpGateway
 from metixel.shared.paths import resolve_install_path, run_path
-from metixel.shared.ports import HttpGateway
+from metixel.shared.ports import HttpGateway, MediaPipeline
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,9 @@ class AlbumSyncResult:
     downloaded: int = 0
     skipped: int = 0
     deleted: int = 0
+    #: Files the strict prune left for the next cycle because a worker was inside them
+    #: (see :mod:`metixel.backend.sync.prune`).
+    deferred: int = 0
     errors: list[str] = field(default_factory=list)
     success: bool = False
 
@@ -93,6 +97,7 @@ class AlbumSyncResult:
             "downloaded": self.downloaded,
             "skipped": self.skipped,
             "deleted": self.deleted,
+            "deferred": self.deferred,
             "errors": self.errors,
             "success": self.success,
         }
@@ -108,6 +113,9 @@ class SyncResult:
     downloaded: int = 0
     skipped: int = 0
     deleted: int = 0
+    #: Files the strict prune left for the next cycle because a worker was inside them
+    #: (see :mod:`metixel.backend.sync.prune`).
+    deferred: int = 0
     errors: list[str] = field(default_factory=list)
     success: bool = False
     albums: list[dict[str, Any]] = field(default_factory=list)
@@ -125,6 +133,7 @@ class SyncResult:
             "downloaded": self.downloaded,
             "skipped": self.skipped,
             "deleted": self.deleted,
+            "deferred": self.deferred,
             "errors": self.errors,
             "success": self.success,
             "albums": self.albums,
@@ -146,9 +155,16 @@ class ImmichSyncer:
       Existing local files that are not in the album are left untouched.
     """
 
-    def __init__(self, state: StateManager, http: HttpGateway | None = None) -> None:
+    def __init__(
+        self,
+        state: StateManager,
+        http: HttpGateway | None = None,
+        pipeline: MediaPipeline | None = None,
+    ) -> None:
         self._state = state
         self._http = http if http is not None else RequestsHttpGateway()
+        #: Asked before strict sync unlinks anything (see metixel.backend.sync.prune).
+        self._pipeline = pipeline
         self._reload_config()
         self._running: bool = False
         self._last_result: SyncResult | None = None
@@ -392,6 +408,7 @@ class ImmichSyncer:
             result.downloaded += album_result.downloaded
             result.skipped += album_result.skipped
             result.deleted += album_result.deleted
+            result.deferred += album_result.deferred
             result.errors.extend(album_result.errors)
 
         if not result.albums:
@@ -570,17 +587,22 @@ class ImmichSyncer:
                     album_name,
                 )
             deleted = 0
-            for filename in sorted(to_delete):
+            doomed = sorted(album_dir / name for name in to_delete)
+            busy, deferred = defer_busy_media(self._pipeline, doomed, label="Immich strict sync")
+            res.deferred += deferred
+            for path in doomed:
                 if self._is_cancel_requested():
                     break
+                if path in busy:
+                    continue  # a worker has this file open — the next cycle prunes it
                 try:
-                    (album_dir / filename).unlink()
-                    logger.info("Deleted (not in album '%s'): %s", album_name, filename)
+                    path.unlink()
+                    logger.info("Deleted (not in album '%s'): %s", album_name, path.name)
                     res.deleted += 1
                     deleted += 1
                 except OSError as e:
-                    logger.error("Failed to delete %s: %s", filename, e)
-                    res.errors.append(f"Delete failed for {filename}: {e}")
+                    logger.error("Failed to delete %s: %s", path.name, e)
+                    res.errors.append(f"Delete failed for {path.name}: {e}")
         elif not self._strict_sync:
             logger.debug(
                 "Pull-only mode — %d local files not in album '%s' are preserved",

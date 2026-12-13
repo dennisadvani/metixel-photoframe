@@ -122,8 +122,15 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
 - `GET /api/health/processing-status` — Per-phase processing progress
   (`scanning` / `optimising_images` / `inspecting_videos` / `transcoding`),
   plus `issues` (failed/skipped media from the processing journal, with
-  `path`, `name`, `state`, `reason`, `updated_at`) and `journal_stats`
-  (per-state counts).
+  `path`, `name`, `state`, `reason`, `updated_at`), `journal_stats`
+  (per-state counts), and `pipeline`.
+  - `pipeline` is the live queue: `{"busy": bool, "pending": int,
+    "processing": [file names a worker is inside right now]}`, or `null` when
+    this backend has no optimiser to ask (**not** the same as idle).  The phase
+    bars above describe the batch in hand and read `complete` in the gap
+    *between* batches, so `pipeline` is the only answer to "is anything open
+    right now" — the state to be in before deleting media out from under the
+    pipeline.
 
 ### Network
 - `GET /api/network/status` — Connection status + `wifi_radio_enabled` /
@@ -156,7 +163,12 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   Body: `{"pin": "1234"}`.  After 3 wrong attempts the PIN locks for 10 minutes.
 - `POST /api/network/ap-start` / `POST /api/network/ap-stop` — Manually
   start/stop the access point (debugging only — the NetworkController
-  manages the AP lifecycle automatically).
+  manages the AP lifecycle automatically).  Both act **through** the
+  controller: `ap-start` is the only path that also mints the portal PIN, and
+  `ap-stop` moves `AP_ACTIVE → AP_EXHAUSTED` itself rather than leaving the
+  monitor to notice hostapd vanished.  Stopping is terminal by design —
+  `AP_EXHAUSTED` is re-armed only by a live upstream connection or a new
+  `ap-start`.
 
 ### Updates
 - `GET /api/updates/status` — Version, channel, available releases, schedule
@@ -362,13 +374,17 @@ clear sync error.
 
 - `POST /api/google-photos/sync` — Re-read every album and download
   what is new (runs in the background; poll `GET /api/google-photos/status`).
-  `400` when no album row is set
-- `GET /api/google-photos/status` — `{"status", "configured", "last_sync",
-  "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
+  `400` when no album row is set.  `{"status": "already_running"}` when a cycle
+  is mid-album — the backend's own poll cycle, the dashboard button and an API
+  caller can all want the same album at the same moment, and the syncer drops
+  the duplicate; saying so is what lets a caller wait instead of time out
+  waiting for a result that was never going to be written.
+- `GET /api/google-photos/status` — `{"status", "configured", "syncing",
+  "last_sync", "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
   carries an `albums` array (one entry per album: `album_key`, `title`,
-  `album_pages`, `total_remote`, `downloaded`, `skipped`, `deleted`, `errors`,
-  `success`) plus aggregate `total_remote`, `downloaded`, `skipped`, `deleted`
-  and `errors`
+  `album_pages`, `total_remote`, `downloaded`, `skipped`, `deleted`, `deferred`,
+  `errors`, `success`) plus aggregate `total_remote`, `downloaded`, `skipped`,
+  `deleted`, `deferred` and `errors`
 - `POST /api/google-photos/cancel` — Cancel the running sync (finishes the
   current download, then aborts)
 - `POST /api/google-photos/test-connection` — Read an album's first page.
@@ -385,9 +401,13 @@ album never renames the folder.  With `sync.google_photos.strict_sync` on (the
 default), files no longer in an album are deleted from its folder so the frame
 shows exactly the configured albums — but never after a sync that could only
 read part of an album, and album folders that no row references (an edited
-link, a removed row) are removed too.  Upgrades from the older flat layout
-move existing `gphoto_*` files into the album folder instead of re-downloading
-them.
+link, a removed row) are removed too.  A file the optimiser is still reading is
+**deferred** rather than deleted (counted in `deferred`, logged at INFO as
+`Deferring N file(s) …`): the next cycle, seconds later, removes it with nothing
+reading it.  Counting it as an error, or unlinking it anyway, is what used to
+leave an `album_*` folder stranded and unreadable in the log.  Upgrades from the
+older flat layout move existing `gphoto_*` files into the album folder instead of
+re-downloading them.
 
 - `POST /api/google-photos/remove-album` — Remove one album: the body names it
   (`{"album_key": "..."}` or `{"url": "..."}`), and the backend drops that row

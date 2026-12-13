@@ -231,6 +231,26 @@ import {
         });
     }
 
+    /**
+     * Keep a tile usable when its thumbnail disappears underneath it.
+     *
+     * The list is built with a thumbnail URL that the optimiser can delete afterwards (a cache
+     * clear, a re-process).  The old handler hid the whole thumbnail box, which also removed the
+     * element that hover-preview, opening the picture and rotate bind to — so the tile quietly
+     * lost its interactions.  Swap in the same placeholder a media-with-no-thumbnail gets.
+     */
+    function _wireThumbFallback(tile) {
+        var img = tile.querySelector(".media-thumb img");
+        if (!img) return;
+        img.addEventListener("error", function () {
+            var thumb = img.parentElement;
+            img.remove();
+            thumb.classList.add("media-thumb--empty");
+            thumb.setAttribute("title", "Thumbnail no longer available");
+            thumb.innerHTML = '<span class="material-symbols-outlined">image</span>';
+        });
+    }
+
     function _renderMediaBatch(grid, items, startIdx) {
         var batchSize = 10;
         var end = Math.min(startIdx + batchSize, items.length);
@@ -241,8 +261,18 @@ import {
             var thumbHtml = '';
             if (item.thumbnail_url) {
                 thumbHtml = '<div class="media-thumb' + (item.preview_url ? ' media-thumb--previewable' : '') + '">'
-                    + '<img src="' + escapeHtml(item.thumbnail_url) + '" alt="' + escapeHtml(item.name) + '" loading="lazy"'
-                    + ' onerror="this.parentElement.style.display=\'none\'" />'
+                    + '<img src="' + escapeHtml(item.thumbnail_url) + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />'
+                    + '</div>';
+            } else {
+                // Media that exists but has no thumbnail yet — a file the pipeline has not
+                // reached, or one whose thumbnail went with a cache clear.  Rendering no
+                // thumbnail at all makes the grid re-flow when the picture appears, and the
+                // thumbnail element is what hover-preview, opening the picture and the rotate
+                // affordance hang off, so the tile silently gains and loses behaviour too.
+                // Keep the geometry and say what the state is.
+                thumbHtml = '<div class="media-thumb media-thumb--empty"'
+                    + ' title="No thumbnail generated yet">'
+                    + '<span class="material-symbols-outlined">image</span>'
                     + '</div>';
             }
 
@@ -324,6 +354,7 @@ import {
                 + folderHtml
                 + '<div class="media-info">' + escapeHtml(infoText) + '</div>';
             grid.appendChild(div);
+            _wireThumbFallback(div);
         }
 
         // Schedule next batch if there are more items
