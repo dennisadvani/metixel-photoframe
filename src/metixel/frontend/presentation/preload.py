@@ -116,6 +116,13 @@ class TexturePreloaderMixin(BaseEngineState):
                     os.unlink(tmp.name)
             logger.debug("Texture loaded [%s]: tex=%s", path_to_load, id(texture))
             return texture
+        except FileNotFoundError:
+            # The slide was deleted after it entered the playlist.  Nothing is broken:
+            # the slideshow steps past a slide that is not there (see the scheduler), and
+            # the backend drops it from the playlist on its next scan.  A traceback per
+            # attempt made a deleted photo look like a failing renderer.
+            logger.info("Nothing to preload — the file is gone: %s", path_to_load)
+            return None
         except Exception:
             logger.exception("Failed to load texture: %s", path_to_load)
             return None

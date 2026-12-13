@@ -8,10 +8,11 @@ import logging
 import os
 import signal
 import time
+from pathlib import Path
 
 from metixel.frontend.presentation.base import BaseEngineState
 from metixel.frontend.presentation.video_state import _VIDEO_IDLE
-from metixel.shared.models import MediaType
+from metixel.shared.models import MediaItem, MediaType
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +244,19 @@ class SlideshowSchedulerMixin(BaseEngineState):
 
         self._upload_pending_preload()
 
+        # --- A slide deleted out from under the slideshow ----------------------
+        # Media leaves while it is still in the playlist: the Media page deletes it,
+        # someone deletes it over Samba, a strict album sync prunes an album the frame no
+        # longer mirrors.  The backend drops it on its next scan, but this loop only
+        # learns by looking — and until it looks it holds a slide whose texture can never
+        # load.  On a live frame that meant a black screen retried at render rate, each
+        # retry writing its own traceback.  Step past it instead.
+        if self._video_state == _VIDEO_IDLE and self._tex[self._active] is None:
+            stuck = self._queue[self._current_idx]
+            if self._slide_is_off_disk(stuck):
+                self._skip_off_disk_slide(stuck)
+                return
+
         # --- Non-blocking video tick -----------------------------------
         # Drive the video state machine each frame so the render loop
         # stays responsive to IPC control commands even during playback.
@@ -348,3 +362,40 @@ class SlideshowSchedulerMixin(BaseEngineState):
             self._render_item(current_item, 1.0)
         else:
             self._render_item(current_item, 1.0)
+
+    # -- Slides whose file is gone ---------------------------------------------
+
+    def _slide_is_off_disk(self, item: MediaItem) -> bool:
+        """True when neither the file the renderer loads nor its original survives.
+
+        Both are checked because a queued item can play from either: an optimised item
+        plays its cached copy, an item that needed no optimisation plays the original.
+        The renderer discovers a deletion by looking — the playlist is the backend's, and
+        the backend only rewrites it after its own scan notices the file is missing.
+        """
+        for path in (item.cached_path, item.original_path):
+            if path and Path(str(path)).is_file():
+                return False
+        return True
+
+    def _skip_off_disk_slide(self, item: MediaItem) -> None:
+        """Advance past a slide that is no longer on disk, reported once per file.
+
+        Skipping is the difference between a frame that carries on playing and one that
+        sits black on a deleted photo until the next playlist reload — and one line per
+        file instead of a traceback every frame.
+        """
+        shown = str(item.cached_path or item.original_path)
+        if shown not in self._off_disk_slides:
+            self._off_disk_slides.add(shown)
+            logger.info(
+                "Slide is no longer on disk — skipping it: %s (idx=%d of %d)",
+                shown,
+                self._current_idx,
+                len(self._queue),
+            )
+        if len(self._queue) <= 1:
+            # Nothing else to show.  Holding is better than advancing onto the same
+            # missing slide at render rate; the backend's next scan rebuilds the playlist.
+            return
+        self.next_item()

@@ -51,6 +51,8 @@ class BaseEngineState:
     _fit_mode_cache: str
     _screen_ratio: float
     _transition_stall_logged: bool
+    #: Slides already reported as missing from disk (one log line per file, not per frame).
+    _off_disk_slides: set[str]
     _video_state: int
     _video_proc: subprocess.Popen[bytes] | None
     _video_player: Any
