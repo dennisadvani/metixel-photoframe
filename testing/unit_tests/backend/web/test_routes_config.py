@@ -530,7 +530,13 @@ class TestSystemCommands:
 
         fake = mock.MagicMock(return_value=SimpleNamespace(returncode=0, stderr="", stdout=""))
         monkeypatch.setattr(shared_subprocess, "run_cmd", fake)
-        monkeypatch.setattr(shared_subprocess, "time", SimpleNamespace(sleep=lambda _s: None))
+        # `monotonic` is part of what schedule_sudo resolves too: it timestamps
+        # the pending-restart marker that /api/health reports.
+        monkeypatch.setattr(
+            shared_subprocess,
+            "time",
+            SimpleNamespace(sleep=lambda _s: None, monotonic=time.monotonic),
+        )
         return fake
 
     def test_restart(self, client, monkeypatch):

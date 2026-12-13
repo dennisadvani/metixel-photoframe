@@ -348,12 +348,14 @@ class _ChunkThenHttpError(FakeResponse):
         self._status = status
 
     def iter_content(self, chunk_size: int = 1):
-        from types import SimpleNamespace
-
         import requests
 
         yield b"partial"
-        raise requests.exceptions.HTTPError(response=SimpleNamespace(status_code=self._status))
+        # A real Response, not a stand-in: HTTPError is typed against
+        # requests.Response, and the code under test reads response.status_code.
+        response = requests.Response()
+        response.status_code = self._status
+        raise requests.exceptions.HTTPError(response=response)
 
 
 class TestDownloadTempCleanup:
