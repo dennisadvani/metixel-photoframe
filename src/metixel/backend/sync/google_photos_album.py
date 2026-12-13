@@ -341,9 +341,9 @@ GetText = Callable[[str], tuple[str, int, str]]
 PostForm = Callable[[str, dict[str, str]], tuple[int, str]]
 
 
-def _default_get_text(url: str, *, verify: str | None = None) -> tuple[str, int, str]:
+def _default_get_text(url: str, *, verify: str | bool | None = None) -> tuple[str, int, str]:
     kwargs: dict[str, Any] = {}
-    if verify:
+    if verify is not None:
         kwargs["verify"] = verify
     resp = requests.get(
         url,
@@ -356,10 +356,10 @@ def _default_get_text(url: str, *, verify: str | None = None) -> tuple[str, int,
 
 
 def _default_post_form(
-    url: str, data: dict[str, str], *, verify: str | None = None
+    url: str, data: dict[str, str], *, verify: str | bool | None = None
 ) -> tuple[int, str]:
     kwargs: dict[str, Any] = {}
-    if verify:
+    if verify is not None:
         kwargs["verify"] = verify
     resp = requests.post(
         url,
@@ -390,15 +390,17 @@ def _default_post_form(
     return resp.status_code, b"".join(chunks).decode("utf-8", errors="replace")
 
 
-def make_default_transport(verify: str | None = None) -> tuple[GetText, PostForm]:
+def make_default_transport(verify: str | bool | None = None) -> tuple[GetText, PostForm]:
     """Return ``(get_text, post_form)`` callables for :func:`fetch_album`.
 
     ``verify`` is a path to a CA bundle — a user-uploaded CA certificate
-    (System → Security → HTTPS) that lets a private-CA endpoint be trusted.
-    ``None`` keeps requests' default system-trust verification, and the plain
-    defaults are returned unchanged so existing callers/tests are untouched.
+    (System → Security → HTTPS) that lets a private-CA endpoint be trusted —
+    or ``False`` to skip verification entirely (the per-source "relax"
+    opt-in).  ``None`` keeps requests' default system-trust verification, and
+    the plain defaults are returned unchanged so existing callers/tests are
+    untouched.
     """
-    if not verify:
+    if verify is None:
         return _default_get_text, _default_post_form
     return (
         functools.partial(_default_get_text, verify=verify),  # type: ignore[return-value]

@@ -15,7 +15,7 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png">
     <link rel="manifest" href="/static/favicon/site.webmanifest">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@400&display=swap">
-    <link rel="stylesheet" href="/static/css/dashboard.css?v=52">
+    <link rel="stylesheet" href="/static/css/dashboard.css?v=53">
 </head>
 <body>
     <!-- Navigation Drawer Backdrop -->
@@ -318,7 +318,7 @@
                             <span>Prefer copying files from your computer? Open the SMB media share</span>
                         </summary>
                         <div class="media-smb-body">
-                            <p class="media-smb-intro">Connect to the <code>metixel-media</code> share and drop photos/videos in — they are picked up automatically. Sign in with your <strong>device password</strong> (System → Security → Device Password).</p>
+                            <p class="media-smb-intro">Connect to the <code>metixel-media</code> share and drop photos/videos in — they are picked up automatically. Sign in with your <strong>device password</strong> (System → Security and Passwords → Device Password).</p>
                             <div class="media-smb-cols">
                                 <div class="media-smb-os">
                                     <div class="media-smb-os-title">Windows — File Explorer</div>
@@ -525,6 +525,15 @@
                             </select>
                         </div>
                     </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Relax certificate check</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Skip TLS certificate verification for this server. <span style="color:#f0a030">Weakens security</span> — prefer uploading the server&rsquo;s CA certificate above.</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="checkbox" id="cfg-immich-ssl-relaxed" class="checkbox-premium">
+                        </div>
+                    </div>
                     <div class="flex items-center gap-3 mt-2">
                         <button id="btn-test-immich" class="btn--secondary btn--sm">Test Connection</button>
                         <span id="immich-test-result" class="text-[0.82rem] text-text-muted"></span>
@@ -691,6 +700,15 @@
                             <select id="cfg-gphotos-ca-cert" class="select-premium input-premium w-56">
                                 <option value="">System default</option>
                             </select>
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Relax certificate check</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Skip TLS certificate verification for Google endpoints. <span style="color:#f0a030">Weakens security</span> — normally left off; prefer the CA certificate option above.</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="checkbox" id="cfg-gphotos-ssl-relaxed" class="checkbox-premium">
                         </div>
                     </div>
                     <div class="flex items-center gap-3 mt-4 justify-end">
@@ -1429,9 +1447,41 @@
                         </div>
                     </div>
 
-                    <!-- ── Automatic Updates ───────────────────────────── -->
+                    <!-- ── Advanced ────────────────────────────────────── -->
                     <div class="mt-5 border-t border-border/60"></div>
-                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Automatic Updates</div>
+                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Advanced</div>
+
+                    <div id="update-release-section">
+                        <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-2">Install a Specific Release</div>
+                        <div class="flex gap-2 items-center flex-wrap">
+                            <select id="cfg-update-release" class="select-premium input-premium flex-1 min-w-[160px]">
+                                <option value="">— Select a release —</option>
+                            </select>
+                            <button id="btn-install-release" class="btn--sm btn--primary">Install</button>
+                        </div>
+                        <p class="text-text-muted text-[0.72rem] leading-snug mt-2">Choose any release (v1.2.3 or newer) to install. If it's already present locally, you'll be asked to delete it first.</p>
+                    </div>
+
+                    <div id="update-rollback-section" class="mt-4">
+                        <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-2">Roll Back to a Previous Version</div>
+                        <div class="flex gap-2 items-center flex-wrap">
+                            <select id="cfg-update-rollback" class="select-premium input-premium flex-1 min-w-[160px]">
+                                <option value="">— Select an installed version —</option>
+                            </select>
+                            <button id="btn-rollback" class="btn--sm btn--secondary">Roll Back</button>
+                        </div>
+                        <p class="text-text-muted text-[0.72rem] leading-snug mt-2">Switches the live symlink to a previously installed release and restarts services.</p>
+                    </div>
+                </div>
+
+ <div id="card-scheduled-updates" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
+                    <div class="flex items-center gap-2.5">
+                        <span class="w-1 h-[1.1em] bg-primary rounded-sm" aria-hidden="true"></span>
+                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">Scheduled Updates</h2>
+                        <span class="text-[0.65rem] uppercase tracking-[0.14em] text-text-muted ml-auto">System</span>
+                    </div>
+                    <div class="mt-5 border-t border-border/60"></div>
+                    <p class="text-text-muted text-[0.76rem] leading-relaxed mb-4">Let Metixel check for and install updates on its own. Manual updates are always available from the Updates card above.</p>
 
                     <div class="setting-row">
                         <div class="setting-label">
@@ -1482,32 +1532,6 @@
                             <input type="checkbox" id="cfg-update-auto-check" class="checkbox-premium">
                         </div>
                     </div>
-
-                    <!-- ── Advanced ────────────────────────────────────── -->
-                    <div class="mt-5 border-t border-border/60"></div>
-                    <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-3">Advanced</div>
-
-                    <div id="update-release-section">
-                        <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-2">Install a Specific Release</div>
-                        <div class="flex gap-2 items-center flex-wrap">
-                            <select id="cfg-update-release" class="select-premium input-premium flex-1 min-w-[160px]">
-                                <option value="">— Select a release —</option>
-                            </select>
-                            <button id="btn-install-release" class="btn--sm btn--primary">Install</button>
-                        </div>
-                        <p class="text-text-muted text-[0.72rem] leading-snug mt-2">Choose any release (v1.2.3 or newer) to install. If it's already present locally, you'll be asked to delete it first.</p>
-                    </div>
-
-                    <div id="update-rollback-section" class="mt-4">
-                        <div class="text-[0.7rem] uppercase tracking-[0.14em] text-text-muted mb-2">Roll Back to a Previous Version</div>
-                        <div class="flex gap-2 items-center flex-wrap">
-                            <select id="cfg-update-rollback" class="select-premium input-premium flex-1 min-w-[160px]">
-                                <option value="">— Select an installed version —</option>
-                            </select>
-                            <button id="btn-rollback" class="btn--sm btn--secondary">Roll Back</button>
-                        </div>
-                        <p class="text-text-muted text-[0.72rem] leading-snug mt-2">Switches the live symlink to a previously installed release and restarts services.</p>
-                    </div>
                 </div>
 
  <div id="card-keyboard" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
@@ -1536,7 +1560,7 @@
  <div id="card-security" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
                     <div class="flex items-center gap-2.5">
                         <span class="w-1 h-[1.1em] bg-primary rounded-sm" aria-hidden="true"></span>
-                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">Security</h2>
+                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">Security and Passwords</h2>
                         <span class="text-[0.65rem] uppercase tracking-[0.14em] text-text-muted ml-auto">Access</span>
                     </div>
 
@@ -1644,7 +1668,9 @@
                             <span class="text-[0.72rem] text-text-muted leading-snug">PEM-encoded (<code>.crt</code> / <code>.pem</code>). The pair is validated server-side &mdash; certificate and key must match.</span>
                         </div>
                         <div class="setting-control">
-                            <input type="file" id="file-https-cert" class="input-premium w-56" accept=".crt,.cer,.pem">
+                            <input type="text" id="file-https-cert-name" class="input-premium w-56" placeholder="No file chosen" readonly>
+                            <button type="button" class="btn--sm btn--secondary btn-file-pick" data-target="file-https-cert" aria-label="Choose certificate file"><span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle">attach_file</span></button>
+                            <input type="file" id="file-https-cert" style="display:none" accept=".crt,.cer,.pem">
                         </div>
                     </div>
                     <div class="setting-row">
@@ -1653,7 +1679,9 @@
                             <span class="text-[0.72rem] text-text-muted leading-snug">Unencrypted PEM key (<code>.key</code>). Encrypted keys are rejected.</span>
                         </div>
                         <div class="setting-control">
-                            <input type="file" id="file-https-key" class="input-premium w-56" accept=".key,.pem">
+                            <input type="text" id="file-https-key-name" class="input-premium w-56" placeholder="No file chosen" readonly>
+                            <button type="button" class="btn--sm btn--secondary btn-file-pick" data-target="file-https-key" aria-label="Choose private key file"><span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle">attach_file</span></button>
+                            <input type="file" id="file-https-key" style="display:none" accept=".key,.pem">
                         </div>
                     </div>
                     <div class="flex items-center gap-2 flex-wrap justify-end">
@@ -1681,7 +1709,9 @@
                             <span class="text-[0.72rem] text-text-muted leading-snug">The file name (without extension) becomes its name in the source dropdowns.</span>
                         </div>
                         <div class="setting-control">
-                            <input type="file" id="file-https-ca" class="input-premium w-56" accept=".pem,.crt,.cer">
+                            <input type="text" id="file-https-ca-name" class="input-premium w-56" placeholder="No file chosen" readonly>
+                            <button type="button" class="btn--sm btn--secondary btn-file-pick" data-target="file-https-ca" aria-label="Choose CA certificate file"><span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle">attach_file</span></button>
+                            <input type="file" id="file-https-ca" style="display:none" accept=".pem,.crt,.cer">
                         </div>
                     </div>
                     <div class="flex justify-end">
@@ -1870,6 +1900,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=90"></script>
+    <script type="module" src="/static/js/main.js?v=93"></script>
 </body>
 </html>

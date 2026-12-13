@@ -253,3 +253,22 @@ class TestTestConnection:
     def test_non_string_fields_400(self, client) -> None:
         resp = client.post("/api/immich/test-connection", json={"server_url": 1, "api_key": "k"})
         assert resp.status_code == 400
+
+    def test_default_does_not_pass_verify(self, client, monkeypatch) -> None:
+        """No ssl_relaxed/ssl_ca_cert in the body → requests' default
+        (system trust): the verify kwarg must not appear at all."""
+        resp_obj = mock.Mock(status_code=200)
+        resp_obj.json.return_value = []
+        fake = self._patch_get(monkeypatch, return_value=resp_obj)
+        client.post("/api/immich/test-connection", json={"server_url": "http://i", "api_key": "k"})
+        assert "verify" not in fake.call_args.kwargs
+
+    def test_relaxed_forwards_verify_false(self, client, monkeypatch) -> None:
+        resp_obj = mock.Mock(status_code=200)
+        resp_obj.json.return_value = []
+        fake = self._patch_get(monkeypatch, return_value=resp_obj)
+        client.post(
+            "/api/immich/test-connection",
+            json={"server_url": "http://i", "api_key": "k", "ssl_relaxed": True},
+        )
+        assert fake.call_args.kwargs.get("verify") is False

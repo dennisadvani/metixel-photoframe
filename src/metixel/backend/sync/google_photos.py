@@ -401,6 +401,9 @@ class GooglePhotosSyncer:
         # for endpoints with a self-signed / private-CA certificate.
         # None = system trust.
         self._ssl_verify: str | None = resolve_ca_path(cfg.get("ssl_ca_cert"))
+        # Opt-in: skip TLS verification entirely (verify=False).  Default
+        # False — Google endpoints always verify unless the user relaxes it.
+        self._ssl_relaxed: bool = bool(cfg.get("ssl_relaxed", False))
 
     # -- Sync logic -----------------------------------------------------------
 
@@ -505,7 +508,11 @@ class GooglePhotosSyncer:
             )
 
         try:
-            get_text, post_form = album.make_default_transport(self._ssl_verify)
+            # Relaxed verification (verify=False) takes precedence over a CA
+            # selection — same rule as _verify_kwargs().
+            get_text, post_form = album.make_default_transport(
+                False if self._ssl_relaxed else self._ssl_verify
+            )
             listing = album.fetch_album(
                 url,
                 get_text=get_text,
@@ -843,10 +850,13 @@ class GooglePhotosSyncer:
     def _verify_kwargs(self) -> dict[str, Any]:
         """TLS verification kwargs for media downloads.
 
-        Empty when no CA certificate is selected (system trust — and so the
-        port fakes in tests are never called with an unexpected kwarg);
-        ``{"verify": <path>}`` when the user selected an uploaded CA cert.
+        ``{"verify": False}`` when the user opted into relaxed verification
+        (takes precedence over any CA selection); ``{"verify": <path>}`` when
+        a CA certificate is selected; empty otherwise (system trust — and so
+        the port fakes in tests are never called with an unexpected kwarg).
         """
+        if getattr(self, "_ssl_relaxed", False):
+            return {"verify": False}
         if getattr(self, "_ssl_verify", None):
             return {"verify": self._ssl_verify}
         return {}
@@ -1050,6 +1060,7 @@ def probe_shared_album(
     get_text: Any = None,
     post_form: Any = None,
     ssl_ca_cert: str | None = None,
+    ssl_relaxed: bool = False,
 ) -> dict[str, Any]:
     """Check that a shared-album URL can be read, without syncing it.
 
@@ -1058,8 +1069,10 @@ def probe_shared_album(
     upstream failure never looks like the dashboard's own backend failing.
 
     ``ssl_ca_cert`` optionally names an uploaded CA certificate to verify the
-    endpoint with (self-signed / private-CA setups); it is ignored when the
-    caller already supplied explicit ``get_text``/``post_form`` callables.
+    endpoint with (self-signed / private-CA setups); ``ssl_relaxed`` skips
+    verification entirely (the per-source "relax" opt-in, which takes
+    precedence).  Both are ignored when the caller already supplied explicit
+    ``get_text``/``post_form`` callables.
     """
     url = (url or "").strip()
     if not url:
@@ -1073,14 +1086,19 @@ def probe_shared_album(
             ),
         }
 
-    if get_text is None and post_form is None and ssl_ca_cert:
-        ca_path = resolve_ca_path(ssl_ca_cert)
-        if ca_path is None:
-            return {
-                "ok": False,
-                "error": f"CA certificate '{ssl_ca_cert}' is no longer available — re-select it",
-            }
-        get_text, post_form = album.make_default_transport(ca_path)
+    if get_text is None and post_form is None and (ssl_relaxed or ssl_ca_cert):
+        if ssl_relaxed:
+            get_text, post_form = album.make_default_transport(False)
+        else:
+            ca_path = resolve_ca_path(ssl_ca_cert)
+            if ca_path is None:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"CA certificate '{ssl_ca_cert}' is no longer available — re-select it"
+                    ),
+                }
+            get_text, post_form = album.make_default_transport(ca_path)
 
     try:
         listing = album.fetch_album(url, max_pages=1, get_text=get_text, post_form=post_form)

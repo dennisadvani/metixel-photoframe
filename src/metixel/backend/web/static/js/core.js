@@ -418,6 +418,73 @@ export function closeDrawer() {
 // never needs to import page modules (avoids circular imports).
 var _pageLoaders = {};
 
+// The page currently shown (updated by navigateTo).
+var _currentPage = "dashboard";
+
+// -- Card Sub-Navigation ----------------------------------------------------
+
+// Auto-build a sub-list of card jump links under each sidebar nav item, for
+// pages with two or more cards.  Labels come from each card's <h2>, so the
+// sub-nav stays in sync with the template automatically.  Sub-list links use
+// the existing `#page/card` deep-link shape (scroll + flash via navigateTo).
+function buildSubLists() {
+    document.querySelectorAll('.nav-drawer nav a[data-page]').forEach(function (link) {
+        var page = link.dataset.page;
+        var section = document.getElementById("page-" + page);
+        if (!section) return;
+        var cards = section.querySelectorAll("div[id^='card-']");
+        if (cards.length < 2) return;
+        var sublist = document.createElement("div");
+        sublist.className = "nav-sublist";
+        sublist.dataset.for = page;
+        var ul = document.createElement("ul");
+        cards.forEach(function (card) {
+            var heading = card.querySelector("h2");
+            var label = heading ? heading.textContent.trim() : card.id;
+            var cardToken = card.id.replace(/^card-/, "");
+            var li = document.createElement("li");
+            var a = document.createElement("a");
+            a.href = "#" + page + "/" + cardToken;
+            a.dataset.card = cardToken;
+            a.textContent = label;
+            li.appendChild(a);
+            ul.appendChild(li);
+        });
+        sublist.appendChild(ul);
+        link.insertAdjacentElement("afterend", sublist);
+        link.setAttribute("aria-expanded", "false");
+    });
+}
+buildSubLists();
+
+/** The page name currently shown by the SPA. */
+export function getCurrentPage() {
+    return _currentPage;
+}
+
+/** Whether the given page has a card sub-list in the sidebar. */
+export function hasSubList(page) {
+    return !!document.querySelector('.nav-sublist[data-for="' + page + '"]');
+}
+
+/** Whether the given page's card sub-list is currently expanded. */
+export function isSubListOpen(page) {
+    var el = document.querySelector('.nav-sublist[data-for="' + page + '"]');
+    return !!el && el.classList.contains("open");
+}
+
+/**
+ * Expand or collapse a page's card sub-list (and keep the nav link's
+ * `aria-expanded` in sync).  No-op for pages without a sub-list.
+ */
+export function setSubListOpen(page, open) {
+    var el = document.querySelector('.nav-sublist[data-for="' + page + '"]');
+    if (!el) return;
+    el.classList.toggle("open", open);
+    var link = document.querySelector('.nav-drawer nav a[data-page="' + page + '"]');
+    if (link) link.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
 /**
  * Register a page loader with the SPA router.
  * @param {string} page - Page name (matches the `data-page` / `#hash`).
@@ -513,6 +580,20 @@ export function navigateTo(page, cardId) {
     document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
     const target = document.getElementById(`page-${page}`);
     if (target) target.classList.add("active");
+    _currentPage = page;
+
+    // Expand the active page's card sub-list, collapse the others.
+    document.querySelectorAll(".nav-sublist").forEach((el) => {
+        setSubListOpen(el.dataset.for, el.dataset.for === page);
+    });
+
+    // Highlight the deep-linked card in the sub-list (if any).
+    document.querySelectorAll(".nav-sublist a.active").forEach((a) => a.classList.remove("active"));
+    if (cardId) {
+        var token = String(cardId).replace(/^card-/, "");
+        var subLink = document.querySelector('.nav-sublist[data-for="' + page + '"] a[data-card="' + token + '"]');
+        if (subLink) subLink.classList.add("active");
+    }
 
     // Load page data via the registry
     const loader = _pageLoaders[page];

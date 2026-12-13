@@ -207,6 +207,60 @@ class TestTestConnection:
 
         assert seen == ["my-ca"]
 
+    def test_explicit_relaxed_is_forwarded(self, client, monkeypatch) -> None:
+        import metixel.backend.sync.google_photos as gp
+
+        seen: list = []
+
+        def _probe(url, **kwargs):
+            seen.append(kwargs.get("ssl_relaxed"))
+            return {"ok": True, "message": "ok", "count": 0}
+
+        monkeypatch.setattr(gp, "probe_shared_album", _probe)
+        client.post(
+            "/api/google-photos/test-connection",
+            json={"shared_album_url": "https://photos.app.goo.gl/abc", "ssl_relaxed": True},
+        )
+
+        assert seen == [True]
+
+    def test_omitted_relaxed_falls_back_to_the_saved_setting(
+        self, client, mock_state, monkeypatch
+    ) -> None:
+        import metixel.backend.sync.google_photos as gp
+
+        mock_state.update_config("sync", {"google_photos": {"ssl_relaxed": True}})
+        seen: list = []
+
+        def _probe(url, **kwargs):
+            seen.append(kwargs.get("ssl_relaxed"))
+            return {"ok": True, "message": "ok", "count": 0}
+
+        monkeypatch.setattr(gp, "probe_shared_album", _probe)
+        client.post(
+            "/api/google-photos/test-connection",
+            json={"shared_album_url": "https://photos.app.goo.gl/abc"},
+        )
+
+        assert seen == [True]
+
+    def test_omitted_relaxed_defaults_to_strict(self, client, monkeypatch) -> None:
+        import metixel.backend.sync.google_photos as gp
+
+        seen: list = []
+
+        def _probe(url, **kwargs):
+            seen.append(kwargs.get("ssl_relaxed"))
+            return {"ok": True, "message": "ok", "count": 0}
+
+        monkeypatch.setattr(gp, "probe_shared_album", _probe)
+        client.post(
+            "/api/google-photos/test-connection",
+            json={"shared_album_url": "https://photos.app.goo.gl/abc"},
+        )
+
+        assert seen == [False]
+
     def test_upstream_failure_is_reported_in_the_body(self, client, monkeypatch) -> None:
         """A Google-side failure must not surface as our own HTTP error."""
         import metixel.backend.sync.google_photos as gp

@@ -353,6 +353,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
         var data = await apiPost("/google-photos/test-connection", {
             shared_album_url: url,
             ssl_ca_cert: document.getElementById("cfg-gphotos-ca-cert")?.value || "",
+            ssl_relaxed: document.getElementById("cfg-gphotos-ssl-relaxed")?.checked || false,
         });
         restore();
         if (!data || !data.ok) {
@@ -459,6 +460,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
         setChecked("cfg-gphotos-strict", cfg.strict_sync !== false);
         // CA certificate dropdown (uploaded under System → Security → HTTPS).
         loadCaOptions("cfg-gphotos-ca-cert", cfg.ssl_ca_cert || "");
+        setChecked("cfg-gphotos-ssl-relaxed", cfg.ssl_relaxed === true);
         _toggleInterval(cfg.enabled || false);
         _savedAlbums = Array.isArray(cfg.albums)
             ? cfg.albums.filter(function (a) { return a && a.url; })
@@ -498,6 +500,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
                         Math.round(parseFloat(document.getElementById("cfg-gphotos-interval").value) * 3600) || 21600,
                     albums: _savedAlbums,
                     ssl_ca_cert: document.getElementById("cfg-gphotos-ca-cert")?.value || "",
+                    ssl_relaxed: document.getElementById("cfg-gphotos-ssl-relaxed")?.checked || false,
                 },
             });
             restore();

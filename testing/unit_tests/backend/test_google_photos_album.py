@@ -473,3 +473,37 @@ class TestFetchAlbumErrors:
 
         assert len(attempts) == 3
         assert len(listing["items"]) == 1
+
+
+class TestMakeDefaultTransport:
+    """The transport factory binds the ``verify`` kwarg: None = requests'
+    system-trust default, a string = CA bundle path, False = skip verification
+    (the per-source "relax" opt-in)."""
+
+    def test_omitted_verify_returns_plain_defaults(self) -> None:
+        get_text, post_form = album.make_default_transport()
+        assert get_text is album._default_get_text
+        assert post_form is album._default_post_form
+
+    def test_none_verify_returns_plain_defaults(self) -> None:
+        get_text, post_form = album.make_default_transport(None)
+        assert get_text is album._default_get_text
+        assert post_form is album._default_post_form
+
+    def test_ca_path_is_bound_to_both_callables(self) -> None:
+        import functools
+
+        get_text, post_form = album.make_default_transport("/ca/my-ca.pem")
+        assert isinstance(get_text, functools.partial)
+        assert isinstance(post_form, functools.partial)
+        assert get_text.keywords["verify"] == "/ca/my-ca.pem"
+        assert post_form.keywords["verify"] == "/ca/my-ca.pem"
+
+    def test_relaxed_binds_verify_false(self) -> None:
+        import functools
+
+        get_text, post_form = album.make_default_transport(False)
+        assert isinstance(get_text, functools.partial)
+        assert isinstance(post_form, functools.partial)
+        assert get_text.keywords["verify"] is False
+        assert post_form.keywords["verify"] is False

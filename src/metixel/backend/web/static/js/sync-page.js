@@ -207,6 +207,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
         setChecked("cfg-immich-strict", imm.strict_sync === true);
         // CA certificate dropdown (uploaded under System → Security → HTTPS).
         loadCaOptions("cfg-immich-ca-cert", imm.ssl_ca_cert || "");
+        setChecked("cfg-immich-ssl-relaxed", imm.ssl_relaxed === true);
         _toggleImmichInterval(imm.enabled || false);
         // ── Local watch folders (Sources page) ──────────────────────────────
         // The Local Folders card (watch paths) lives on this page.  Render the
@@ -281,6 +282,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
                     server_url: document.getElementById("cfg-immich-url").value,
                     api_key: document.getElementById("cfg-immich-key").value,
                     ssl_ca_cert: document.getElementById("cfg-immich-ca-cert")?.value || "",
+                    ssl_relaxed: document.getElementById("cfg-immich-ssl-relaxed")?.checked || false,
                 });
                 // The route always answers 200 once the body is valid: an
                 // upstream failure (bad key, unreachable host, timeout) comes
@@ -364,6 +366,7 @@ import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
                         strict_sync: document.getElementById("cfg-immich-strict").checked,
                         poll_interval_seconds: Math.round(parseFloat(document.getElementById("cfg-immich-interval").value) * 3600) || 3600,
                         ssl_ca_cert: document.getElementById("cfg-immich-ca-cert")?.value || "",
+                        ssl_relaxed: document.getElementById("cfg-immich-ssl-relaxed")?.checked || false,
                     },
                 });
                 if (result) {

@@ -321,6 +321,29 @@ import {
         }
     }
 
+    // -- File pickers -------------------------------------------------------
+    //
+    // Native file inputs render an OS-styled "Choose File …" button that
+    // clashes with the dashboard's design language.  Each picker is instead a
+    // readonly text field (showing the chosen file name) plus a small button
+    // that opens the hidden native input — the same field+button shape as the
+    // Cache Dir row in the System card.  Pairs: [hidden file input, text field].
+
+    var FILE_PICK_PAIRS = [
+        ["file-https-cert", "file-https-cert-name"],
+        ["file-https-key", "file-https-key-name"],
+        ["file-https-ca", "file-https-ca-name"],
+    ];
+
+    /** Re-sync every file-name display from its hidden file input. */
+    function _syncFileLabels() {
+        FILE_PICK_PAIRS.forEach(function (pair) {
+            var input = document.getElementById(pair[0]);
+            var label = document.getElementById(pair[1]);
+            if (input && label) label.value = input.files.length ? input.files[0].name : "";
+        });
+    }
+
     async function _uploadCertFiles() {
         var certInput = document.getElementById("file-https-cert");
         var keyInput = document.getElementById("file-https-key");
@@ -337,6 +360,7 @@ import {
         restore();
         certInput.value = "";
         keyInput.value = "";
+        _syncFileLabels();
     }
 
     async function _uploadCertPem() {
@@ -365,6 +389,7 @@ import {
         await _postCa(form, true);
         restore();
         input.value = "";
+        _syncFileLabels();
     }
 
     async function _uploadCaPem() {
@@ -477,6 +502,16 @@ import {
         document.getElementById("btn-https-upload-pem")?.addEventListener("click", _uploadCertPem);
         document.getElementById("btn-https-ca-upload")?.addEventListener("click", _uploadCaFile);
         document.getElementById("btn-https-ca-upload-pem")?.addEventListener("click", _uploadCaPem);
+
+        // File pickers: the button opens the hidden native input; the text
+        // field mirrors the chosen file name.
+        FILE_PICK_PAIRS.forEach(function (pair) {
+            var input = document.getElementById(pair[0]);
+            if (!input) return;
+            document.querySelector('.btn-file-pick[data-target="' + pair[0] + '"]')
+                ?.addEventListener("click", function () { input.click(); });
+            input.addEventListener("change", _syncFileLabels);
+        });
 
         document.getElementById("https-ca-list")?.addEventListener("click", async function (e) {
             var btn = e.target.closest(".https-ca-delete");

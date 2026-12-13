@@ -218,11 +218,14 @@ def test_connection():
     """Test the Immich server connection and API key.
 
     Body (JSON):
-        ``{"server_url": "...", "api_key": "...", "ssl_ca_cert": "..."}``
+        ``{"server_url": "...", "api_key": "...", "ssl_ca_cert": "...",
+        "ssl_relaxed": false}``
 
     ``ssl_ca_cert`` is optional — the name of an uploaded CA certificate
     (System → Security → HTTPS) to verify the server's TLS cert with, for
-    self-signed / private-CA Immich instances.
+    self-signed / private-CA Immich instances.  ``ssl_relaxed`` skips TLS
+    verification entirely (the per-source "relax" opt-in) and takes
+    precedence over ``ssl_ca_cert``.
 
     The HTTP status is always 200 once the request body is valid — this is a
     diagnostic probe of an *upstream* server, so its failures are reported in
@@ -247,9 +250,13 @@ def test_connection():
 
     headers = {"Accept": "application/json", "x-api-key": api_key}
 
-    # Optional CA certificate for self-signed / private-CA servers.
+    # Optional CA certificate for self-signed / private-CA servers.  The
+    # relaxed toggle (skip verification) takes precedence when set.
     verify_kwargs: dict = {}
-    if isinstance(ssl_ca_cert, str) and ssl_ca_cert:
+    ssl_relaxed = bool(data.get("ssl_relaxed", False))
+    if ssl_relaxed:
+        verify_kwargs["verify"] = False
+    elif isinstance(ssl_ca_cert, str) and ssl_ca_cert:
         ca_path = resolve_ca_path(ssl_ca_cert)
         if ca_path is None:
             return jsonify_error(

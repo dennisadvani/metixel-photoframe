@@ -288,6 +288,9 @@ class ImmichSyncer:
         # system trust.  Resolved per reload so a changed selection applies
         # to the next request without a restart.
         self._ssl_verify: str | None = resolve_ca_path(immich_cfg.get("ssl_ca_cert"))
+        # Opt-in: skip TLS verification entirely (verify=False) for servers
+        # whose certificate cannot be trusted any other way.  Default False.
+        self._ssl_relaxed: bool = bool(immich_cfg.get("ssl_relaxed", False))
 
         sync_dir = immich_cfg.get("sync_dir", "media/sync/immich/")
         self._sync_dir = resolve_install_path(Path(sync_dir))
@@ -675,10 +678,14 @@ class ImmichSyncer:
     def _verify_kwargs(self) -> dict[str, Any]:
         """TLS verification kwargs for every request to this server.
 
-        Empty when no CA certificate is selected (system trust — and, crucially,
-        so the port fakes in tests are never called with an unexpected kwarg);
-        ``{"verify": <path>}`` when the user selected an uploaded CA cert.
+        ``{"verify": False}`` when the user opted into relaxed verification
+        (takes precedence over any CA selection); ``{"verify": <path>}`` when
+        a CA certificate is selected; empty otherwise (system trust — and,
+        crucially, so the port fakes in tests are never called with an
+        unexpected kwarg).
         """
+        if self._ssl_relaxed:
+            return {"verify": False}
         if self._ssl_verify:
             return {"verify": self._ssl_verify}
         return {}

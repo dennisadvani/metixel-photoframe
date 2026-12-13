@@ -1225,3 +1225,39 @@ class TestDaemonWiring:
         syncer = getattr(daemon, "google_photos_syncer", None)
         assert isinstance(syncer, GooglePhotosSyncer)
         assert gp_threads[0].target == syncer.run
+
+
+# ---------------------------------------------------------------------------
+# TLS verification kwargs (ssl_ca_cert / ssl_relaxed)
+# ---------------------------------------------------------------------------
+
+
+class TestGooglePhotosSslVerification:
+    """Strict system trust by default; an uploaded CA or the opt-in
+    ``ssl_relaxed`` toggle change the ``verify`` kwarg."""
+
+    def _kwargs(self, tmp_path: Path, cfg: dict) -> dict:
+        syncer = _make_syncer(tmp_path, FakeHttpGateway(), cfg)
+        kwargs: dict[str, Any] = syncer._verify_kwargs()
+        return kwargs
+
+    def test_default_verifies_against_system_trust(self, tmp_path: Path) -> None:
+        # No kwargs at all → requests' default (system trust, verification on).
+        assert self._kwargs(tmp_path, {}) == {}
+
+    def test_selected_ca_is_passed_as_verify_path(self, tmp_path: Path, monkeypatch) -> None:
+        import metixel.backend.sync.google_photos as gp_mod
+
+        monkeypatch.setattr(gp_mod, "resolve_ca_path", lambda name: f"/ca/{name}.pem")
+        kwargs = self._kwargs(tmp_path, {"ssl_ca_cert": "my-ca"})
+        assert kwargs == {"verify": "/ca/my-ca.pem"}
+
+    def test_relaxed_disables_verification(self, tmp_path: Path) -> None:
+        assert self._kwargs(tmp_path, {"ssl_relaxed": True}) == {"verify": False}
+
+    def test_relaxed_takes_precedence_over_ca(self, tmp_path: Path, monkeypatch) -> None:
+        import metixel.backend.sync.google_photos as gp_mod
+
+        monkeypatch.setattr(gp_mod, "resolve_ca_path", lambda name: f"/ca/{name}.pem")
+        kwargs = self._kwargs(tmp_path, {"ssl_relaxed": True, "ssl_ca_cert": "my-ca"})
+        assert kwargs == {"verify": False}

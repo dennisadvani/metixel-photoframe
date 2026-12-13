@@ -102,6 +102,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # lets a self-signed Immich instance be trusted.  Empty = system
             # default verification.
             "ssl_ca_cert": "",
+            # Opt-in escape hatch: skip TLS certificate verification entirely
+            # (verify=False).  Default False — an invalid/self-signed cert
+            # fails the connection.  Only for users who cannot install a
+            # proper CA cert; uploading one (ssl_ca_cert) is safer.
+            "ssl_relaxed": False,
         },
         "google_photos": {
             "enabled": False,
@@ -121,6 +126,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # See ``sync.immich.ssl_ca_cert`` — same semantics, applied to
             # Google Photos share-page reads and media downloads.
             "ssl_ca_cert": "",
+            # See ``sync.immich.ssl_relaxed`` — same opt-in skip-verification
+            # escape hatch for Google Photos endpoints.
+            "ssl_relaxed": False,
         },
         "local": {
             "enabled": True,

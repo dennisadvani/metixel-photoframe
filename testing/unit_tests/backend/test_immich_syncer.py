@@ -449,3 +449,34 @@ class TestRunDirFiles:
         assert syncer.get_last_result() is not None
         syncer._clear_progress()
         assert not (run_dir / "immich_sync_progress.json").exists()
+
+
+class TestImmichSslVerification:
+    """The TLS verify kwargs: strict system trust by default, an uploaded CA
+    when selected, and the opt-in ``ssl_relaxed`` toggle skipping it."""
+
+    def _kwargs(self, tmp_path: Path, immich: dict) -> dict:
+        syncer = TestImmichSyncer._make_syncer(tmp_path, FakeHttpGateway(), immich)
+        kwargs: dict[str, Any] = syncer._verify_kwargs()
+        return kwargs
+
+    def test_default_verifies_against_system_trust(self, tmp_path: Path) -> None:
+        # No kwargs at all → requests' default (system trust, verification on).
+        assert self._kwargs(tmp_path, {}) == {}
+
+    def test_selected_ca_is_passed_as_verify_path(self, tmp_path: Path, monkeypatch) -> None:
+        import metixel.backend.sync.immich as immich_mod
+
+        monkeypatch.setattr(immich_mod, "resolve_ca_path", lambda name: f"/ca/{name}.pem")
+        kwargs = self._kwargs(tmp_path, {"ssl_ca_cert": "my-ca"})
+        assert kwargs == {"verify": "/ca/my-ca.pem"}
+
+    def test_relaxed_disables_verification(self, tmp_path: Path) -> None:
+        assert self._kwargs(tmp_path, {"ssl_relaxed": True}) == {"verify": False}
+
+    def test_relaxed_takes_precedence_over_ca(self, tmp_path: Path, monkeypatch) -> None:
+        import metixel.backend.sync.immich as immich_mod
+
+        monkeypatch.setattr(immich_mod, "resolve_ca_path", lambda name: f"/ca/{name}.pem")
+        kwargs = self._kwargs(tmp_path, {"ssl_relaxed": True, "ssl_ca_cert": "my-ca"})
+        assert kwargs == {"verify": False}
