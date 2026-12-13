@@ -218,3 +218,105 @@ class TestPreloadReportsAGoneFileQuietly:
 
         assert any(r.levelno >= logging.ERROR for r in caplog.records)
         assert engine._preload_array is None
+
+
+class TestAnAdvanceNeverLandsOnADeletedSlide:
+    """`_advance()` picks the slide itself, so the choice is where the fix belongs.
+
+    Skipping only after the advance leaves a black frame at the boundary — the slideshow
+    draws the undrawable slide for one frame, then notices.  Advancing straight past it
+    means the boundary is never visible.
+    """
+
+    def test_the_deleted_slide_is_walked_past(
+        self, engine: PresentationEngine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        a = _image("a", tmp_path / "a.jpg")
+        gone = _image("gone", tmp_path / "gone.jpg")
+        c = _image("c", tmp_path / "c.jpg")
+        engine.set_queue([a, gone, c])
+        _join_preload(engine)
+
+        gone.original_path.unlink()
+
+        with caplog.at_level(logging.DEBUG, logger=SCHED):
+            engine.next_item()
+
+        assert engine._queue[engine._current_idx].id == "c"
+        assert any("no longer on disk" in r.getMessage() for r in caplog.records)
+
+    def test_a_playlist_that_is_entirely_stale_does_not_spin(
+        self, engine: PresentationEngine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Every file gone is a real state — the backend has not rebuilt the playlist yet."""
+        a = _image("a", tmp_path / "a.jpg")
+        b = _image("b", tmp_path / "b.jpg")
+        engine.set_queue([a, b])
+        _join_preload(engine)
+        a.original_path.unlink()
+        b.original_path.unlink()
+
+        with caplog.at_level(logging.DEBUG, logger=SCHED):
+            for _ in range(20):
+                engine.render()
+
+        assert 0 <= engine._current_idx < len(engine._queue)
+        said = [r for r in caplog.records if "no longer on disk" in r.getMessage()]
+        assert len(said) <= 2, "at most one line per missing file, not one per frame"
+        assert not [r for r in caplog.records if "blank frame" in r.getMessage()], (
+            "with nothing to show the frame holds rather than flashing black"
+        )
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+class TestImagesTooSmallForTheGpu:
+    """A 1-pixel-wide image used to black the frame for as long as it was queued.
+
+    pi3d coerces every texture's width down to a multiple of four (``new_w // 4 * 4``,
+    then resize to that width), so an image narrower than four pixels coerces to a width of
+    zero and PIL raises ``ValueError: height and width must be > 0`` inside ``pi3d.Texture``.
+    The texture never exists, the slide draws black for its whole duration, and every
+    attempt logged a traceback.  The web suite hit it with its 1x1 upload fixtures, but the
+    same file arriving over Samba would do the same to a real frame.
+    """
+
+    def test_the_preload_upsizes_before_the_upload(
+        self, engine: PresentationEngine, tmp_path: Path
+    ) -> None:
+        tiny = tmp_path / "tiny.png"
+        Image.new("RGB", (1, 1), color=(255, 0, 0)).save(tiny)
+        item = MediaItem(
+            id="tiny",
+            original_path=tiny,
+            cached_path=tiny,
+            media_type=MediaType.IMAGE,
+            width=1,
+            height=1,
+        )
+
+        engine._preload_worker(item)
+
+        arr = engine._preload_array
+        assert arr is not None, "a 1x1 image must still produce something to upload"
+        assert arr.shape[1] >= 4 and arr.shape[0] >= 4, (
+            "pi3d coerces the width down to a multiple of 4; below 4 it becomes 0"
+        )
+
+    def test_a_thin_image_keeps_its_aspect_ratio(self, tmp_path: Path) -> None:
+        from metixel.frontend.presentation.preload import _ensure_texture_size
+
+        thin = Image.new("RGB", (2, 40), color=(0, 255, 0))
+        grown = _ensure_texture_size(thin)
+
+        assert grown.width >= 4
+        assert grown.height >= 4
+        assert grown.width / grown.height == pytest.approx(2 / 40), (
+            "the layout engine measured the item's ratio; the texture must match it"
+        )
+
+    def test_ordinary_images_are_untouched(self, tmp_path: Path) -> None:
+        from metixel.frontend.presentation.preload import _ensure_texture_size
+
+        normal = Image.new("RGB", (1920, 1080))
+
+        assert _ensure_texture_size(normal) is normal

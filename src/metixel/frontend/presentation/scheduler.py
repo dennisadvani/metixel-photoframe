@@ -43,10 +43,32 @@ class SlideshowSchedulerMixin(BaseEngineState):
         """
         if not self._queue:
             return
+
+        # Never land on a slide whose file has been deleted.  Media leaves the playlist
+        # from underneath the slideshow — the Media page deletes it, the Samba share, a
+        # strict album sync — and an advance that lands on one draws a black frame at the
+        # boundary before the render loop can react.  Walk past the missing slides instead;
+        # the walk is bounded by the queue, because a playlist can be entirely stale.
+        target = (self._current_idx + 1) % len(self._queue)
+        skipped: list[MediaItem] = []
+        for _ in range(len(self._queue)):
+            candidate = self._queue[target]
+            if not self._slide_is_off_disk(candidate):
+                break
+            skipped.append(candidate)
+            target = (target + 1) % len(self._queue)
+        else:
+            # Nothing in the queue is on disk any more.  There is nothing better to land
+            # on; the backend rebuilds the playlist on its next scan.
+            target = (self._current_idx + 1) % len(self._queue)
+            skipped = []
+        for item in skipped:
+            self._note_off_disk_slide(item)
+
         logger.debug(
             "advance: %d → %d  active_slot=%d→%d",
             self._current_idx,
-            (self._current_idx + 1) % len(self._queue),
+            target,
             self._active,
             self._inactive,
         )
@@ -54,7 +76,7 @@ class SlideshowSchedulerMixin(BaseEngineState):
         self._tex[self._active] = None
         self._tex_item[self._active] = None
         self._active = self._inactive
-        self._current_idx = (self._current_idx + 1) % len(self._queue)
+        self._current_idx = target
         self._item_start_time = time.monotonic()
         self._transition_stall_logged = False  # reset for new slide
 
@@ -330,6 +352,12 @@ class SlideshowSchedulerMixin(BaseEngineState):
             self._advance()
             if self._current_idx >= 0:
                 new_item = self._queue[self._current_idx]
+                if self._slide_is_off_disk(new_item):
+                    # Do not draw it, not even once.  Advancing onto a slide whose file is
+                    # gone and *then* noticing produced a single black frame at every slide
+                    # boundary, which is exactly the flicker the skip exists to avoid.
+                    self._skip_off_disk_slide(new_item)
+                    return
                 if new_item.media_type == MediaType.VIDEO:
                     # Transition just completed — the video's first
                     # frame is now in the active slot.  Launch VLC
@@ -378,22 +406,27 @@ class SlideshowSchedulerMixin(BaseEngineState):
                 return False
         return True
 
+    def _note_off_disk_slide(self, item: MediaItem) -> None:
+        """Report a slide that is no longer on disk — once per file, not once per frame."""
+        shown = str(item.cached_path or item.original_path)
+        if shown in self._off_disk_slides:
+            return
+        self._off_disk_slides.add(shown)
+        logger.info(
+            "Slide is no longer on disk — skipping it: %s (idx=%d of %d)",
+            shown,
+            self._current_idx,
+            len(self._queue),
+        )
+
     def _skip_off_disk_slide(self, item: MediaItem) -> None:
-        """Advance past a slide that is no longer on disk, reported once per file.
+        """Advance past a slide that is no longer on disk.
 
         Skipping is the difference between a frame that carries on playing and one that
         sits black on a deleted photo until the next playlist reload — and one line per
         file instead of a traceback every frame.
         """
-        shown = str(item.cached_path or item.original_path)
-        if shown not in self._off_disk_slides:
-            self._off_disk_slides.add(shown)
-            logger.info(
-                "Slide is no longer on disk — skipping it: %s (idx=%d of %d)",
-                shown,
-                self._current_idx,
-                len(self._queue),
-            )
+        self._note_off_disk_slide(item)
         if len(self._queue) <= 1:
             # Nothing else to show.  Holding is better than advancing onto the same
             # missing slide at render rate; the backend's next scan rebuilds the playlist.

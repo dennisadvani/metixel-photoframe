@@ -22,6 +22,39 @@ from metixel.shared.models import MediaItem, MediaType
 logger = logging.getLogger(__name__)
 
 
+#: pi3d coerces every texture's width down to a multiple of four before uploading it
+#: (``new_w = new_w // 4 * 4``, then resizes the image to that width).  An image narrower
+#: than four pixels coerces to a width of **zero**, PIL raises
+#: ``ValueError: height and width must be > 0`` inside ``pi3d.Texture``, and the slide then
+#: has no texture at all: the frame draws black for the whole duration of that item and
+#: logs a traceback per attempt.
+_MIN_TEXTURE_EDGE = 4
+
+
+def _ensure_texture_size(img: Image.Image) -> Image.Image:
+    """Give the GPU a texture it is actually able to hold.
+
+    A 1-, 2- or 3-pixel-wide image is legal media — an icon, a thumbnail, a placeholder
+    someone dropped on the Samba share — and the frame has to display it rather than go
+    black while it is queued.  Integer upscaling keeps the aspect ratio the layout engine
+    already measured from the item, and a stretched tiny image looks like what it is: a
+    tiny image shown large.
+    """
+    shortest = max(min(img.width, img.height), 1)
+    if shortest >= _MIN_TEXTURE_EDGE:
+        return img
+    factor = -(-_MIN_TEXTURE_EDGE // shortest)  # ceil division
+    size = (img.width * factor, img.height * factor)
+    logger.info(
+        "Image is too small for the GPU (%dx%d) — upscaled to %dx%d for display",
+        img.width,
+        img.height,
+        size[0],
+        size[1],
+    )
+    return img.resize(size, Image.Resampling.NEAREST)
+
+
 class TexturePreloaderMixin(BaseEngineState):
     """Media pipeline helper — CPU decode thread plus GPU upload for the next texture."""
 
@@ -90,6 +123,8 @@ class TexturePreloaderMixin(BaseEngineState):
                 img = bg
             elif img.mode not in ("RGB", "L") or img.mode == "L":
                 img = img.convert("RGB")
+
+            img = _ensure_texture_size(img)
 
             if img.width > max_w or img.height > max_h:
                 orig_w, orig_h = img.width, img.height
@@ -231,6 +266,8 @@ class TexturePreloaderMixin(BaseEngineState):
                 img = bg
             elif img.mode not in ("RGB", "L") or img.mode == "L":
                 img = img.convert("RGB")
+
+            img = _ensure_texture_size(img)
 
             max_w = int(self._backend.width * 1.2)
             max_h = int(self._backend.height * 1.2)
