@@ -53,10 +53,11 @@ tracebacks into a healthy device's log has a defect that no assertion noticed.  
 blacked the screen at 30 attempts a second" were found.  Noise that must stay at zero:
 `AP died unexpectedly`, `Failed to process image|Failed to scan video|IMG failed`,
 `rendering blank frame`, and any `[ERROR]`/`Traceback` on either unit.  `[OPTQ] IMG gone`,
-`[OPTQ] VID gone`, `Slide is no longer on disk — skipping it` and `too small for the GPU`
-are expected: they are the honest replacements for what used to arrive as tracebacks.  The
-web suite gets the same journal window, because uploading and deleting real media through the
-dashboard is a path the functional suites cannot reach.
+`[OPTQ] VID gone`, `Slide is no longer on disk — skipping it`, `too small for the GPU` and
+`Deferring N file(s) … still being processed` are expected: they are the honest replacements
+for what used to arrive as tracebacks.  The web suite gets the same journal window, because
+uploading and deleting real media through the dashboard is a path the functional suites
+cannot reach.
 
 ### Implemented
 
@@ -126,6 +127,14 @@ state the next run reads:
   in it, so it must not be left behind: a strict sync now removes the folder it emptied and
   reports it as a sync error if something is still in the way, instead of suppressing the
   failed `rmdir()` and leaving the next run to wonder why the folder exists.
+* **Settle before deleting, and honour a deferral.** The prune at the end of a sync cycle
+  deletes the media that the same cycle's downloads fed to the optimiser, so a suite that
+  switches albums without waiting hands the frame a race it was never meant to win.  Call
+  `wait_for_pipeline_idle()` first: it reads the live queue (`pipeline` on
+  `/api/health/processing-status`), not just the progress bar, and requires the answer to
+  hold twice.  If the cycle then reports `deferred > 0`, that is the product working as
+  designed — the busy file was left for the next cycle — so run another cycle and add the
+  counts up rather than failing a healthy frame.
 * **Queue noise is a test signal.** On a live frame the suites delete a lot of media while
   the optimisation queue is working through it.  A queued file that has already gone is
   dropped (`[OPTQ] IMG gone`) rather than marked `failed`: the old behaviour wrote one

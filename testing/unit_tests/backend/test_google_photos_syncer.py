@@ -114,7 +114,12 @@ def online(monkeypatch):
     monkeypatch.setattr(nm, "is_connected", lambda: True)
 
 
-def _make_syncer(tmp_path: Path, http: FakeHttpGateway, cfg: dict | None = None):
+def _make_syncer(
+    tmp_path: Path,
+    http: FakeHttpGateway,
+    cfg: dict | None = None,
+    pipeline: Any = None,
+):
     from metixel.backend.state import StateManager
     from metixel.backend.sync.google_photos import GooglePhotosSyncer
     from metixel.shared.config import Config
@@ -131,7 +136,7 @@ def _make_syncer(tmp_path: Path, http: FakeHttpGateway, cfg: dict | None = None)
     config.save(config_path)
 
     state = StateManager(config_path, tmp_path / "run")
-    return GooglePhotosSyncer(state, http=http)
+    return GooglePhotosSyncer(state, http=http, pipeline=pipeline)
 
 
 def _item(key: str, *, video: bool = False) -> dict[str, Any]:
@@ -192,7 +197,39 @@ def album_stub(monkeypatch):
     return listing
 
 
-def _wire(tmp_path: Path, album_stub, items: list[dict], cfg: dict | None = None, **listing):
+class FakePipeline:
+    """``MediaPipeline`` fake: names the files a worker is inside right now.
+
+    The whole point of the port is that a prune can ask what is in flight before it
+    unlinks anything (see :mod:`metixel.backend.sync.prune`), so the fake records what the
+    syncer offers to ``forget_paths`` — a pruned file that is still queued is a bug, and
+    this is the only place that shows it.
+    """
+
+    def __init__(self, active: Any = (), *, broken: bool = False) -> None:
+        self.active = set(active)
+        self.broken = broken
+        self.forgotten: list[list[Path]] = []
+
+    def active_paths(self) -> set[Path]:
+        if self.broken:
+            raise RuntimeError("pipeline is not answering")
+        return set(self.active)
+
+    def forget_paths(self, paths: Any) -> int:
+        batch = list(paths)
+        self.forgotten.append(batch)
+        return len(batch)
+
+
+def _wire(
+    tmp_path: Path,
+    album_stub,
+    items: list[dict],
+    cfg: dict | None = None,
+    pipeline: Any = None,
+    **listing,
+) -> Any:
     """A syncer whose album holds *items*, each downloadable as a JPEG/MP4."""
     album_stub["items"] = items
     album_stub.update(listing)
@@ -206,7 +243,7 @@ def _wire(tmp_path: Path, album_stub, items: list[dict], cfg: dict | None = None
                 headers={"Content-Type": "video/mp4" if item["is_video"] else "image/jpeg"},
             ),
         )
-    return _make_syncer(tmp_path, http, cfg)
+    return _make_syncer(tmp_path, http, cfg, pipeline=pipeline)
 
 
 # ---------------------------------------------------------------------------
@@ -906,6 +943,134 @@ class TestStaleAlbumFolders:
         syncer._remove_empty_album_dir(syncer._sync_dir / "album_OLDKEY123", result)
 
         assert result.errors == []
+
+
+# ---------------------------------------------------------------------------
+# Pruning media the pipeline is still working on
+# ---------------------------------------------------------------------------
+
+
+class TestPruneCooperation:
+    """A strict prune must not yank a file out from under the optimiser.
+
+    This is what the intermittent stale-album-folder failure turned out to be.  One sync
+    cycle downloads 28 photos, hands them to the optimisation queue, and its own prune at
+    the end of the cycle unlinks them seconds later.  On the frame's network-mounted data
+    tree, unlinking a file a worker still has open does not remove it: the client renames it
+    to ``.nfs…`` *inside its own folder* and releases it when the last handle closes, so the
+    folder the prune had just emptied refused ``rmdir()`` (``[Errno 39] Directory not
+    empty``) and the leftover matched nothing either syncer recognises.
+
+    Waiting one cycle (seconds) for a busy file is cheap.  Deleting under a live reader is
+    what costs.
+    """
+
+    @staticmethod
+    def _plant_orphan(syncer) -> tuple[Path, Path, Path]:
+        orphan = syncer._sync_dir / "album_OLDKEY123"
+        orphan.mkdir(parents=True, exist_ok=True)
+        held = orphan / "gphoto_held.jpg"
+        free = orphan / "gphoto_free.jpg"
+        held.write_bytes(b"held")
+        free.write_bytes(b"free")
+        return orphan, held, free
+
+    def test_the_file_a_worker_is_inside_survives_the_prune(
+        self, tmp_path: Path, album_stub, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        orphan, held, free = self._plant_orphan(syncer)
+        pipeline = FakePipeline(active=[held])
+        syncer._pipeline = pipeline
+        caplog.set_level(logging.INFO)
+
+        result = syncer.sync_once()
+
+        assert not free.exists(), "an idle file in an orphan folder is still deleted"
+        assert held.exists(), "the optimiser has this file open — deleting it is the bug"
+        assert orphan.is_dir(), "the folder genuinely still has media in it"
+        assert result.deleted == 1
+        assert result.deferred == 1
+        assert result.errors == [], "deferring is a decision, not a failure"
+        assert "still being processed" in caplog.text, (
+            "a deferred file has to be findable in the log"
+        )
+        assert pipeline.forgotten == [[free]], "the queue must not keep optimising a pruned file"
+
+    def test_the_folder_is_removed_in_full_once_nothing_is_reading_it(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """The next cycle, seconds later, finishes what this one deferred."""
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        orphan, held, _free = self._plant_orphan(syncer)
+        syncer._pipeline = FakePipeline(active=[])
+
+        result = syncer.sync_once()
+
+        assert not orphan.exists()
+        assert not held.exists()
+        assert result.deferred == 0
+
+    def test_strict_sync_defers_the_album_photo_being_optimised(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """The same rule inside a live album: a mirror delete waits for the reader."""
+        syncer = _wire(tmp_path, album_stub, [])
+        album_dir = _album_dir(syncer)
+        album_dir.mkdir(parents=True, exist_ok=True)
+        held = album_dir / "gphoto_held.jpg"
+        free = album_dir / "gphoto_free.jpg"
+        held.write_bytes(b"held")
+        free.write_bytes(b"free")
+        syncer._pipeline = FakePipeline(active=[held])
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert held.exists()
+        assert not free.exists()
+        assert result.deleted == 1
+        assert result.deferred == 1
+
+    def test_a_pipeline_that_cannot_answer_does_not_abort_the_prune(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """Being unable to ask is not a reason to stop mirroring the album."""
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        orphan, held, free = self._plant_orphan(syncer)
+        syncer._pipeline = FakePipeline(active=[held], broken=True)
+
+        result = syncer.sync_once()
+
+        assert result.success is True, result.errors
+        assert not held.exists()
+        assert not free.exists()
+        assert not orphan.exists()
+        assert result.deferred == 0
+
+    def test_without_a_pipeline_the_prune_deletes_what_it_finds(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """Nothing injected means the behaviour is exactly what it was before."""
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        syncer._sync_dir.mkdir(parents=True, exist_ok=True)
+        orphan, held, free = self._plant_orphan(syncer)
+
+        result = syncer.sync_once()
+
+        assert not held.exists()
+        assert not orphan.exists()
+        assert result.deferred == 0
+
+    def test_the_pipeline_is_an_injected_port_not_the_concrete_queue(self) -> None:
+        from metixel.shared.ports import MediaPipeline
+
+        assert isinstance(FakePipeline(), MediaPipeline)
 
 
 # ---------------------------------------------------------------------------

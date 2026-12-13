@@ -121,12 +121,14 @@ NOISE_PATTERNS=(
 #: Informational counters: expected to appear, and worth watching, but not failures.
 #: A strict album sync deletes media the queue has already picked up, so "gone" lines are
 #: the honest version of what used to be a traceback per file.  "too small for the GPU" is
-#: the frame upsampling a 1px image instead of going black on it.
+#: the frame upsampling a 1px image instead of going black on it, and "still being processed"
+#: is a prune deferring a file the optimiser has open to the next cycle.
 INFO_PATTERNS=(
     '\[OPTQ\] (IMG|VID) gone'
     'State: '
     'Slide is no longer on disk'
     'too small for the GPU'
+    'Deferring .* still being processed'
 )
 
 #: Count journal lines for a unit inside one run's window.

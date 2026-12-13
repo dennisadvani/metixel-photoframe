@@ -606,6 +606,26 @@ alongside its ``(mtime_ns, size)`` fingerprint and a ``failure_reason``.
   ``failed`` entry for a file that no longer exists offers the dashboard a Retry
   that can never do anything, and the traceback made a healthy frame look faulty in
   the log for the length of every album switch.
+* **A prune never removes a file the queue is inside** — deleting media is not a private
+  act on this device.  A strict album sync mirrors an album by unlinking files, and the
+  media it unlinks is often what the queue is reading *in the same cycle*: the sync's own
+  downloads are what the optimiser is busy with, and the prune runs at the end of that
+  cycle.  The queue therefore exposes what it is holding (``active_paths()``) and what it
+  can still forget (``forget_paths()``), and both strict syncs ask through the
+  ``MediaPipeline`` port before unlinking anything (``backend/sync/prune.py``).  Anything
+  in flight is left for the next cycle — seconds later, and with nothing reading it.
+  Ignoring this is not a cosmetic problem: on a local filesystem the reader simply keeps a
+  handle on a deleted file, but on the NFS-mounted data tree some frames use, unlinking an
+  open file leaves it behind as ``.nfs<inode>`` *inside its own folder* until the last
+  handle closes, so the folder the prune had just emptied refuses ``rmdir()`` and the
+  leftover matches nothing either syncer wrote.
+* **Busy is a queryable state** — ``GET /api/health/processing`` and
+  ``/api/health/processing-status`` report ``pipeline`` (``busy`` / ``pending`` /
+  ``processing``) from the live queue.  The progress file beside them is the boot progress
+  bar: it describes the batch in hand and reads ``complete`` in the gap *between* batches,
+  so it cannot answer "is anything open right now".  Anything that deletes media, or that
+  waits for a frame to settle before it does, needs the queue's own answer — the functional
+  harness polls this until it holds steady.
 * **Failed videos never play** — ``TranscodeStatus.FAILED`` is excluded from
   ``MediaItem.is_ready_to_play`` and the queue refuses to add failed videos to
   the playlist (no native-resolution fallback).  A file change or the

@@ -125,26 +125,52 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def wait_for_pipeline_idle(timeout: int = 300) -> bool:
-    """Wait until the media pipeline is idle (no active processing).
+    """Wait until the media pipeline is genuinely idle — nothing queued, nothing open.
 
-    Polls ``/api/health/processing-status`` until ``active`` is ``"complete"``
-    (or the file reports no active phase).  This is the "boot screen is off"
-    check: the frontend keeps the boot screen up while the pipeline is
-    rebuilding, so tests that drop media or read the playlist should wait for
-    the pipeline to settle first (e.g. after a backend restart or a heavy
-    Immich sync).
+    Two different things are reported by this endpoint and both have to be quiet:
+
+    * ``active`` is the boot progress bar.  It describes the batch in hand and reads
+      ``complete`` in the gap *between* batches, so on its own it only proves "the last
+      batch finished".
+    * ``pipeline`` is the live queue (``busy`` / ``pending`` / ``processing``): whether a
+      worker is inside a file right now.  That is the state to be in before deleting media
+      out from under the optimiser — unlinking a file a worker has open does not remove it on
+      this device, it leaves it behind renamed inside its own folder until the handle closes
+      (see ``metixel/backend/sync/prune.py``), which is how the stale album folders were
+      being created.
+
+    The answer must hold for two consecutive reads: the folder watcher polls every 30s, so a
+    single idle reading can sit immediately before a scan hands the queue the media a test has
+    just dropped.  An older backend reports no ``pipeline`` at all; that falls back to the
+    progress-bar check instead of being read as "idle".
     """
     deadline = time.monotonic() + timeout
+    streak = 0
     while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(f"{BASE}/api/health/processing-status", timeout=5) as resp:
                 data = json.loads(resp.read().decode())
-            active = data.get("active", "")
-            if active == "complete" or not active:
-                return True
         except Exception:
-            pass
-        time.sleep(3)
+            streak = 0
+            time.sleep(3)
+            continue
+
+        bar_idle = data.get("active") in ("complete", None, "")
+        live = data.get("pipeline")
+        if live is None:
+            queue_idle = bar_idle  # older backend: the progress bar is all it can say
+        else:
+            queue_idle = (
+                not live.get("busy") and live.get("pending", 0) == 0 and not live.get("processing")
+            )
+
+        if bar_idle and queue_idle:
+            streak += 1
+            if streak >= 2:
+                return True
+        else:
+            streak = 0
+        time.sleep(2)
     return False
 
 

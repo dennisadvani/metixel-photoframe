@@ -253,7 +253,9 @@ def _get_or_create_syncer(state) -> GooglePhotosSyncer:
 
     global _syncer_cache  # noqa: PLW0603
     if _syncer_cache is None:
-        _syncer_cache = GooglePhotosSyncer(state)
+        _syncer_cache = GooglePhotosSyncer(
+            state, pipeline=current_app.config.get("METIXEL_OPT_QUEUE")
+        )
     else:
         _syncer_cache._reload_config()  # noqa: SLF001 — pick up hot-reloaded config
     return _syncer_cache
