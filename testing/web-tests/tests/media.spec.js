@@ -90,25 +90,44 @@ async function uploadFixture(page, name, b64 = PNG_1X1, mime = "image/png") {
 /**
  * Wait until the backend's processing pipeline reports idle.
  *
- * The folder watcher throttles while a sync or a restart backlog is being
- * worked through, so a just-uploaded fixture can take minutes to reach the
- * playlist — the on-Pi functional suite gates on the same signal for the
- * same reason.  Seeding a playlist-dependent test against a busy pipeline
- * turns the wait below into a lottery.
+ * Two signals are available and only one of them answers the question.  `active` is the boot
+ * progress bar: it describes the batch in hand and reads "complete" in the gap BETWEEN
+ * batches.  `pipeline` is the live queue — busy / pending / the files a worker is inside
+ * right now — and a freshly restarted frame has a real backlog (the watcher rescans and the
+ * queue re-optimises), so "the last batch finished" is not "the frame is settled".
+ *
+ * The answer must hold for two consecutive reads: the folder watcher polls every 30s, so a
+ * single idle reading can sit immediately before a scan hands the queue more media.  An older
+ * backend reports no `pipeline` at all, which falls back to the progress bar rather than
+ * being read as idle.
  */
-async function waitForPipelineIdle(page, timeoutMs = 120_000) {
+async function waitForPipelineIdle(page, timeoutMs = 300_000) {
     if (!page.url().startsWith("http")) await page.goto("/");
+    let steady = 0;
     await expect
         .poll(
-            async () =>
-                page.evaluate(async () => {
-                    const r = await fetch(
-                        window.location.origin + "/api/health/processing-status"
-                    );
+            async () => {
+                const idle = await page.evaluate(async () => {
+                    const r = await fetch(window.location.origin + "/api/health/processing-status");
                     if (!r.ok) return false;
                     const d = await r.json();
-                    return d.active === "complete";
-                }),
+                    const barIdle = !d.active || d.active === "complete";
+                    const live = d.pipeline;
+                    if (live === undefined || live === null) return barIdle;
+                    return (
+                        barIdle &&
+                        !live.busy &&
+                        (live.pending ?? 0) === 0 &&
+                        (!live.processing || live.processing.length === 0)
+                    );
+                });
+                if (!idle) {
+                    steady = 0;
+                    return false;
+                }
+                steady += 1;
+                return steady >= 2;
+            },
             {
                 timeout: timeoutMs,
                 intervals: [5_000],
@@ -116,6 +135,42 @@ async function waitForPipelineIdle(page, timeoutMs = 120_000) {
             }
         )
         .toBe(true);
+}
+
+/**
+ * Wait until every fixture of a set has reached the media list.
+ *
+ * Waiting for the LAST upload only works while the list updates as a unit.  On a frame that
+ * is rebuilding after a restart the scan lags unevenly, and a pagination test then silently
+ * gets a smaller set than it seeded — which shows up as a missing control, not as the
+ * precondition it actually was.
+ */
+async function waitForFixtureSet(page, prefix, needed, timeoutMs = 180_000) {
+    await expect
+        .poll(
+            async () =>
+                page.evaluate(async (pfx) => {
+                    const r = await fetch(
+                        window.location.origin +
+                            "/api/media/list?limit=500&name=" +
+                            encodeURIComponent(pfx)
+                    );
+                    if (!r.ok) return 0;
+                    const d = await r.json();
+                    const names = new Set(
+                        (d.items || []).filter((i) => i.name.startsWith(pfx)).map((i) => i.name)
+                    );
+                    return names.size;
+                }, prefix),
+            {
+                timeout: timeoutMs,
+                intervals: [5_000],
+                message:
+                    `only part of the ${needed}-file ${prefix} set reached the media list — ` +
+                    `this test needs a set it controls, so it cannot judge pagination`,
+            }
+        )
+        .toBeGreaterThanOrEqual(needed);
 }
 
 /** Whether a fixture file is present on the frame. */
@@ -182,6 +237,40 @@ async function waitForFixtureListed(page, name) {
             }
         )
         .toBeGreaterThan(0);
+}
+
+/**
+ * Wait until the pipeline has generated a thumbnail for a fixture.
+ *
+ * A file reaches the media list before the queue reaches the file.  Everything these tests
+ * interact with — the picture, the hover preview, the rotate control — is bound to the
+ * thumbnail, so waiting for the file and then asserting the thumbnail is a race with the
+ * optimiser.  Waiting for the thumbnail states what the test actually depends on.
+ */
+async function waitForFixtureThumb(page, name, timeoutMs = 240_000) {
+    await expect
+        .poll(
+            async () =>
+                page.evaluate(async (file) => {
+                    const r = await fetch(
+                        window.location.origin +
+                            "/api/media/list?limit=500&name=" +
+                            encodeURIComponent(file)
+                    );
+                    if (!r.ok) return false;
+                    const d = await r.json();
+                    const hit = (d.items || []).find((i) => i.name === file);
+                    return Boolean(hit && hit.thumbnail_url);
+                }, name),
+            {
+                timeout: timeoutMs,
+                intervals: [5_000],
+                message:
+                    `no thumbnail was ever generated for ${name} — the tile's picture, hover ` +
+                    `preview and rotate control all bind to it`,
+            }
+        )
+        .toBe(true);
 }
 
 /**
@@ -405,10 +494,10 @@ test.describe("media", () => {
                 const name = `${TEST_PREFIX}scroll-${String(i).padStart(3, "0")}.png`;
                 await uploadFixture(page, name);
             }
-            // Wait for the LAST one: the list cache clears as a unit, so once
-            // the final fixture is listed they all are.  Checking one beats
-            // polling 25 times, and it is the same 60s-by-design lag.
-            await waitForFixtureListed(page, `${TEST_PREFIX}scroll-024.png`);
+            // Wait for the whole set, not just the last upload: on a frame that is still
+            // rebuilding after a restart the scan lags unevenly, and a partial set shows up
+            // later as a missing "Load more" rather than as the precondition it failed.
+            await waitForFixtureSet(page, TEST_PREFIX, needed);
 
             await goToPage(page, "media");
             // Filter to our fixtures only, so the page boundary lands inside a
@@ -548,6 +637,7 @@ test.describe("media", () => {
         try {
             await uploadFixture(page, name);
             await waitForFixtureListed(page, name);
+            await waitForFixtureThumb(page, name);
 
             await goToPage(page, "media");
             await page.locator("#media-filter-name").fill(name);
@@ -592,6 +682,7 @@ test.describe("media", () => {
         try {
             await uploadFixture(page, name);
             await waitForFixtureListed(page, name);
+            await waitForFixtureThumb(page, name);
 
             await goToPage(page, "media");
             await page.locator("#media-filter-name").fill(name);

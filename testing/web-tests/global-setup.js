@@ -23,6 +23,7 @@ const {
     clearWebPasswordAndRestart,
     ensureHttpsDisabled,
     waitForHealth,
+    waitForPipelineIdle,
     BASE,
 } = require("./ssh-utils");
 
@@ -72,8 +73,23 @@ module.exports = async function globalSetup() {
         );
     }
 
+    // 5: settle the pipeline.  Steps 1-3 restart the backend, and a restarted backend
+    // re-scans and re-optimises the library.  Starting the suite against that backlog is how
+    // the media block ends up judging a frame that is still building itself: fixtures listed
+    // late, tiles without thumbnails, a filtered list smaller than the set a test seeded.
+    const settled = await waitForPipelineIdle();
+    if (!settled) {
+        console.warn(
+            "[global-setup] WARNING: the media pipeline was still working through media when " +
+                "the suite started. Media tests wait for idle themselves, but expect this run " +
+                "to be slower — and a frame that never settles is a defect worth chasing."
+        );
+    }
+
     console.log(
         "[global-setup] Frame state OK: no web password, HTTPS off, nginx stopped, " +
-            BASE + " serving plain HTTP."
+            BASE +
+            " serving plain HTTP" +
+            (settled ? ", pipeline idle." : ".")
     );
 };
