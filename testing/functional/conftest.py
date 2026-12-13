@@ -321,9 +321,75 @@ def _pin_is_live(status: dict) -> bool:
     return bool(status.get("active"))
 
 
-#: Whether THIS pytest session raised the captive-portal AP.  Drives the
+#: Whether the captive portal was live at any point in THIS pytest session.  Drives the
 #: session-scoped cleanup below; see ``ap_left_clean``.
-_AP_RAISED_BY_SESSION = False
+_AP_LIVE_IN_SESSION = False
+
+
+def ap_is_healthy() -> bool:
+    """Whether the captive portal is genuinely usable RIGHT NOW: a real AP with a live PIN.
+
+    Used to decide whether the AP has to be torn down before being raised again.  Both
+    halves need their own witness:
+
+      * ``active`` is derived from the hostapd UNIT, and hostapd reports success even
+        when the driver left wlan0 in managed mode — so the radio is asked directly.
+      * the PIN matters because a hotspot the controller does not hold a PIN for rejects
+        every code, which is exactly the state the portal tests would then run against.
+
+    ``AP_EXHAUSTED`` being terminal is intended behaviour, so a stale hotspot is worth
+    re-raising; a healthy one is not worth tearing down just to prove it can be raised,
+    because that teardown is what writes "AP died unexpectedly" into a real device's log.
+    """
+    status = _ap_status()
+    if status is None or not status.get("active") or not _pin_is_live(status):
+        return False
+
+    observed = ap_interface_state()
+    if observed is not None:
+        return observed[0]
+    # No local witness (no `iw` on this host): fall back on the backend's own read, and
+    # treat "the backend could not read it either" as NOT proven healthy.  An unproven AP
+    # gets the teardown-and-re-raise path, which is the safe one.
+    return status.get("interface_ap_mode") is True
+
+
+def _controller_journal(lines: int = 40) -> str:
+    """The backend's own network transitions, for a failure message.
+
+    "The AP never came up" is nearly unactionable on its own.  The daemon logs every
+    state change, so the last few of them say whether `ap_exhausted -> ap_active` never
+    ran, or the AP auto-stopped after ``ap_max_duration_seconds``, or the start itself
+    failed.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "sudo",
+                "-n",
+                "journalctl",
+                "-u",
+                "metixel-backend",
+                "-n",
+                str(lines),
+                "--no-pager",
+                "-o",
+                "short-iso",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except Exception as exc:
+        return f"(backend journal unavailable: {exc})"
+    kept = [
+        line
+        for line in result.stdout.splitlines()
+        if "network_controller" in line or "network_manager" in line
+    ]
+    if not kept:
+        return "(no network state transitions in the backend journal)"
+    return "\n".join(kept[-12:])
 
 
 def raise_ap_through_backend(timeout: int = 90) -> tuple[bool, str]:
@@ -338,29 +404,40 @@ def raise_ap_through_backend(timeout: int = 90) -> tuple[bool, str]:
     hostapd unit: its churn read as a crash, the daemon tore the AP down mid-suite,
     and the failure landed on whichever test happened to be running.
 
-    The AP is taken down FIRST and the daemon is made to notice before it is raised
-    again, which is what makes the rest deterministic:
+    A portal that is already genuinely usable (see :func:`ap_is_healthy`) is used as it
+    stands.  Otherwise it is taken down FIRST and the daemon is made to notice before it
+    is raised again, which is what makes the rest deterministic:
 
-      * the controller's AP_ACTIVE clock (``ap_max_duration_seconds``) restarts, so a
-        long suite cannot have the AP auto-stop halfway through it;
       * ``force_ap_active()`` is a no-op while the controller still *believes* it is in
         AP_ACTIVE with a PIN — stopping first, and waiting for the daemon to clear that
-        PIN, is the only way to be sure the start below really starts something.
+        PIN, is the only way to be sure the start below really starts something;
+      * the controller's AP_ACTIVE clock (``ap_max_duration_seconds``) restarts, so a
+        long suite cannot have the AP auto-stop halfway through it.
+
+    Tearing down a HEALTHY portal is not free: it is what writes "AP died unexpectedly ->
+    AP_EXHAUSTED" into the log of a device that is working perfectly.  That state is
+    intended terminal behaviour, and the re-ask below is what recovers from it, so the
+    cost is only a misleading log line — on a real frame, that is exactly the line that
+    sends the next person debugging the wrong thing.
 
     Returns ``(ok, detail)``.  ``detail`` is the backend's own explanation on failure.
     """
-    global _AP_RAISED_BY_SESSION
+    global _AP_LIVE_IN_SESSION
 
-    stopped, why = stop_ap_through_backend()
-    if not stopped:
-        logger.debug("ap-stop pre-flight failed — continuing: %s", why)
+    if ap_is_healthy():
+        logger.debug("captive portal is already usable — skipping the teardown/re-raise cycle")
+    else:
+        stopped, why = stop_ap_through_backend()
+        if not stopped:
+            logger.debug("ap-stop pre-flight failed — continuing: %s", why)
 
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        status = _ap_status()
-        if status is not None and not _pin_is_live(status) and _hostapd_unit_state() != "active":
-            break
-        time.sleep(2)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status = _ap_status()
+            gone = status is not None and not _pin_is_live(status)
+            if gone and _hostapd_unit_state() != "active":
+                break
+            time.sleep(2)
 
     status_code, body = _api_post_json("/api/network/ap-start", {})
     if status_code == 0:
@@ -373,24 +450,23 @@ def raise_ap_through_backend(timeout: int = 90) -> tuple[bool, str]:
     while time.monotonic() < deadline:
         last = _ap_status() or last
         if last.get("active") and _pin_is_live(last):
-            _AP_RAISED_BY_SESSION = True
+            _AP_LIVE_IN_SESSION = True
             return True, str(last.get("ssid", ""))
-        # Ask again rather than only polling.  The pre-flight above stops the AP, and
-        # the controller notices that ~5 s later and marks itself exhausted; an
-        # ap-start that lands in the window BEFORE it notices is answered as a no-op
-        # ("already AP_ACTIVE, still holding the old PIN") for an interface that is
-        # already down.  One ask therefore cannot tell "still starting" from "will
-        # never start", and the suite used to sit in this poll for its whole timeout.
-        # Re-asking gets a real transition once the controller has caught up — the
-        # same reason the captive-portal fixture re-posts.
+        # Ask again rather than only polling.  When the pre-flight stopped the AP, the
+        # controller notices ~5 s later and marks itself exhausted; an ap-start that
+        # lands in the window BEFORE it notices is answered as a no-op ("already
+        # AP_ACTIVE, still holding the old PIN") for an interface that is already down.
+        # One ask therefore cannot tell "still starting" from "will never start", and the
+        # suite used to sit in this poll for its whole timeout.  Re-asking gets a real
+        # transition once the controller has caught up — the same reason the
+        # captive-portal fixture re-posts.
         code, retry_body = _api_post_json("/api/network/ap-start", {})
         if code >= 400:
             logger.debug("ap-start retry returned HTTP %s: %s", code, retry_body.get("message"))
         time.sleep(5)
     return False, (
         "the AP never came up as an active portal with a live PIN "
-        f"(last ap-status: {last}; check `sudo journalctl -u metixel-backend -n 60` "
-        "for the controller's own state transitions)"
+        f"(last ap-status: {last})\nbackend network transitions:\n{_controller_journal()}"
     )
 
 
@@ -398,9 +474,10 @@ def stop_ap_through_backend() -> tuple[bool, str]:
     """Take the captive-portal AP down THROUGH the backend.
 
     Same single-controller reason as :func:`raise_ap_through_backend`: the daemon's
-    monitor reads an unexplained hostapd disappearance as a crash.  The route still
-    calls ``network_manager.stop_ap_mode()`` directly, so the product function is
-    exercised either way — but only the daemon gets to act on the host.
+    monitor reads an unexplained hostapd disappearance as a crash.  The route now stops
+    the AP through ``NetworkController.stop_ap()``, so a deliberate stop is the
+    controller's own exit from ``AP_ACTIVE`` — the harness never has to un-learn a false
+    ``AP died unexpectedly`` state that its own teardown created.
     """
     status_code, body = _api_post_json("/api/network/ap-stop", {})
     if status_code == 0:
@@ -421,12 +498,13 @@ def ap_left_clean() -> Iterator[None]:
     (a live scan is illegal in AP mode, so it would come back empty for a reason that
     has nothing to do with the test).
 
-    Only acts when this invocation actually raised the AP, so the Wi-Fi invocation —
-    which runs with the backend deliberately paused — never tries to call it.
+    Only acts when the portal was live during this invocation, so the Wi-Fi invocation —
+    which runs with the backend deliberately paused and never touches the AP — does not
+    try to call an API that is not there.
     """
     yield
 
-    if not _AP_RAISED_BY_SESSION:
+    if not _AP_LIVE_IN_SESSION:
         return
     ok, why = stop_ap_through_backend()
     if not ok:
