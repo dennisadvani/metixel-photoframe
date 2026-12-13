@@ -874,6 +874,25 @@ class TestStaleAlbumFolders:
         assert (stale / "holiday.jpg").is_file()
         assert result.errors, "a folder the prune could not remove must be reported"
         assert "album_OLDKEY123" in result.errors[0]
+        assert "holiday.jpg" in result.errors[0], (
+            "the report must name what is in the way: this case hid for several runs "
+            "precisely because the log said only that the folder was still there"
+        )
+
+    def test_a_folder_blocked_by_someone_elses_subfolder_says_so(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        from metixel.backend.sync.google_photos import SyncResult
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        stale = syncer._sync_dir / "album_OLDKEY123"
+        (stale / "shots").mkdir(parents=True)
+        result = SyncResult()
+
+        syncer._remove_empty_album_dir(stale, result)
+
+        assert stale.is_dir()
+        assert "shots [dir]" in result.errors[0]
 
     def test_a_folder_that_is_already_gone_is_not_an_error(
         self, tmp_path: Path, album_stub

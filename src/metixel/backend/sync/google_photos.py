@@ -808,12 +808,16 @@ class GooglePhotosSyncer:
                 return  # somebody else removed it — that is the outcome we wanted
             except OSError as e:
                 if attempt == 2:
+                    blockers = self._folder_blockers(entry)
                     logger.warning(
-                        "Album folder %s is still in place: %s",
+                        "Album folder %s is still in place: %s — it still holds: %s",
                         entry.name,
                         e,
+                        blockers,
                     )
-                    result.errors.append(f"Could not remove album folder {entry.name}: {e}")
+                    result.errors.append(
+                        f"Could not remove album folder {entry.name}: {e} (holds: {blockers})"
+                    )
                     return
                 try:
                     stragglers = [
@@ -832,6 +836,26 @@ class GooglePhotosSyncer:
                             c.name,
                         )
                         result.deleted += 1
+
+    def _folder_blockers(self, entry: Path) -> str:
+        """Name whatever is standing in the way of removing a folder.
+
+        A failure to remove a folder used to be suppressed, which is why this case took
+        several runs to characterise at all: the photos were gone, the folder stayed, and
+        nothing in the log said why.  Naming the leftovers makes the difference visible —
+        a download temp this syncer abandoned, a folder someone else put in the way, or a
+        file appearing while the prune was running.
+        """
+        try:
+            children = list(entry.iterdir())
+        except OSError as e:
+            return f"could not list the folder: {e}"
+        if not children:
+            return "nothing — the folder changed while it was being removed"
+        named = ", ".join(f"{c.name}{' [dir]' if c.is_dir() else ''}" for c in children[:8])
+        if len(children) > 8:
+            named += f", +{len(children) - 8} more"
+        return named
 
     def _finish(self, result: SyncResult, *, cancelled: bool = False) -> SyncResult:
         """Stamp, log and persist a completed cycle."""
