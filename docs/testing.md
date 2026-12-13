@@ -36,6 +36,26 @@ excluded from CI.  Run them with:
 scripts/run_functional_tests.sh <pi-host> [<pi-user>] [--wifi-only]
 ```
 
+One green run is not repeatability.  The failure that matters is the one a run *leaves
+behind* — radio state, a playlist entry, a sync folder — that makes the next run fail for a
+reason unrelated to the code under test.  The gate therefore runs the whole suite
+**sequentially** (never in parallel: one wlan0, one hostapd unit, one playlist, one config
+file) and requires **consecutive** passes:
+
+```bash
+scripts/run_functional_gate.sh <pi-host> [<pi-user>] [--runs 3] [--with-web]
+```
+
+Each run gets its own window of the frame's journal — measured on the **frame's** clock —
+and the counters are part of the verdict, not decoration: a run that passes while writing
+tracebacks into a healthy device's log has a defect that no assertion noticed.  That is how
+"the optimisation queue was processing media a sync had just deleted" and "a deleted photo
+blacked the screen at 30 attempts a second" were found.  Noise that must stay at zero:
+`AP died unexpectedly`, `Failed to process image|Failed to scan video|IMG failed`,
+`rendering blank frame`, and any `[ERROR]`/`Traceback` on either unit.  `[OPTQ] IMG gone`
+and `[OPTQ] VID gone` are expected: they are the honest replacement for the per-file
+tracebacks.
+
 ### Implemented
 
 | File | Verifies |

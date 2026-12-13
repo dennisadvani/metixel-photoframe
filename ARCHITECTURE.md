@@ -641,6 +641,15 @@ next slide is already on the GPU when the crossfade begins:
 
 At most three textures are GPU-resident at any time (current, next, blend).
 
+**A slide whose file is gone is skipped, not shown.** The playlist is the backend's, so it
+can hold an item whose file has already been deleted — the Media page, the Samba share, or
+a strict album sync pruning an album the frame no longer mirrors — and the render loop only
+learns by looking.  When the slide on screen has no texture and neither its cached copy nor
+its original is on disk, the engine steps past it (``_skip_off_disk_slide``), logging once
+per file.  Without that the frame holds an undrawable slide: a black screen retried at
+render rate with a traceback per attempt, until the backend's next scan rebuilt the playlist
+around the deletion.
+
 ### Video Playback Architecture (Frontend)
 
 Video playback in the presentation engine follows a **guaranteed-no-black-screen** order.
