@@ -9,7 +9,9 @@ Pi and that both stores are updated by the same change.
 
 These tests are destructive (they change the ``pi`` password).  They run in
 a **test mode** that uses a throwaway password and restores the original
-afterwards, mirroring ``test_sudo.py``.  They are gated behind the
+afterwards, mirroring ``test_sudo.py``.  The restore is NOT best-effort:
+``_restore_password`` raises when it did not take effect, so a leaked test
+password fails the run instead of reporting green.  They are gated behind the
 ``functional`` marker and skipped unless the host is a Pi with passwordless
 sudo.
 
@@ -27,6 +29,7 @@ from __future__ import annotations
 import struct
 import subprocess
 import time
+from collections.abc import Callable
 
 import pytest
 
@@ -318,7 +321,7 @@ RESTORE_PASSWORD = "raspberry"
 
 RESTORE_WARNING = (
     "DEVICE PASSWORD CHANGED TO {pw!r} BY THIS TEST — restoring it requires a "
-    "working chpasswd; if you see this message the restore FAILED and 'pi' is "
+    "working chpasswd; the restore FAILED and 'pi' is "
     "still on the test password. Recover with: sudo passwd pi"
 )
 
@@ -326,17 +329,48 @@ RESTORE_WARNING = (
 def _restore_password() -> None:
     """Put the default device password back in BOTH stores.
 
-    Best-effort by design, but it reports loudly if it did not take effect:
-    silently leaving a device on a known test password is worse than a noisy
-    failure.
+    NOT best-effort: a leaked test password that still reports a GREEN run is
+    worse than a noisy failure, so this RAISES when the restore did not take
+    effect (``chpasswd`` failed, ``smbpasswd`` failed, or the console hash
+    still does not verify against :data:`RESTORE_PASSWORD`).  The exception
+    message carries the recovery instructions.
     """
     console = _run_sudo(["chpasswd"], input=f"{DEVICE_USER}:{RESTORE_PASSWORD}\n")
-    _run_sudo(
+    samba = _run_sudo(
         ["smbpasswd", "-a", "-s", DEVICE_USER],
         input=f"{RESTORE_PASSWORD}\n{RESTORE_PASSWORD}\n",
     )
-    if console.returncode != 0 or not _verify_console_password(RESTORE_PASSWORD):
-        print(RESTORE_WARNING.format(pw=TEST_PASSWORD))
+    verified = _verify_console_password(RESTORE_PASSWORD)
+    if console.returncode != 0 or samba.returncode != 0 or not verified:
+        raise RuntimeError(
+            RESTORE_WARNING.format(pw=TEST_PASSWORD)
+            + f" (chpasswd rc={console.returncode}, smbpasswd rc={samba.returncode}, "
+            f"console verify={verified})"
+        )
+
+
+def _run_then_restore(body: Callable[[], None]) -> None:
+    """Run *body*, then ALWAYS restore the device password afterwards.
+
+    The password is a REAL credential for SSH and the SMB share, so the
+    restore must not depend on the assertions in *body* passing.  If BOTH
+    the body and the restore fail, the restore failure is the one raised (it
+    is the actionable one — a leaked test password) with the body's exception
+    attached as a note, so neither failure is masked.
+    """
+    body_error: BaseException | None = None
+    try:
+        body()
+    except BaseException as exc:
+        body_error = exc
+    try:
+        _restore_password()
+    except BaseException as restore_error:
+        if body_error is not None:
+            restore_error.add_note(f"the test body also failed: {body_error!r}")
+        raise restore_error
+    if body_error is not None:
+        raise body_error
 
 
 def test_md4_matches_published_vectors() -> None:
@@ -347,7 +381,9 @@ def test_md4_matches_published_vectors() -> None:
     needs its own guard.  A broken round, rotation, or padding rule changes
     these values.
 
-    Pure computation — no Pi, no sudo, no network — so it runs everywhere.
+    Pure computation — no Pi, no sudo, no network — but like every item in
+    this suite it is still gated by conftest's Pi-host check, so it only
+    runs when the suite runs on a device.
     """
     assert _md4(b"").hex() == "31d6cfe0d16ae931b73c59d7e0c089c0"
     assert _md4(b"abc").hex() == "a448017aaf21d8525fc10ae87aa6729d"
@@ -366,7 +402,8 @@ def test_nt_hash_matches_the_value_samba_stores() -> None:
     each easy to get wrong, and either would silently make every Samba
     verification fail.
 
-    Pure computation, so it runs everywhere.
+    Pure computation, but like every item in this suite it is still gated by
+    conftest's Pi-host check, so it only runs when the suite runs on a device.
     """
     assert _nt_hash(RESTORE_PASSWORD) == "CECADC1061009AEDACC80A2DE584A5F5"
     assert _nt_hash(TEST_PASSWORD) != _nt_hash(RESTORE_PASSWORD)
@@ -382,9 +419,10 @@ def test_device_password_changes_both_stores(sudo_ok: bool) -> None:
     # it must not depend on the assertions below passing — a failure between the
     # change and the restore would otherwise leave the device holding a
     # well-known test password.  (That is exactly what happened: a smbclient
-    # verification failure left `pi` set to MetixelTestPass123!.)  `finally`
-    # guarantees the restore runs on failure, error, or success alike.
-    try:
+    # verification failure left `pi` set to MetixelTestPass123!.)
+    # ``_run_then_restore`` guarantees the restore runs on failure, error, or
+    # success alike, and RAISES if the restore itself did not take effect.
+    def _body() -> None:
         # 1. Change console password.
         console = _run_sudo(["chpasswd"], input=f"{DEVICE_USER}:{TEST_PASSWORD}\n")
         assert console.returncode == 0, f"chpasswd failed: {console.stderr.strip()}"
@@ -399,24 +437,33 @@ def test_device_password_changes_both_stores(sudo_ok: bool) -> None:
         # 3. Verify both stores accept the new password.
         assert _verify_console_password(TEST_PASSWORD), "console password not updated"
         assert _verify_samba_password(TEST_PASSWORD), "samba password not updated"
-    finally:
-        _restore_password()
+
+    _run_then_restore(_body)
 
 
-def test_device_password_partial_failure_detected(sudo_ok: bool) -> None:
+def test_smbpasswd_failure_for_unknown_user_is_detectable(sudo_ok: bool) -> None:
     """A failing smbpasswd after a successful chpasswd must be detectable.
 
-    Simulates the partial-failure path by pointing smbpasswd at a non-existent
-    user, which fails while chpasswd succeeds.  This mirrors the backend's
-    explicit partial-state reporting.
+    Simulates the partial-failure path at the TOOL level by pointing
+    smbpasswd at a non-existent user, which fails while chpasswd succeeds —
+    verifying the premise the backend's partial-failure reporting relies on:
+    each step's exit status is independently observable, so a console-only
+    change (stores out of sync) can be detected rather than silently
+    accepted.
+
+    NOTE: this deliberately does NOT exercise the backend's
+    ``POST /api/system/device-password`` partial-state response: that
+    endpoint always targets the real ``pi`` user, and inducing a genuine
+    smbpasswd failure through it would require corrupting Samba's passdb or
+    configuration on the device — too destructive for a functional test.
     """
     assert sudo_ok, "passwordless sudo is required"
     if not _samba_installed():
         pytest.skip("smbpasswd and smbclient are both required to change AND verify")
 
     # Same leak risk as the first test: this mutates the real credential, so the
-    # restore must be in `finally` rather than after the assertion.
-    try:
+    # restore must run on every path (see ``_run_then_restore``).
+    def _body() -> None:
         # chpasswd succeeds for a real user.
         console = _run_sudo(["chpasswd"], input=f"{DEVICE_USER}:{TEST_PASSWORD}\n")
         assert console.returncode == 0
@@ -427,5 +474,5 @@ def test_device_password_partial_failure_detected(sudo_ok: bool) -> None:
             input=f"{TEST_PASSWORD}\n{TEST_PASSWORD}\n",
         )
         assert samba.returncode != 0, "smbpasswd should have failed for a non-existent user"
-    finally:
-        _restore_password()
+
+    _run_then_restore(_body)

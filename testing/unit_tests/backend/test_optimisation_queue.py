@@ -264,3 +264,150 @@ class TestWorkerLoopResilience:
         _write_progress("transcoding", 2, 1, "v.mp4")
         data = json.loads((run_dir / "processing_status.json").read_text())
         assert data["active"] == "transcoding"
+
+
+class TestVanishedFiles:
+    """A queued file that has since been deleted is not a processing failure.
+
+    Media is removed from under the queue routinely: a strict Google Photos sync pruning an
+    album it no longer mirrors, the Media page deleting a file, someone deleting it over
+    Samba.  On a live frame that used to arrive as a burst of
+    ``[ERROR] Failed to process image … FileNotFoundError`` with a traceback per file, plus
+    a ``failed`` entry in the processing journal for a file that does not exist — offering
+    the user a Retry that can never do anything, and making a healthy device look faulty in
+    the log for the length of every sync.
+    """
+
+    def test_a_gone_image_is_never_handed_to_the_processor(
+        self, queue, tmp_path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gone = tmp_path / "album_OLDKEY123" / "gphoto_gone.jpg"
+        item = MediaItem(
+            id="gone", original_path=gone, cached_path=gone, media_type=MediaType.IMAGE
+        )
+
+        queue._process_image_batch([item], 0)
+
+        queue._image_processor.process.assert_not_called()
+        # No journal entry at all: not failed, not pending, nothing to retry.
+        assert queue._state.journal.get(gone) is None
+        assert not [r for r in caplog.records if r.levelname in ("ERROR", "WARNING")]
+
+    def test_an_image_deleted_mid_batch_is_not_marked_failed(
+        self, queue, tmp_path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The delete can land after the queue has already picked the file up."""
+        live = tmp_path / "album_OLDKEY123" / "gphoto_live.jpg"
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b"x")
+
+        def pruned_while_processing(path, source=None):  # noqa: ANN001 - processor stand-in
+            Path(path).unlink()  # a strict album sync pruned it while this batch ran
+            return None
+
+        queue._image_processor.process = mock.Mock(side_effect=pruned_while_processing)
+        item = MediaItem(id="mid", original_path=live, cached_path=live, media_type=MediaType.IMAGE)
+
+        queue._process_image_batch([item], 0)
+
+        assert not any("IMG failed" in r.getMessage() for r in caplog.records)
+        assert queue._state.journal.get(live) is None
+
+    def test_a_gone_video_is_neither_scanned_nor_transcoded(self, queue, tmp_path) -> None:
+        gone = tmp_path / "album_OLDKEY123" / "gphoto_gone.mp4"
+
+        queue._scan_video(_item(gone, "gone-vid"), [], 1)
+        queue._video_processor.scan.assert_not_called()
+        assert queue._state.journal.get(gone) is None
+
+        queue._transcode_video(_scan(gone, "gone-vid", needs_transcode=True), 1)
+        queue._video_processor.transcode.assert_not_called()
+
+
+class TestWhatThePipelineIsHolding:
+    """The queue has to be able to say what it is reading.
+
+    Everything else that removes media — the strict album syncs, the Media page, a cache
+    clear — needs that answer *before* it unlinks a file, because an unlink under a live
+    reader is not a clean delete (see :mod:`metixel.backend.sync.prune`).
+    """
+
+    def test_a_file_in_a_worker_is_busy_even_though_the_queues_are_empty(
+        self, queue, tmp_path
+    ) -> None:
+        """A batch is drained out of the queue before it runs.
+
+        Queue lengths alone therefore read zero while the *last* file is still being
+        resized — which is exactly the gap a prune falls into.
+        """
+        live = tmp_path / "album" / "photo.jpg"
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b"x")
+        item = MediaItem(id="img", original_path=live, cached_path=live, media_type=MediaType.IMAGE)
+
+        seen: list[dict] = []
+
+        def _processing(path, source=None):  # noqa: ANN001 - processor stand-in
+            seen.append({"busy": queue.is_busy, "status": queue.pipeline_status()})
+            return item
+
+        queue._image_processor.process = mock.Mock(side_effect=_processing)
+
+        queue._process_image_batch([item], 1)
+
+        assert seen, "the stand-in never ran"
+        assert seen[0]["busy"] is True, "a file being resized is the frame being busy"
+        assert seen[0]["status"]["processing"] == ["photo.jpg"]
+        assert seen[0]["status"]["pending"] == 0
+
+    def test_the_worker_releases_the_file_whether_the_job_succeeded_or_not(
+        self, queue, tmp_path
+    ) -> None:
+        live = tmp_path / "photo.jpg"
+        live.write_bytes(b"x")
+        item = MediaItem(id="img", original_path=live, cached_path=live, media_type=MediaType.IMAGE)
+
+        queue._image_processor.process = mock.Mock(side_effect=RuntimeError("decoder blew up"))
+        queue._process_image_batch([item], 1)
+        assert queue.active_paths() == set()
+
+        queue._image_processor.process = mock.Mock(side_effect=RuntimeError("again"))
+        queue._process_image_batch([item], 1)
+        assert queue.pipeline_status() == {"busy": False, "pending": 0, "processing": []}
+
+    def test_a_video_batch_in_flight_is_busy_with_no_queue_left(self, queue, tmp_path) -> None:
+        """``_video_processing`` covers the ffmpeg run, which outlives the queue it came from."""
+        queue._video_processing = True
+        assert queue.is_busy is True
+        assert queue.pipeline_status()["busy"] is True
+
+    def test_forget_paths_drops_queued_work_by_path(self, queue, tmp_path) -> None:
+        """A prune knows which *files* it is deleting; the queue is keyed by content hash."""
+        a = tmp_path / "a.jpg"
+        b = tmp_path / "b.jpg"
+        for path in (a, b):
+            path.write_bytes(b"x")
+        queue._image_queue = [
+            MediaItem(id="ha", original_path=a, cached_path=a, media_type=MediaType.IMAGE),
+            MediaItem(id="hb", original_path=b, cached_path=b, media_type=MediaType.IMAGE),
+        ]
+        queue._incoming = [
+            MediaItem(id="ha", original_path=a, cached_path=a, media_type=MediaType.IMAGE)
+        ]
+
+        removed = queue.forget_paths([a])
+
+        assert removed == 2
+        assert [item.original_path for item in queue._image_queue] == [b]
+        assert queue._incoming == []
+
+    def test_forget_paths_does_not_claim_to_have_stopped_a_running_job(
+        self, queue, tmp_path
+    ) -> None:
+        """The file a worker is inside is not in a queue, and forgetting it is not possible."""
+        live = tmp_path / "live.jpg"
+        live.write_bytes(b"x")
+        queue._mark_active(live)
+
+        assert queue.forget_paths([live]) == 0
+        assert queue.active_paths() == {live}, "the honest answer is: it is still running"

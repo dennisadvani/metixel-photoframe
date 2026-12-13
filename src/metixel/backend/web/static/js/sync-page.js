@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Metixel Photoframe Contributors
 
 /**
- * Immich sync page module. Album picker, synced-albums list, sync controls and live sync-status polling.
+ * Sources page module. Local watch folders, Immich album picker, synced-albums
+ * list, sync controls and live sync-status polling.  The Google Photos card on
+ * the same page lives in google-photos-page.js.
  */
 
 import {
@@ -15,11 +17,14 @@ import {
     setButtonBusy,
     setChecked,
     setValue,
-    showToast
+    showToast,
+    timeAgo
 } from "./core.js";
 
 import { loadMedia } from "./media-page.js";
 import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings-page.js";
+import { loadGooglePhotos } from "./google-photos-page.js";
+import { loadCaOptions, whenCaOptionsReady } from "./ssl-page.js";
 
     // -- Watch-folder creation ---------------------------------------------
 
@@ -200,6 +205,9 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
         setValue("cfg-immich-sync-dir", imm.sync_dir || "media/sync/immich/");
         setValue("cfg-immich-interval", ((imm.poll_interval_seconds || 3600) / 3600).toFixed(1));
         setChecked("cfg-immich-strict", imm.strict_sync === true);
+        // CA certificate dropdown (uploaded under System → Security → HTTPS).
+        loadCaOptions("cfg-immich-ca-cert", imm.ssl_ca_cert || "");
+        setChecked("cfg-immich-ssl-relaxed", imm.ssl_relaxed === true);
         _toggleImmichInterval(imm.enabled || false);
         // ── Local watch folders (Sources page) ──────────────────────────────
         // The Local Folders card (watch paths) lives on this page.  Render the
@@ -241,6 +249,9 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
         // Render the configured (synced) albums list
         await _loadSyncedAlbums();
 
+        // The Google Photos card shares this page — it owns its own state.
+        await loadGooglePhotos();
+
         // Refresh sync status
         await refreshSyncStatus();
 
@@ -264,9 +275,14 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
             document.getElementById("btn-test-immich")?.addEventListener("click", async () => {
                 var resultEl = document.getElementById("immich-test-result");
                 if (resultEl) resultEl.textContent = "Testing…";
+                // Let the CA dropdown finish populating so the probe uses the
+                // selected CA instead of a transient empty value.
+                await whenCaOptionsReady("cfg-immich-ca-cert");
                 var data = await apiPost("/immich/test-connection", {
                     server_url: document.getElementById("cfg-immich-url").value,
                     api_key: document.getElementById("cfg-immich-key").value,
+                    ssl_ca_cert: document.getElementById("cfg-immich-ca-cert")?.value || "",
+                    ssl_relaxed: document.getElementById("cfg-immich-ssl-relaxed")?.checked || false,
                 });
                 // The route always answers 200 once the body is valid: an
                 // upstream failure (bad key, unreachable host, timeout) comes
@@ -338,6 +354,9 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
 
             // -- Save Immich Settings --
             document.getElementById("btn-save-immich")?.addEventListener("click", async () => {
+                // Wait for the CA dropdown to populate — saving before it
+                // resolves would collect "" and wipe the saved selection.
+                await whenCaOptionsReady("cfg-immich-ca-cert");
                 var result = await apiPut("/config/sync", {
                     immich: {
                         enabled: document.getElementById("cfg-immich-enabled").checked,
@@ -346,6 +365,8 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
                         sync_dir: document.getElementById("cfg-immich-sync-dir").value,
                         strict_sync: document.getElementById("cfg-immich-strict").checked,
                         poll_interval_seconds: Math.round(parseFloat(document.getElementById("cfg-immich-interval").value) * 3600) || 3600,
+                        ssl_ca_cert: document.getElementById("cfg-immich-ca-cert")?.value || "",
+                        ssl_relaxed: document.getElementById("cfg-immich-ssl-relaxed")?.checked || false,
                     },
                 });
                 if (result) {
@@ -459,13 +480,7 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
         }
 
         var s = data.last_sync;
-        var ago = "just now";
-        if (s.finished_at) {
-            var seconds = Math.max(0, Math.floor(Date.now() / 1000 - s.finished_at));
-            if (seconds < 60) ago = seconds + "s ago";
-            else if (seconds < 3600) ago = Math.floor(seconds / 60) + "m ago";
-            else ago = Math.floor(seconds / 3600) + "h " + Math.floor((seconds % 3600) / 60) + "m ago";
-        }
+        var ago = timeAgo(s.finished_at) || "just now";
 
         var hasCancel = s.errors && s.errors.some(function (e) { return e.indexOf("Cancelled") >= 0; });
 
@@ -486,6 +501,7 @@ import { renderWatchPaths, collectWatchPaths, addWatchPathRow } from "./settings
         if (s.downloaded > 0) parts.push(s.downloaded + " downloaded");
         if (s.skipped > 0) parts.push(s.skipped + " skipped");
         if (s.deleted > 0) parts.push(s.deleted + " deleted");
+        if (s.deferred > 0) parts.push(s.deferred + " deferred");
         if (s.duration_seconds) parts.push("took " + s.duration_seconds + "s");
         detailEl.textContent = parts.join(" · ");
 

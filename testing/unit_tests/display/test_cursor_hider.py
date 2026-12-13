@@ -11,6 +11,7 @@ use ``pytest.importorskip``.
 import pytest
 
 from metixel.display.cursor_hider import (
+    DEFAULT_SOCKET_PATH,
     CursorHider,
     CursorHiderClient,
     build_cursor_hider,
@@ -38,8 +39,17 @@ class FakeUInput:
 
 
 def test_build_cursor_hider_returns_instance():
-    hider = build_cursor_hider()
+    """The factory must wire its arguments into a hider that has NOT started.
+
+    ``build_cursor_hider`` only constructs — the uinput device is created
+    lazily by ``start()`` — so the returned hider must carry the given
+    interval and socket path but no device handle yet.
+    """
+    hider = build_cursor_hider(interval=0.25)
     assert isinstance(hider, CursorHider)
+    assert hider._interval == 0.25, "factory must pass interval through"
+    assert hider._socket_path == DEFAULT_SOCKET_PATH
+    assert hider._ui is None, "the factory must not create the device (start() does)"
 
 
 def test_park_writes_off_screen_coords(monkeypatch):
@@ -98,10 +108,30 @@ def test_start_requires_evdev(monkeypatch):
         hider.start()
 
 
-def test_evdev_import_skips_if_missing():
-    """Hardware test — skipped when evdev isn't installed."""
-    evdev = pytest.importorskip("evdev")
-    assert hasattr(evdev, "UInput")
+def test_module_and_hider_do_not_require_evdev(monkeypatch):
+    """Production must import evdev lazily, inside start() only.
+
+    On a machine without evdev the cursor_hider MODULE must still import
+    cleanly and a hider must still be constructible — only ``start()`` may
+    surface the missing library.  This tests production's degradation
+    contract, not the third-party evdev API.
+    """
+    import importlib.util
+    import sys
+
+    import metixel.display.cursor_hider as ch
+
+    # A ``None`` entry in sys.modules makes ``import evdev`` raise ImportError.
+    monkeypatch.setitem(sys.modules, "evdev", None)
+
+    spec = importlib.util.spec_from_file_location("cursor_hider_no_evdev", ch.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # must not raise — no top-level evdev import
+
+    hider = module.CursorHider()
+    assert hider._ui is None
+    with pytest.raises(ImportError):
+        hider.start()
 
 
 def test_fire_window_fires_for_duration(monkeypatch):

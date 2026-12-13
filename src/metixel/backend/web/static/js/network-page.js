@@ -401,7 +401,15 @@ import {
             // it is read from the API — a hardcoded name would be wrong on any
             // frame but the first.
             var ssid = (status.ssid) || "Metixel-Setup";
-            el.innerHTML = '<span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle;color:#f0a030">warning</span> <span style="color:#f0a030">AP mode active — SSID: <strong>' + escapeHtml(ssid) + '</strong></span>';
+            var html = '<span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle;color:#f0a030">warning</span> <span style="color:#f0a030">AP mode active — SSID: <strong>' + escapeHtml(ssid) + '</strong></span>';
+            // "hostapd is running" is not the same claim as "clients can find it": the
+            // Pi's driver can leave wlan0 in managed mode while hostapd reports
+            // AP-ENABLED.  Saying only "AP mode active" in that state sends the user to
+            // a Wi-Fi picker looking for a network that is not there.
+            if (status.interface_ap_mode === false) {
+                html += ' <div class="mt-1" style="color:var(--danger)"><span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle">wifi_off</span> The radio is not broadcasting this network — devices will not see it.</div>';
+            }
+            el.innerHTML = html;
             btn.textContent = "Stop AP Mode";
         } else {
             el.innerHTML = '<span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle;color:var(--text-muted)">radio_button_unchecked</span> <span style="color:var(--text-muted)">AP mode inactive</span>';

@@ -4,20 +4,46 @@
 
 import pytest
 
+#: The documented abstract interface of ``DisplayBackend``
+#: (src/metixel/display/backend.py).  Pinned as an exact set: adding an
+#: abstract method without implementing it in every backend, or removing one
+#: from the interface, fails these tests.
+_EXPECTED_ABSTRACT_METHODS = {
+    "width",
+    "height",
+    "is_running",
+    "create",
+    "destroy",
+    "loop_running",
+    "swap_buffers",
+    "draw_rect",
+    "draw_image",
+    "load_texture",
+    "unload_texture",
+    "draw_text",
+    "set_background",
+    "clear",
+    "display_power",
+}
 
-def test_backend_abc_imports():
-    """Verify the DisplayBackend ABC can be imported."""
+
+def test_backend_abc_defines_documented_interface():
+    """DisplayBackend's abstract methods must match the documented interface."""
     from metixel.display.backend import DisplayBackend
 
-    assert DisplayBackend is not None
+    assert set(DisplayBackend.__abstractmethods__) == _EXPECTED_ABSTRACT_METHODS
 
 
-def test_tk_backend_imports():
-    """Verify the TkBackend can be imported."""
+def test_tk_backend_is_a_concrete_display_backend():
+    """TkBackend must be a DisplayBackend with NO unimplemented abstract methods."""
     pytest.importorskip("tkinter", reason="tkinter not installed (headless Pi)")
+    from metixel.display.backend import DisplayBackend
     from metixel.display.tk_backend import TkBackend
 
-    assert TkBackend is not None
+    assert issubclass(TkBackend, DisplayBackend)
+    assert not TkBackend.__abstractmethods__, (
+        f"TkBackend leaves abstract methods unimplemented: {sorted(TkBackend.__abstractmethods__)}"
+    )
 
 
 def test_detect_backend_returns_tk(monkeypatch):

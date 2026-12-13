@@ -147,7 +147,6 @@ class FakeRunner:
 class TestDdcutilAdapter:
     def test_available_when_binary_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from metixel.shared.ddcutil_adapter import DdcutilAdapter
-        from metixel.shared.ports import DdcController
 
         monkeypatch.setattr(
             "metixel.shared.ddcutil_adapter.shutil.which",
@@ -155,7 +154,9 @@ class TestDdcutilAdapter:
         )
         adapter = DdcutilAdapter(runner=FakeRunner({}).__call__)
         assert adapter.available() is True
-        assert isinstance(adapter, DdcController)
+        # No isinstance(adapter, DdcController) here: DdcutilAdapter subclasses
+        # the Protocol explicitly, so the check passes by inheritance even with
+        # every method deleted — it would pin nothing.
 
     def test_detect_and_capabilities(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from metixel.shared.ddcutil_adapter import DdcutilAdapter
@@ -224,7 +225,11 @@ class TestDdcutilAdapter:
         )
         adapter = DdcutilAdapter(runner=runner)
         adapter.set_vcp(1, 0x10, 80)
-        assert any(c[1] == "setvcp" for c in runner.calls)
+        # Pin the full argv — code, value AND display selector — not just the
+        # subcommand.  The trailing --syslog/--disable-dynamic-sleep flags are
+        # pinned by their own dedicated tests.
+        assert len(runner.calls) == 1
+        assert runner.calls[0][1:6] == ["setvcp", "0x10", "80", "--display", "1"]
 
     def test_reset_factory(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from metixel.shared.ddcutil_adapter import DdcutilAdapter
@@ -240,7 +245,9 @@ class TestDdcutilAdapter:
         )
         adapter = DdcutilAdapter(runner=runner)
         adapter.reset_factory(1)
-        assert any(c[1] == "setvcp" and c[2] == "0x04" for c in runner.calls)
+        # Pin the full argv (factory-reset code 0x04, value 0x01, display).
+        assert len(runner.calls) == 1
+        assert runner.calls[0][1:6] == ["setvcp", "0x04", "0x01", "--display", "1"]
 
     def test_cache_dir_sets_xdg_cache_home(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
         """A configured cache_dir is passed to ddcutil as XDG_CACHE_HOME.

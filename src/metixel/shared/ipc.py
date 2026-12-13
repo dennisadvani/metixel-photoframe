@@ -26,7 +26,8 @@ class ControlMessage:
     """A JSON-serializable control message."""
 
     # "next", "prev", "pause", "resume", "toggle_pause",
-    # "switch_album", "screen_off", "screen_on"
+    # "switch_album", "screen_off", "screen_on",
+    # "show_item" (args: {"id": <media id>, "path": <original path>})
     cmd: str
     args: dict[str, Any] = field(default_factory=dict)
 
@@ -124,6 +125,18 @@ class IPCClient:
             self._socket.sendto(data, self._socket_path)
             logger.debug("IPC sent: %s", message.cmd)
             return True
+        except OSError as exc:
+            # The frontend is not listening: the socket file does not exist yet, or it
+            # went away the moment a restart began.  That describes the device, not a
+            # fault in the message, and the traceback made every restart read as the IPC
+            # layer crashing.
+            logger.info(
+                "Frontend is not listening on %s — dropped %s (%s)",
+                self._socket_path,
+                message.cmd,
+                exc.strerror or exc,
+            )
+            return False
         except Exception:
             logger.exception("Failed to send IPC message: %s", message.cmd)
             return False

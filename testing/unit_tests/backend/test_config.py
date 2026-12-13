@@ -696,13 +696,15 @@ class TestResolveWatchPaths:
         assert Path("/legacy/path/") in paths
 
     def test_default_watch_paths(self) -> None:
-        """Default config has 3 enabled watch paths, resolved to the base dir."""
+        """Default config has 4 enabled watch paths, resolved to the base dir."""
         from metixel.shared.config import Config, resolve_watch_paths
 
         cfg = Config()
         base = Path("/opt/metixel")
         paths = resolve_watch_paths(cfg, base_dir=str(base))
-        assert len(paths) == 3
+        # landscape, immich sync, google photos sync, my_media
+        assert len(paths) == 4
+        assert base / "media/sync/google_photos" in paths
         # All default paths are relative → resolved under the base dir
         assert all(str(p).startswith(str(base)) for p in paths)
 
@@ -780,3 +782,254 @@ class TestScheduleTimeValidation:
         values = {"schedule_on_time": ""}
         Config().update("display", values)
         assert values == {"schedule_on_time": ""}
+
+
+# ── Web section security validation ─────────────────────────────────────
+
+
+class TestWebSectionSanitisation:
+    """``web.port`` and the ``web.ssl_*_path`` keys feed a root-executed
+    nginx config and filesystem writes, so a malformed or hostile
+    ``PUT /api/config/web`` must never persist them — an invalid value is
+    replaced by the previous (or default) one with a warning."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "8080; ssl_certificate /etc/shadow;",
+            "abc",
+            "",
+            None,
+            70000,
+            0,
+            -1,
+            ["8080"],
+            {"p": 8080},
+        ],
+    )
+    def test_invalid_port_never_persisted(self, raw):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update("web", {"port": raw})
+        # Invalid with nothing to fall back to → built-in default.
+        assert config.web["port"] == 8080
+        # Invalid with a valid previous value → that value is kept.
+        config.update("web", {"port": 9443})
+        config.update("web", {"port": raw})
+        assert config.web["port"] == 9443
+
+    def test_valid_port_passes_through(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update("web", {"port": 8443})
+        assert config.web["port"] == 8443
+        # Numeric strings are normalised to int.
+        config.update("web", {"port": "9443"})
+        assert config.web["port"] == 9443
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "/etc/passwd",
+            "../outside.pem",
+            "certs/../../evil.pem",
+            "a/..",
+            "",
+            "   ",
+            None,
+            42,
+            ["certs/x.pem"],
+            {"p": "certs/x.pem"},
+        ],
+    )
+    def test_unsafe_cert_paths_never_persisted(self, raw):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update("web", {"ssl_cert_path": "certs/mine.crt", "ssl_key_path": "certs/mine.key"})
+        config.update("web", {"ssl_cert_path": raw})
+        assert config.web["ssl_cert_path"] == "certs/mine.crt"
+        config.update("web", {"ssl_key_path": raw})
+        assert config.web["ssl_key_path"] == "certs/mine.key"
+
+    def test_valid_relative_paths_pass_through(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update(
+            "web", {"ssl_cert_path": "certs/sub/my cert.crt", "ssl_key_path": "certs/k.pem"}
+        )
+        assert config.web["ssl_cert_path"] == "certs/sub/my cert.crt"
+        assert config.web["ssl_key_path"] == "certs/k.pem"
+
+    def test_replace_sanitises_web_section(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        data = config.to_dict()
+        data["web"]["port"] = "8080; evil"
+        data["web"]["ssl_cert_path"] = "/etc/ssl/evil.pem"
+        config.replace(data)
+        assert config.web["port"] == 8080
+        assert config.web["ssl_cert_path"] == "certs/server.crt"
+
+    def test_unrelated_web_keys_untouched(self):
+        from metixel.shared.config import Config
+
+        config = Config()
+        config.update(
+            "web",
+            {"https_enabled": True, "redirect_http_to_https": True, "ssl_cert_cn": "frame.local"},
+        )
+        assert config.web["https_enabled"] is True
+        assert config.web["redirect_http_to_https"] is True
+        assert config.web["ssl_cert_cn"] == "frame.local"
+
+
+class TestRetiredKeys:
+    """Settings dropped from the schema are removed from config files on load."""
+
+    def test_picker_credentials_are_stripped_and_saved(self, tmp_path: Path) -> None:
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "sync": {
+                        "google_photos": {
+                            "enabled": True,
+                            "mode": "picker",
+                            "client_id": "id.apps.googleusercontent.com",
+                            "client_secret": "s3cret",
+                            "refresh_token": "1//token",
+                            "shared_album_url": "https://photos.app.goo.gl/abc",
+                        }
+                    }
+                }
+            )
+        )
+
+        config = Config.load(path)
+
+        gp = config.sync["google_photos"]
+        for key in ("mode", "client_id", "client_secret", "refresh_token"):
+            assert key not in gp
+        assert gp["enabled"] is True
+        # The legacy single link is migrated into the albums list, not kept.
+        assert gp["shared_album_url"] == ""
+        assert gp["albums"] == [
+            {"url": "https://photos.app.goo.gl/abc", "album_key": "", "title": ""}
+        ]
+        # The secrets are gone from disk too, not just from memory.
+        on_disk = path.read_text()
+        assert "s3cret" not in on_disk
+        assert "1//token" not in on_disk
+
+    def test_legacy_album_url_migrates_once(self, tmp_path: Path) -> None:
+        """The single shared_album_url becomes one row of the albums list, and
+        a second load leaves it alone."""
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {"sync": {"google_photos": {"shared_album_url": "https://photos.app.goo.gl/x"}}}
+            )
+        )
+
+        first = Config.load(path)
+        gp = first.sync["google_photos"]
+        assert gp["shared_album_url"] == ""
+        assert [row["url"] for row in gp["albums"]] == ["https://photos.app.goo.gl/x"]
+
+        # Reloading the saved file must not migrate anything twice.
+        second = Config.load(path)
+        gp2 = second.sync["google_photos"]
+        assert len(gp2["albums"]) == 1
+        assert gp2["shared_album_url"] == ""
+
+    def test_existing_albums_list_is_not_overwritten_by_migration(self, tmp_path: Path) -> None:
+        """A config that already has rows keeps them even if a stale legacy
+        key lingers."""
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "sync": {
+                        "google_photos": {
+                            "albums": [{"url": "https://photos.app.goo.gl/a"}],
+                            "shared_album_url": "https://photos.app.goo.gl/legacy",
+                        }
+                    }
+                }
+            )
+        )
+
+        config = Config.load(path)
+        gp = config.sync["google_photos"]
+        assert [row["url"] for row in gp["albums"]] == ["https://photos.app.goo.gl/a"]
+
+    def test_retired_row_enabled_key_is_stripped_once(self, tmp_path: Path) -> None:
+        """Rows saved by the removed per-album toggle carry an ``enabled``
+        key that nothing reads any more; loading drops it and re-saves, so
+        config.json stops carrying a dead key — and a second load changes
+        nothing."""
+        import json
+
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "sync": {
+                        "google_photos": {
+                            "albums": [
+                                {
+                                    "url": "https://photos.app.goo.gl/a",
+                                    "album_key": "KEY1",
+                                    "title": "Holiday",
+                                    "enabled": True,
+                                }
+                            ]
+                        }
+                    }
+                }
+            )
+        )
+
+        config = Config.load(path)
+        row = config.sync["google_photos"]["albums"][0]
+        assert "enabled" not in row
+        assert row["url"] == "https://photos.app.goo.gl/a"
+
+        # The re-save must have cleaned the file, not just memory.
+        on_disk = json.loads(path.read_text())
+        assert "enabled" not in on_disk["sync"]["google_photos"]["albums"][0]
+
+        # A second load finds nothing to do.
+        mtime = path.stat().st_mtime_ns
+        Config.load(path)
+        assert path.stat().st_mtime_ns == mtime
+
+    def test_clean_config_is_not_rewritten(self, tmp_path: Path) -> None:
+        from metixel.shared.config import Config
+
+        path = tmp_path / "config.json"
+        Config().save(path)
+        before = path.stat().st_mtime_ns
+
+        Config.load(path)
+
+        assert path.stat().st_mtime_ns == before

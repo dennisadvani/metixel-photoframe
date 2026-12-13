@@ -67,11 +67,12 @@ class FakeHttpGateway:
         params=None,
         stream: bool = False,
         timeout=None,
+        verify=None,
     ):
         self.calls.append(("GET", url, params))
         return self._resolve("GET", url, params)
 
-    def post(self, url, *, headers=None, json=None, timeout=None):
+    def post(self, url, *, headers=None, json=None, timeout=None, verify=None):
         self.calls.append(("POST", url, json))
         return self._resolve("POST", url, json)
 
@@ -86,7 +87,12 @@ class FakeHttpGateway:
 
 class TestImmichSyncer:
     @staticmethod
-    def _make_syncer(tmp_path: Path, http: FakeHttpGateway, immich: dict | None = None):
+    def _make_syncer(
+        tmp_path: Path,
+        http: FakeHttpGateway,
+        immich: dict | None = None,
+        pipeline: Any = None,
+    ):
         from metixel.backend.state import StateManager
         from metixel.backend.sync.immich import ImmichSyncer
         from metixel.shared.config import Config
@@ -103,7 +109,7 @@ class TestImmichSyncer:
         config.save(config_path)
 
         state = StateManager(config_path, tmp_path / "run")
-        return ImmichSyncer(state, http=http)
+        return ImmichSyncer(state, http=http, pipeline=pipeline)
 
     @staticmethod
     def _route_assets(http: FakeHttpGateway, assets: list[dict[str, Any]]) -> None:
@@ -292,6 +298,59 @@ class TestImmichSyncer:
         assert (tmp_path / "root_stray.jpg").exists()  # root untouched
         assert (album_dir / "immich_a1.jpg").exists()
 
+    def test_strict_sync_leaves_a_photo_the_frame_is_still_processing(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A mirror delete must not yank a file out from under the optimiser.
+
+        Deleting under a live reader is what the intermittent stale-folder failure came from:
+        on the frame's network-mounted data tree the open file is renamed aside inside its
+        own folder until the handle closes, so the folder just emptied refuses to go away.
+        The next cycle, seconds later, finds it idle.
+        """
+
+        class HeldPipeline:
+            def __init__(self, held: Path) -> None:
+                self.held = held
+                self.forgotten: list[list[Path]] = []
+
+            def active_paths(self) -> set[Path]:
+                return {self.held}
+
+            def forget_paths(self, paths: Any) -> int:
+                batch = list(paths)
+                self.forgotten.append(batch)
+                return len(batch)
+
+        http = FakeHttpGateway()
+        self._route_assets(http, [{"id": "a1", "originalPath": "/x/1.jpg"}])
+        http.route(
+            "GET",
+            "/api/assets/a1/original",
+            FakeResponse(status_code=200, iter_chunks=(b"NEW",)),
+        )
+        album_dir = tmp_path / "album_abc"
+        held = album_dir / "immich_busy.jpg"
+        held.parent.mkdir(parents=True)
+        held.write_bytes(b"READING")
+        (album_dir / "immich_idle.jpg").write_bytes(b"IDLE")
+
+        syncer = self._make_syncer(
+            tmp_path,
+            http,
+            immich={"albums": [{"id": "abc", "name": "Holiday"}], "strict_sync": True},
+            pipeline=HeldPipeline(held),
+        )
+        monkeypatch.setattr(syncer, "_check_disk_space", lambda _p: None)
+
+        result = syncer._do_sync()
+
+        assert result.success, result.errors
+        assert held.exists(), "the optimiser has this file open"
+        assert not (album_dir / "immich_idle.jpg").exists(), "an idle file is still pruned"
+        assert result.deleted == 1
+        assert result.deferred == 1
+
     # -- Legacy single-album migration --------------------------------------
 
     def test_migrate_legacy_layout_moves_root_files(self, tmp_path: Path, monkeypatch) -> None:
@@ -347,12 +406,14 @@ class _ChunkThenHttpError(FakeResponse):
         self._status = status
 
     def iter_content(self, chunk_size: int = 1):
-        from types import SimpleNamespace
-
         import requests
 
         yield b"partial"
-        raise requests.exceptions.HTTPError(response=SimpleNamespace(status_code=self._status))
+        # A real Response, not a stand-in: HTTPError is typed against
+        # requests.Response, and the code under test reads response.status_code.
+        response = requests.Response()
+        response.status_code = self._status
+        raise requests.exceptions.HTTPError(response=response)
 
 
 class TestDownloadTempCleanup:
@@ -448,3 +509,34 @@ class TestRunDirFiles:
         assert syncer.get_last_result() is not None
         syncer._clear_progress()
         assert not (run_dir / "immich_sync_progress.json").exists()
+
+
+class TestImmichSslVerification:
+    """The TLS verify kwargs: strict system trust by default, an uploaded CA
+    when selected, and the opt-in ``ssl_relaxed`` toggle skipping it."""
+
+    def _kwargs(self, tmp_path: Path, immich: dict) -> dict:
+        syncer = TestImmichSyncer._make_syncer(tmp_path, FakeHttpGateway(), immich)
+        kwargs: dict[str, Any] = syncer._verify_kwargs()
+        return kwargs
+
+    def test_default_verifies_against_system_trust(self, tmp_path: Path) -> None:
+        # No kwargs at all → requests' default (system trust, verification on).
+        assert self._kwargs(tmp_path, {}) == {}
+
+    def test_selected_ca_is_passed_as_verify_path(self, tmp_path: Path, monkeypatch) -> None:
+        import metixel.backend.sync.immich as immich_mod
+
+        monkeypatch.setattr(immich_mod, "resolve_ca_path", lambda name: f"/ca/{name}.pem")
+        kwargs = self._kwargs(tmp_path, {"ssl_ca_cert": "my-ca"})
+        assert kwargs == {"verify": "/ca/my-ca.pem"}
+
+    def test_relaxed_disables_verification(self, tmp_path: Path) -> None:
+        assert self._kwargs(tmp_path, {"ssl_relaxed": True}) == {"verify": False}
+
+    def test_relaxed_takes_precedence_over_ca(self, tmp_path: Path, monkeypatch) -> None:
+        import metixel.backend.sync.immich as immich_mod
+
+        monkeypatch.setattr(immich_mod, "resolve_ca_path", lambda name: f"/ca/{name}.pem")
+        kwargs = self._kwargs(tmp_path, {"ssl_relaxed": True, "ssl_ca_cert": "my-ca"})
+        assert kwargs == {"verify": False}

@@ -345,6 +345,36 @@ class NetworkController:
             # empty PIN is exactly the torn-down-in-progress case above.
             return bool(self._state == NetworkState.AP_ACTIVE and self._pin)
 
+    def stop_ap(self) -> bool:
+        """Bring the AP down *through* the controller, so a deliberate stop is not a "crash".
+
+        The monitor treats "hostapd is gone while I am in ``AP_ACTIVE``" as a fault — the
+        only exits it knows are a reconnect, the ``ap_max_duration_seconds`` timer, and a
+        connection attempt guarded by :meth:`begin_connection`.  A stop issued from the API
+        or a test fixture was none of those, so calling :func:`stop_ap_mode` directly made
+        the daemon write ``AP died unexpectedly — marking exhausted`` about a device doing
+        exactly what it was told to do, on top of a false WARNING it had no way to
+        distinguish from a genuine hostapd crash.
+
+        Leaving ``AP_ACTIVE`` under the same lock closes that window: the transition runs
+        the identical side effects (stop hostapd, clear the PIN) and logs the ordinary
+        ``ap_active → ap_exhausted`` state change instead.  The terminal outcome is
+        deliberately unchanged — ``AP_EXHAUSTED`` is intended behaviour, and only a live
+        upstream connection or another :meth:`force_ap_active` re-arms the portal.
+        """
+        with self._lock:
+            if self._state == NetworkState.AP_ACTIVE:
+                self._transition_to(NetworkState.AP_EXHAUSTED)
+                return True
+            # The controller never raised this AP, but something else did (hostapd left up
+            # across a reboot, a manual ``systemctl start``, a previous process).  Take it
+            # down anyway: an AP the state machine does not own is an AP whose PIN nobody
+            # can validate, and it blocks wlan0 from rejoining a network.
+            if is_ap_mode_active():
+                logger.info("AP up while controller is %s — stopping it", self._state.value)
+                return _stop_ap()
+            return True
+
     def _is_ethernet_connected(self) -> bool:
         """Check specifically for an active Ethernet connection.
 

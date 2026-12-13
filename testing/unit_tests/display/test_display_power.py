@@ -27,13 +27,19 @@ from unittest.mock import patch
 
 import pytest
 
-from metixel.display.hardware import DisplayPower
+from metixel.display.hardware import DisplayPower, WlrOutput
 
 
-class _FakeWlr:
-    """Stand-in for ``WlrOutput`` that records calls."""
+class _FakeWlr(WlrOutput):
+    """Stand-in for ``WlrOutput`` that records calls instead of shelling out.
+
+    Subclasses the real class — its ``__init__`` is inert (a lock and a
+    cached output name) — so instances satisfy ``DisplayPower``'s ``WlrOutput``
+    annotation without ``type: ignore``.  Only ``set_power`` is overridden.
+    """
 
     def __init__(self, succeed: bool) -> None:
+        super().__init__()
         self.succeed = succeed
         self.calls: list[bool] = []
 
@@ -110,7 +116,7 @@ class TestTierOrdering:
         never be reached, reproducing the original bug.
         """
         wlr = _FakeWlr(succeed=True)
-        power = DisplayPower(wlr)  # type: ignore[arg-type]
+        power = DisplayPower(wlr)
 
         with patch.object(DisplayPower, "_drm_dpms", return_value=True) as drm:
             power.set(False)
@@ -124,7 +130,7 @@ class TestTierOrdering:
     def test_wlr_randr_is_the_fallback_when_dpms_fails(self) -> None:
         """A non-cage Wayland session still has wlr-randr available."""
         wlr = _FakeWlr(succeed=True)
-        power = DisplayPower(wlr)  # type: ignore[arg-type]
+        power = DisplayPower(wlr)
 
         with patch.object(DisplayPower, "_drm_dpms", return_value=False):
             power.set(False)
@@ -134,7 +140,7 @@ class TestTierOrdering:
     def test_wlr_randr_receives_bool_not_state_string(self) -> None:
         """``WlrOutput.set_power`` takes a bool."""
         wlr = _FakeWlr(succeed=True)
-        power = DisplayPower(wlr)  # type: ignore[arg-type]
+        power = DisplayPower(wlr)
 
         with patch.object(DisplayPower, "_drm_dpms", return_value=False):
             power.set(True)
@@ -237,7 +243,7 @@ class TestLatchedWakeTarget:
         panel = _connector(drm_root, "card1-HDMI-A-2", enabled="enabled", edid=256)
         run = _fake_run_factory({phantom: False, panel: True})
 
-        power = DisplayPower(_FakeWlr(succeed=True))  # type: ignore[arg-type]
+        power = DisplayPower(_FakeWlr(succeed=True))
         cards = [str(phantom), str(panel)]
 
         with (
@@ -266,7 +272,7 @@ class TestLatchedWakeTarget:
         """A failed wake must not forget which panel to retry."""
         panel = _connector(drm_root, "card1-HDMI-A-2", enabled="enabled", edid=256)
         run = _fake_run_factory({panel: True})
-        power = DisplayPower(_FakeWlr(succeed=False))  # type: ignore[arg-type]
+        power = DisplayPower(_FakeWlr(succeed=False))
 
         with (
             patch("metixel.display.hardware.glob.glob", return_value=[str(panel)]),

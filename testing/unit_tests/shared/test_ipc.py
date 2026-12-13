@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from metixel.shared.ipc import DEFAULT_SOCKET_PATH, ControlMessage, IPCServer
+from metixel.shared.ipc import DEFAULT_SOCKET_PATH, ControlMessage, IPCClient, IPCServer
 
 # ---------------------------------------------------------------------------
 # ControlMessage serialization
@@ -85,18 +86,25 @@ class TestIPCServer:
         server = IPCServer(socket_path="/tmp/test.sock")
         assert server._socket_path == "/tmp/test.sock"
 
-    def test_start_noop_on_windows(self) -> None:
-        """start() should silently succeed even without AF_UNIX."""
-        server = IPCServer(socket_path="/nonexistent/path.sock")
-        # Should not raise — on Windows it's a no-op, on Linux it may
-        # fail if the directory doesn't exist, but we just want no crash.
-        try:
-            server.start()
-        except OSError:
-            # Expected on Linux if /nonexistent doesn't exist
-            pass
-        finally:
-            server.stop()
+    def test_start_noop_without_af_unix(self, monkeypatch, tmp_path) -> None:
+        """Without AF_UNIX (Windows), start() must be a silent no-op.
+
+        The Windows branch is exercised on ANY platform by removing
+        ``AF_UNIX`` from the socket module, so the no-op contract is
+        genuinely tested here rather than assumed.  The Unix branch
+        (start() binds a real socket under a temp dir, stop() cleans it
+        up) is pinned by :meth:`test_start_stop_lifecycle`.
+        """
+        import socket as sock_mod
+
+        monkeypatch.delattr(sock_mod, "AF_UNIX")
+        sock_path = tmp_path / "nested" / "control.sock"
+        server = IPCServer(socket_path=str(sock_path))
+        server.start()
+        server.stop()  # must also be safe after a no-op start
+        assert server._socket is None
+        assert not sock_path.exists()
+        assert not sock_path.parent.exists(), "a no-op start() must not create directories"
 
     def test_poll_returns_none_when_not_started(self) -> None:
         server = IPCServer()
@@ -127,3 +135,42 @@ class TestIPCServer:
             assert sock_path.exists()
             server.stop()
             assert not sock_path.exists()
+
+
+class TestClientWithoutAListener:
+    """A frontend that is not running is a state of the device, not a crashed IPC layer.
+
+    The backend sends control messages while the frontend may be starting, restarting or
+    gone.  Every one of those moments used to write a traceback into the log, which is the
+    shape a real IPC fault has, so a routine restart looked like one.
+    """
+
+    def test_send_reports_the_missing_listener_without_a_traceback(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = IPCClient(socket_path=str(tmp_path / "frontend.sock"))
+
+        with caplog.at_level(logging.DEBUG, logger="metixel.shared.ipc"):
+            assert client.send(ControlMessage(cmd="next")) is False
+
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not [r for r in caplog.records if r.exc_info]
+        assert any("not listening" in r.getMessage() for r in caplog.records)
+
+    def test_a_listening_frontend_still_receives_the_message(self, tmp_path: Path) -> None:
+        """The quiet path must not hide a working channel behind it."""
+        import socket as sock_mod
+
+        if not hasattr(sock_mod, "AF_UNIX"):
+            pytest.skip("AF_UNIX not available on this platform")
+
+        sock_path = tmp_path / "frontend.sock"
+        server = IPCServer(socket_path=str(sock_path))
+        server.start()
+        client = IPCClient(socket_path=str(sock_path))
+        try:
+            assert client.send(ControlMessage(cmd="pause")) is True
+            received = server.poll()
+            assert received is not None and received.cmd == "pause"
+        finally:
+            server.stop()

@@ -26,6 +26,13 @@ class PlaylistControllerMixin(BaseEngineState):
         self._all_items = list(items)
         self._queue = list(items)
 
+        # Forget the "already reported" notes for files this playlist no longer carries:
+        # a file that comes back must be reportable again, and the set must not grow for
+        # the lifetime of the process.  Anything still queued keeps its note, so a
+        # hot-reload during a stall does not re-announce the same missing slide.
+        queued = {str(i.cached_path) for i in items} | {str(i.original_path) for i in items}
+        self._off_disk_slides &= queued
+
         # Stop any running video before replacing the queue.
         if self._video_state != _VIDEO_IDLE:
             self._video_stop()

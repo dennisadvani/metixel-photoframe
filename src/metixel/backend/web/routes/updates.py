@@ -152,25 +152,6 @@ def rollback():
         return jsonify({"status": "error", "message": str(exc)}), 500
 
 
-@updates_bp.route("/apt-upgrade", methods=["POST"])
-def apt_upgrade():
-    """Run a full OS ``apt update && apt upgrade`` and reboot afterwards.
-
-    Runs in a detached background thread (the reboot kills this process).
-    Returns immediately with ``{"status": "ok"}``.
-    """
-    try:
-        mgr = _get_update_manager()
-        result = mgr.apt_upgrade()
-        status_code = 200 if result.get("status") == "ok" else 400
-        return jsonify(result), status_code
-    except RuntimeError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 503
-    except Exception as exc:
-        logger.exception("apt upgrade failed")
-        return jsonify({"status": "error", "message": str(exc)}), 500
-
-
 @updates_bp.route("/auto-update", methods=["PUT"])
 def set_auto_update():
     """Configure the weekly auto-update schedule.

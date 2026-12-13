@@ -74,10 +74,19 @@ def test_renderer_passes_refresh_and_rotation(tmp_path, fake_backend, monkeypatc
 
 
 def test_renderer_defaults_when_omitted(tmp_path, fake_backend, monkeypatch):
-    """create() defaults refresh_rate/rotation to 0 when config omits them."""
-    from metixel.frontend.renderer import FrontendRenderer
+    """create() receives 0 when the display config genuinely lacks the keys.
 
-    config_path = _write_config(tmp_path, {})  # no new keys
+    A config FILE can never omit them: ``Config.load`` deep-merges the file
+    over ``DEFAULT_CONFIG``, which contains ``refresh_rate: 0`` and
+    ``rotation: 0`` — so writing the file without the keys would exercise the
+    merge, not the renderer's ``.get(..., 0)`` fallback.  Injecting a Config
+    object with the keys actually removed is the only way to pin that
+    defensive default.
+    """
+    from metixel.frontend.renderer import FrontendRenderer
+    from metixel.shared.config import DEFAULT_CONFIG, Config
+
+    config_path = _write_config(tmp_path, {})
 
     monkeypatch.setattr(
         "metixel.frontend.renderer.PresentationEngine",
@@ -101,6 +110,10 @@ def test_renderer_defaults_when_omitted(tmp_path, fake_backend, monkeypatch):
     )
 
     renderer = FrontendRenderer(config_path, backend=fake_backend)
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    del cfg["display"]["refresh_rate"]
+    del cfg["display"]["rotation"]
+    renderer._config = Config(cfg)
     renderer.run()
 
     _, kwargs = fake_backend.create.call_args

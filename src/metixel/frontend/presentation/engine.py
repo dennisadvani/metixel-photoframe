@@ -99,6 +99,9 @@ class PresentationEngine(
 
         # --- Rate-limited warnings ---
         self._transition_stall_logged: bool = False
+        #: Slides already reported as missing from disk, so the message is one line
+        #: per file rather than one per frame.
+        self._off_disk_slides: set[str] = set()
 
         # --- Non-blocking video state machine ---
         self._video_state: int = _VIDEO_IDLE

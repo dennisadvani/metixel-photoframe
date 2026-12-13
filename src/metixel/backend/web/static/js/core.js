@@ -418,6 +418,73 @@ export function closeDrawer() {
 // never needs to import page modules (avoids circular imports).
 var _pageLoaders = {};
 
+// The page currently shown (updated by navigateTo).
+var _currentPage = "dashboard";
+
+// -- Card Sub-Navigation ----------------------------------------------------
+
+// Auto-build a sub-list of card jump links under each sidebar nav item, for
+// pages with two or more cards.  Labels come from each card's <h2>, so the
+// sub-nav stays in sync with the template automatically.  Sub-list links use
+// the existing `#page/card` deep-link shape (scroll + flash via navigateTo).
+function buildSubLists() {
+    document.querySelectorAll('.nav-drawer nav a[data-page]').forEach(function (link) {
+        var page = link.dataset.page;
+        var section = document.getElementById("page-" + page);
+        if (!section) return;
+        var cards = section.querySelectorAll("div[id^='card-']");
+        if (cards.length < 2) return;
+        var sublist = document.createElement("div");
+        sublist.className = "nav-sublist";
+        sublist.dataset.for = page;
+        var ul = document.createElement("ul");
+        cards.forEach(function (card) {
+            var heading = card.querySelector("h2");
+            var label = heading ? heading.textContent.trim() : card.id;
+            var cardToken = card.id.replace(/^card-/, "");
+            var li = document.createElement("li");
+            var a = document.createElement("a");
+            a.href = "#" + page + "/" + cardToken;
+            a.dataset.card = cardToken;
+            a.textContent = label;
+            li.appendChild(a);
+            ul.appendChild(li);
+        });
+        sublist.appendChild(ul);
+        link.insertAdjacentElement("afterend", sublist);
+        link.setAttribute("aria-expanded", "false");
+    });
+}
+buildSubLists();
+
+/** The page name currently shown by the SPA. */
+export function getCurrentPage() {
+    return _currentPage;
+}
+
+/** Whether the given page has a card sub-list in the sidebar. */
+export function hasSubList(page) {
+    return !!document.querySelector('.nav-sublist[data-for="' + page + '"]');
+}
+
+/** Whether the given page's card sub-list is currently expanded. */
+export function isSubListOpen(page) {
+    var el = document.querySelector('.nav-sublist[data-for="' + page + '"]');
+    return !!el && el.classList.contains("open");
+}
+
+/**
+ * Expand or collapse a page's card sub-list (and keep the nav link's
+ * `aria-expanded` in sync).  No-op for pages without a sub-list.
+ */
+export function setSubListOpen(page, open) {
+    var el = document.querySelector('.nav-sublist[data-for="' + page + '"]');
+    if (!el) return;
+    el.classList.toggle("open", open);
+    var link = document.querySelector('.nav-drawer nav a[data-page="' + page + '"]');
+    if (link) link.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
 /**
  * Register a page loader with the SPA router.
  * @param {string} page - Page name (matches the `data-page` / `#hash`).
@@ -513,6 +580,20 @@ export function navigateTo(page, cardId) {
     document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
     const target = document.getElementById(`page-${page}`);
     if (target) target.classList.add("active");
+    _currentPage = page;
+
+    // Expand the active page's card sub-list, collapse the others.
+    document.querySelectorAll(".nav-sublist").forEach((el) => {
+        setSubListOpen(el.dataset.for, el.dataset.for === page);
+    });
+
+    // Highlight the deep-linked card in the sub-list (if any).
+    document.querySelectorAll(".nav-sublist a.active").forEach((a) => a.classList.remove("active"));
+    if (cardId) {
+        var token = String(cardId).replace(/^card-/, "");
+        var subLink = document.querySelector('.nav-sublist[data-for="' + page + '"] a[data-card="' + token + '"]');
+        if (subLink) subLink.classList.add("active");
+    }
 
     // Load page data via the registry
     const loader = _pageLoaders[page];
@@ -620,13 +701,20 @@ export function escapeHtml(text) {
  * @param {string} isoStr
  * @returns {string}
  */
-export function timeAgo(isoStr) {
-    var then = Date.parse(isoStr);
-    if (isNaN(then)) return "";
+/**
+ * "Ns ago" / "Nm ago" / "Nh Mm ago" / "Nd ago" for an ISO-8601 string or an
+ * epoch timestamp in seconds (what the sync status files carry).  Returns ""
+ * when the value is missing or unparseable.
+ */
+export function timeAgo(when) {
+    var then = typeof when === "number" ? when * 1000 : Date.parse(when);
+    if (isNaN(then) || !then) return "";
     var seconds = Math.max(0, Math.floor((Date.now() - then) / 1000));
     if (seconds < 60) return seconds + "s ago";
     if (seconds < 3600) return Math.floor(seconds / 60) + "m ago";
-    if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago";
+    if (seconds < 86400) {
+        return Math.floor(seconds / 3600) + "h " + Math.floor((seconds % 3600) / 60) + "m ago";
+    }
     return Math.floor(seconds / 86400) + "d ago";
 }
 
@@ -636,6 +724,18 @@ export function timeAgo(isoStr) {
 var _apiConnected = true;
 var _apiErrorCount = 0;
 var _apiLastErrorTime = 0;
+// Message from the most recent non-2xx API response (the body's ``error``),
+// so a caller that got ``null`` back can still say *why* — see apiLastError().
+var _apiLastErrorMessage = "";
+
+/**
+ * The error message from the most recent failed API call, or "" if the last
+ * failure carried none (network error, auth redirect).  Read it straight
+ * after a call returns null; any later call may overwrite it.
+ */
+export function apiLastError() {
+    return _apiLastErrorMessage;
+}
 
 // Optional handler invoked when an API call returns 401/403 (auth required
 // or session expired).  main.js registers this to show the login gate.
@@ -687,6 +787,7 @@ async function _parseJsonOrNull(res) {
  * the right side effect: auth overlay, disconnect overlay, or just a log.
  */
 async function _handleApiFailure(method, path, res) {
+    _apiLastErrorMessage = "";
     if (res.status === 401 || res.status === 403) {
         _handleAuthFailure(path, res.status);
         return null;
@@ -699,6 +800,7 @@ async function _handleApiFailure(method, path, res) {
     }
     // Ordinary error (400/404/409/429/500, or a backend-reported upstream
     // failure).  The backend answered, so we are connected.
+    _apiLastErrorMessage = (body && (body.error || body.message)) || "";
     console.warn(
         "API %s %s returned %s: %s",
         method, path, res.status,
@@ -708,15 +810,52 @@ async function _handleApiFailure(method, path, res) {
     return null;
 }
 
+// Reconnect-reload cooldown: the dashboard polls every few seconds, so a
+// flaky link — or a browser-side rewrite of requests, e.g. a cached
+// redirect or an extension rule — can make the connection overlay flicker
+// repeatedly, and reloading on EVERY reconnect turns that into a reload
+// storm (measured: 186 navigations in 30 s under 50 % API failure; 4 with
+// the cooldown).  Reload at most once per cooldown window; intermediate
+// reconnects just clear the overlay and keep the session.
+//
+// The timestamp lives in sessionStorage, NOT a module variable: a reload
+// wipes the module context, so an in-memory stamp re-arms on every page and
+// the storm simply continues across reloads.
+var RECONNECT_RELOAD_COOLDOWN_MS = 20000;
+
+function _lastReconnectReloadRead() {
+    try {
+        return (
+            parseInt(sessionStorage.getItem("metixel-last-reconnect-reload") || "0", 10) || 0
+        );
+    } catch (err) {
+        return 0; // storage unavailable — degrade to no cooldown
+    }
+}
+
+function _lastReconnectReloadWrite(when) {
+    try {
+        sessionStorage.setItem("metixel-last-reconnect-reload", String(when));
+    } catch (err) {
+        // Storage unavailable — nothing sensible left to do.
+    }
+}
+
 function _apiUpdateConnectionStatus(ok) {
     var overlay = document.getElementById("connection-overlay");
     if (!overlay) return;
     if (ok) {
         // Reconnected after being disconnected — reload the page
-        // to pick up fresh state (playlist, config, dashboard data).
+        // to pick up fresh state (playlist, config, dashboard data),
+        // subject to the cooldown so a flickering link cannot storm
+        // the tab.
         if (overlay.style.display === "flex") {
-            window.location.reload();
-            return;
+            var now = Date.now();
+            if (now - _lastReconnectReloadRead() >= RECONNECT_RELOAD_COOLDOWN_MS) {
+                _lastReconnectReloadWrite(now);
+                window.location.reload();
+                return;
+            }
         }
         overlay.style.display = "none";
         _apiConnected = true;
@@ -743,6 +882,7 @@ export async function apiGet(path) {
             console.warn("API unreachable (backend may be restarting):", err.message);
             _apiLastErrorTime = now;
         }
+        _apiLastErrorMessage = "";
         _apiUpdateConnectionStatus(false);
         return null;
     }
@@ -767,6 +907,7 @@ export async function apiPut(path, data) {
             console.warn("API unreachable (backend may be restarting):", err.message);
             _apiLastErrorTime = now;
         }
+        _apiLastErrorMessage = "";
         _apiUpdateConnectionStatus(false);
         return null;
     }
@@ -791,6 +932,7 @@ export async function apiPost(path, data) {
             console.warn("API unreachable (backend may be restarting):", err.message);
             _apiLastErrorTime = now;
         }
+        _apiLastErrorMessage = "";
         _apiUpdateConnectionStatus(false);
         return null;
     }

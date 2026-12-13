@@ -17,8 +17,9 @@ Why :class:`typing.Protocol`?
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "IrSocket",
     "DisplayDriver",
     "DdcController",
+    "MediaPipeline",
     "Ports",
 ]
 
@@ -72,6 +74,7 @@ class HttpGateway(Protocol):
         params: Mapping[str, Any] | None = None,
         stream: bool = False,
         timeout: Any = None,
+        verify: Any = None,
     ) -> HttpResponse: ...
 
     def post(
@@ -81,6 +84,7 @@ class HttpGateway(Protocol):
         headers: Mapping[str, str] | None = None,
         json: Any = None,
         timeout: Any = None,
+        verify: Any = None,
     ) -> HttpResponse: ...
 
 
@@ -215,6 +219,31 @@ class DdcController(Protocol):
 
     def reset_factory(self, display: int) -> None:
         """Restore the monitor to factory defaults (VCP 0x04)."""
+        ...
+
+
+# ── Media pipeline (internal collaborator) ──────────────────────────────────
+
+
+@runtime_checkable
+class MediaPipeline(Protocol):
+    """The optimisation pipeline, as the components that *remove* media see it.
+
+    Satisfied by :class:`metixel.backend.processing.optimisation_queue.OptimisationQueue`.
+    Not an external-system port — the queue is Metixel's own — but a syncer must not reach
+    into queue internals to coordinate with it, and a two-method contract keeps that
+    coordination testable.
+
+    The coordination exists because deleting media is not a private act on this device:
+    a strict album sync can unlink a photo the pipeline is reading at the same instant.
+    """
+
+    def active_paths(self) -> set[Path]:
+        """Paths a worker is inside right now — an open file, a live ffmpeg run."""
+        ...
+
+    def forget_paths(self, paths: Iterable[Path]) -> int:
+        """Drop queued-but-unstarted work for *paths*; returns how many were dropped."""
         ...
 
 

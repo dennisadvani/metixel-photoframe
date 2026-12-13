@@ -36,6 +36,10 @@
 #   * Interactive decisions (release channel, WiFi country) — setup only.
 #   * Anything requiring a reboot to *validate* (it may write boot config, but
 #     it reports REBOOT_REQUIRED rather than rebooting).
+#   * nginx / HTTPS host state — owned by scripts/nginx_apply.sh (invoked in
+#     §11).  That script also owns the port 80→8080 iptables redirect, whose
+#     presence is conditional on web.https_enabled: nginx owns port 80 when
+#     HTTPS is on, the redirect owns it when HTTPS is off.
 #
 # OFFLINE MODE (--offline)
 # ------------------------
@@ -95,7 +99,7 @@ for arg in "$@"; do
             exit 1
             ;;
         -h|--help)
-            sed -n '2,72p' "$0"
+            sed -n '2,77p' "$0"
             exit 0
             ;;
         *)
@@ -169,90 +173,6 @@ _online() { [ "${OFFLINE}" != "yes" ]; }
 # run is explicit about what it deliberately did not do.
 _skip_offline() {
     printf '  ~ offline: skipped — %s\n' "$*"
-}
-
-# Merge the NAT PREROUTING redirect into /etc/iptables/rules.v4 (the file
-# iptables-persistent replays at boot).  Written only when the rule is not
-# already present, so repeated runs are no-ops.
-#
-# Non-destructive, matching this script's rule #2:
-#   * no file            → write the stock tables (fresh image)
-#   * file has the rule  → no-op
-#   * file lacks it      → INSERT after the `*nat` header, so any other rules
-#                          the device already had are preserved.  Only when
-#                          there is no `*nat` table at all do we append one.
-_iptables_redirect_offline() {
-    local rules="/etc/iptables/rules.v4" rule
-    rule="-A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080"
-    if [ "${DRY_RUN}" = "yes" ]; then
-        printf '      [dry-run] write %s with %s\n' "${rules}" "${rule}"
-        CHANGES=$((CHANGES + 1))
-        return 0
-    fi
-    if [ -f "${rules}" ] && grep -qF -- "${rule}" "${rules}"; then
-        _same "iptables 80 → 8080 redirect (in ${rules})"
-        return 0
-    fi
-    _run mkdir -p /etc/iptables
-    if [ ! -f "${rules}" ]; then
-        cat > "${rules}" <<'IPTEOF'
-*nat
-:PREROUTING ACCEPT [0:0]
-:INPUT ACCEPT [0:0]
-:OUTPUT ACCEPT [0:0]
-:POSTROUTING ACCEPT [0:0]
--A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080
-COMMIT
-*filter
-:INPUT ACCEPT [0:0]
-:FORWARD ACCEPT [0:0]
-:OUTPUT ACCEPT [0:0]
-COMMIT
-IPTEOF
-        chmod 0644 "${rules}"
-        _plus "wrote ${rules} (80 → 8080 redirect)"
-        return 0
-    fi
-    # File exists without the rule — insert into the existing nat table.
-    # The rule must come AFTER the chain-policy declarations (:PREROUTING …):
-    # iptables-restore requires every chain to be declared before any rule that
-    # targets it, so we insert immediately before the nat table's COMMIT.
-    #
-    # Pure bash (read/printf) on purpose: `awk` is not part of the essential
-    # toolset and is not guaranteed in every environment this runs in (a
-    # constrained provisioning chroot), whereas a read loop needs no external
-    # command at all.
-    if grep -q '^\*nat' "${rules}"; then
-        local in_nat=0 inserted=0 line
-        : > "${rules}.metixel-new"
-        while IFS= read -r line || [ -n "${line}" ]; do
-            case "${line}" in
-                '*nat') in_nat=1 ;;
-                'COMMIT')
-                    if [ "${in_nat}" = "1" ] && [ "${inserted}" = "0" ]; then
-                        printf '%s\n' "${rule}" >> "${rules}.metixel-new"
-                        inserted=1
-                    fi
-                    in_nat=0
-                    ;;
-            esac
-            printf '%s\n' "${line}" >> "${rules}.metixel-new"
-        done < "${rules}"
-        mv -f "${rules}.metixel-new" "${rules}" \
-            && _plus "inserted 80 → 8080 redirect into ${rules} (existing rules preserved)"
-    else
-        cat >> "${rules}" <<'IPTEOF'
-
-*nat
-:PREROUTING ACCEPT [0:0]
-:INPUT ACCEPT [0:0]
-:OUTPUT ACCEPT [0:0]
-:POSTROUTING ACCEPT [0:0]
--A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080
-COMMIT
-IPTEOF
-        _plus "appended nat table with 80 → 8080 redirect to ${rules}"
-    fi
 }
 
 # Enable systemd linger by writing the marker file directly.  This is exactly
@@ -596,7 +516,7 @@ if [ -d /home/pi/.cache/ddcutil ]; then
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 4. Networking: WiFi power saving + 80→8080 redirect
+# 4. Networking: WiFi power saving
 # ═══════════════════════════════════════════════════════════════════════════
 echo "== Networking =="
 # Pi 3 WiFi is unreliable with power saving on (failed beacons, dropped
@@ -607,33 +527,12 @@ _ensure_file /etc/NetworkManager/conf.d/wifi-powersave-off.conf 0644 <<'EOF'
 wifi.powersave = 2
 EOF
 
-# Redirect port 80 → 8080 so the dashboard is reachable without a port number
-# and captive-portal detection works.  The Flask app binds 8080 as user pi.
-#
-# Online this is applied live via iptables and saved by netfilter-persistent.
-# Offline iptables would edit the BUILD host's netfilter, so we write the same
-# rule into iptables-persistent's rules file instead — the file the target
-# replays at boot.
-if _online; then
-    if iptables -t nat -C PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080 2>/dev/null; then
-        _same "iptables 80 → 8080 redirect"
-    else
-        if [ "${DRY_RUN}" = "yes" ]; then
-            printf '      [dry-run] add iptables 80 → 8080 redirect\n'
-            CHANGES=$((CHANGES + 1))
-        else
-            if iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080; then
-                _plus "added iptables 80 → 8080 redirect"
-                netfilter-persistent save >/dev/null 2>&1 \
-                    || _warn "could not persist iptables rule (netfilter-persistent)"
-            else
-                _fail "could not add iptables 80 → 8080 redirect"
-            fi
-        fi
-    fi
-else
-    _iptables_redirect_offline
-fi
+# NOTE: the port 80→8080 iptables redirect used to be asserted here,
+# unconditionally.  It now lives in scripts/nginx_apply.sh (§11), because its
+# correct state depends on web.https_enabled: nginx owns port 80 when HTTPS is
+# on (redirect REMOVED), and the redirect owns it when HTTPS is off (redirect
+# present).  Asserting it here would fight nginx_apply.sh on every update of
+# an HTTPS-enabled device.
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 5. Samba share (media only)
@@ -1263,6 +1162,39 @@ fi
 #     schedule a behaviour change that manifests later.
 # It is applied at provisioning and by the one-time v1.2.1-gpu-mem.sh fixup,
 # both of which call the shared scripts/configure_boot.sh.
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 11. nginx / HTTPS reverse proxy
+# ═══════════════════════════════════════════════════════════════════════════
+# Host state for the dashboard's HTTPS support (web.https_enabled and
+# friends) is owned by scripts/nginx_apply.sh — NOT by this script.  That
+# single implementation converges the nginx site config, the site symlinks,
+# the nginx service, AND the port 80→8080 iptables redirect (whose correct
+# state depends on web.https_enabled — see the note in §4).
+#
+# Two callers, one definition:
+#   * this section — every fresh install and every OTA, as root, so a device
+#     always matches its config.json even if something drifted meanwhile;
+#   * the backend at runtime (metixel.backend.ssl_manager.apply_host_state,
+#     via sudo + systemd-run) the moment the user toggles HTTPS, uploads a
+#     certificate or changes the redirect setting in the web UI.
+#
+# Failure here aborts the update BEFORE the symlink swap (the standard
+# reconcile contract — update.sh refuses to swap on a reconcile failure), so
+# a device whose nginx state cannot be converged stays on its old, working
+# release.  A missing certificate pair is NOT a failure: nginx_apply.sh warns
+# and keeps the HTTP redirect in place instead (the frame stays reachable).
+echo "== nginx / HTTPS =="
+_nginx_args=()
+[ "${DRY_RUN}" = "yes" ] && _nginx_args+=("--dry-run")
+[ "${OFFLINE}" = "yes" ] && _nginx_args+=("--offline")
+if [ ! -f "${REPO}/scripts/nginx_apply.sh" ]; then
+    _warn "scripts/nginx_apply.sh not shipped by this release — skipping nginx convergence"
+elif bash "${REPO}/scripts/nginx_apply.sh" ${_nginx_args[@]+"${_nginx_args[@]}"}; then
+    : # nginx_apply.sh prints its own +/= summary
+else
+    _fail "nginx/HTTPS host state could not be applied (see output above)"
+fi
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Summary

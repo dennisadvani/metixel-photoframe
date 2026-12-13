@@ -34,7 +34,13 @@ __all__ = [
 
 
 class RequestsHttpGateway(HttpGateway):
-    """Adapts the :mod:`requests` library to :class:`HttpGateway`."""
+    """Adapts the :mod:`requests` library to :class:`HttpGateway`.
+
+    ``verify`` follows ``requests``' semantics: ``None`` (the default) means
+    "use requests' own default" (system trust store); a string path points at
+    a CA bundle — Metixel uses it to trust user-uploaded CA certificates for
+    self-signed sync servers (``backend/ssl_manager.resolve_ca_path``).
+    """
 
     def get(
         self,
@@ -44,11 +50,15 @@ class RequestsHttpGateway(HttpGateway):
         params: Mapping[str, Any] | None = None,
         stream: bool = False,
         timeout: Any = None,
+        verify: Any = None,
     ) -> HttpResponse:
         import requests  # type: ignore[import-not-found, import-untyped]
 
+        kwargs: dict[str, Any] = {}
+        if verify is not None:
+            kwargs["verify"] = verify
         return requests.get(  # type: ignore[no-any-return]
-            url, headers=headers, params=params, stream=stream, timeout=timeout
+            url, headers=headers, params=params, stream=stream, timeout=timeout, **kwargs
         )
 
     def post(
@@ -58,11 +68,15 @@ class RequestsHttpGateway(HttpGateway):
         headers: Mapping[str, str] | None = None,
         json: Any = None,
         timeout: Any = None,
+        verify: Any = None,
     ) -> HttpResponse:
         import requests  # type: ignore[import-not-found, import-untyped]
 
+        kwargs: dict[str, Any] = {}
+        if verify is not None:
+            kwargs["verify"] = verify
         return requests.post(  # type: ignore[no-any-return]
-            url, headers=headers, json=json, timeout=timeout
+            url, headers=headers, json=json, timeout=timeout, **kwargs
         )
 
 

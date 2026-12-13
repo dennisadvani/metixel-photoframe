@@ -47,28 +47,13 @@ class TestEngineVideoIntegration:
             tmp = Path(tmpdir)
             _make_valid_jpeg(tmp / "photo.jpg")
             (tmp / "clip.mp4").touch()
+            (tmp / "movie.mov").touch()  # second video extension, same contract
 
             items = engine.scan_folder(tmp)
 
             types = {item.media_type for item in items}
             assert MediaType.IMAGE in types
             assert MediaType.VIDEO not in types, "scan_folder should exclude videos"
-
-    def test_scan_folder_videos_excluded(self, mock_backend, config):
-        """Video files should not appear in scan_folder results."""
-        from metixel.frontend.presentation.engine import PresentationEngine
-
-        engine = PresentationEngine(config, mock_backend)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            _make_valid_jpeg(tmp / "still.jpg")
-            (tmp / "movie.mov").touch()
-
-            items = engine.scan_folder(tmp)
-
-            video_items = [i for i in items if i.media_type == MediaType.VIDEO]
-            assert len(video_items) == 0
 
     def test_scan_folder_skips_unknown_extensions(self, mock_backend, config):
         """Files with unknown extensions should be skipped."""
@@ -201,6 +186,11 @@ class TestEngineVideoIntegration:
         """set_queue should handle video items correctly."""
         from metixel.frontend.presentation.engine import PresentationEngine
 
+        # Disable shuffle so the queue order is deterministic.  The assertions
+        # below check identity AND order (a queue that silently dropped or
+        # reordered the items would still report len == 2), which an unseeded
+        # random.shuffle inside set_queue would otherwise make flaky.
+        config.update("slideshow", {"shuffle": False})
         engine = PresentationEngine(config, mock_backend)
 
         items = [
@@ -226,7 +216,11 @@ class TestEngineVideoIntegration:
             ),
         ]
         engine.set_queue(items)
-        assert len(engine._queue) == 2
+        # Identity + order, not just a count: a queue that silently dropped or
+        # reordered the items would still report len == 2.
+        assert [i.id for i in engine._queue] == ["v1", "img1"]
+        assert engine._queue[0].media_type == MediaType.VIDEO
+        assert engine._queue[0].first_frame_path == Path("/t/v.1.frame.jpg")
 
     def test_set_queue_blocks_videos_in_portrait(self, mock_backend, config):
         """Videos should be excluded from the queue at 90/270° rotation even

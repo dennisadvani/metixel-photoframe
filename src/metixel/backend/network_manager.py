@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ import time
 from typing import Any
 
 from metixel.shared.paths import live_dir
+from metixel.shared.runtime_state import read_runtime_state, write_runtime_state
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,9 @@ AP_IP = "192.168.42.1"
 AP_SUBNET_PREFIX = "192.168.42."
 AP_DHCP_RANGE = "192.168.42.10,192.168.42.100"
 
+#: How long to wait for the interface to enter AP mode once hostapd is up.
+AP_INTERFACE_WAIT_SECONDS = 10.0
+
 #: Base SSID.  The broadcast name gets the last 6 hex digits of the Wi-Fi
 #: adapter's MAC appended (see :func:`ap_ssid`) so several frames in one house
 #: can be told apart in a Wi-Fi picker.  The bare base is kept as a constant
@@ -60,6 +65,133 @@ DEFAULT_CONNECTIVITY_URL = "http://connectivity-check.ubuntu.com"
 
 _cached_scan: list[dict[str, Any]] = []
 _cached_scan_time: float = 0.0
+
+#: Runtime-state file (tmpfs) holding the last published scan.
+#:
+#: hostapd is a systemd service, so the AP survives a backend restart — and a
+#: restarted backend starts with an EMPTY in-process cache while the chip is
+#: unable to scan in AP mode.  Without this the captive portal would offer an
+#: empty network list exactly when the user needs it (a config-save restart
+#: while the frame sits in AP mode), stranding the setup flow.  tmpfs is the
+#: right home: it survives a restart, costs no flash, and a reboot re-derives
+#: it from a live scan anyway.
+SCAN_CACHE_STATE_FILE = "wifi_scan.json"
+
+#: Key inside :data:`SCAN_CACHE_STATE_FILE`.
+SCAN_CACHE_KEY = "scan"
+
+#: Maximum age of a recovered scan (seconds).  The AP's own max duration is well
+#: inside this; an older list is stale enough to mislead, so it is ignored.
+SCAN_CACHE_MAX_AGE_SECONDS = 3600
+
+#: How long a single live-scan attempt waits for NetworkManager to populate.
+SCAN_WAIT_SECONDS = 10.0
+
+#: Second (last-chance) attempt, after another rescan.
+SCAN_RETRY_WAIT_SECONDS = 6.0
+
+#: How often to poll ``nmcli device wifi list`` while waiting.
+SCAN_POLL_SECONDS = 2.0
+
+#: Timeout for the asynchronous ``nmcli device wifi rescan`` trigger.
+RESCAN_TIMEOUT = 10
+
+
+def _remember_scan(networks: list[dict[str, Any]]) -> None:
+    """Publish a scan to the in-process cache and to tmpfs.
+
+    Callers only ever reach this from a user-visible scan or the pre-scan before
+    AP activation, so the default per-key write throttle is plenty: scans are
+    not a polling loop.
+    """
+    _set_cached_scan(networks)
+    write_runtime_state(
+        {SCAN_CACHE_KEY: {"stored_at": time.time(), "networks": networks}},
+        name=SCAN_CACHE_STATE_FILE,
+    )
+
+
+def _set_cached_scan(networks: list[dict[str, Any]]) -> None:
+    global _cached_scan, _cached_scan_time
+    _cached_scan = networks
+    _cached_scan_time = time.monotonic()
+
+
+def _load_persisted_scan() -> list[dict[str, Any]]:
+    """Recover the last scan published by a previous backend run.
+
+    Returns ``[]`` when there is nothing usable.  Never raises: a missing or
+    corrupt tmpfs file is simply "no cache", the same as a fresh boot.
+    """
+    entry = read_runtime_state(SCAN_CACHE_STATE_FILE).get(SCAN_CACHE_KEY)
+    if not isinstance(entry, dict):
+        return []
+    stored_at = entry.get("stored_at")
+    if isinstance(stored_at, (int, float)) and time.time() - stored_at > SCAN_CACHE_MAX_AGE_SECONDS:
+        logger.debug("Ignoring stale Wi-Fi scan cache (age %.0fs)", time.time() - stored_at)
+        return []
+    networks = entry.get("networks")
+    if not isinstance(networks, list):
+        return []
+    return [n for n in networks if isinstance(n, dict) and n.get("ssid")]
+
+
+def _trigger_rescan() -> None:
+    """Ask NetworkManager to re-scan.  Asynchronous: results arrive later."""
+    subprocess.run(
+        ["nmcli", "device", "wifi", "rescan"],
+        capture_output=True,
+        timeout=RESCAN_TIMEOUT,
+    )
+
+
+def _ssid_visible(ssid: str) -> bool:
+    """Whether *ssid* is currently in NetworkManager's AP list."""
+    return any(n.get("ssid") == ssid for n in _parse_scan_results())
+
+
+def _wait_for_ssid(ssid: str, wait: float) -> bool:
+    """Trigger a rescan and poll until *ssid* is visible (bounded).
+
+    The pre-flight that keeps ``device wifi connect`` from failing with
+    "No network with SSID ... found" while the radio is still catching up —
+    which is what happened right after the AP came down.
+    """
+    _trigger_rescan()
+    deadline = time.monotonic() + wait
+    while True:
+        time.sleep(SCAN_POLL_SECONDS)
+        if _ssid_visible(ssid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+
+
+def _live_scan() -> list[dict[str, Any]]:
+    """Trigger a scan and wait (bounded) for NetworkManager to populate it.
+
+    ``nmcli device wifi rescan`` returns before the results exist, so a single
+    fixed sleep often still read back an empty list — the classic "no networks
+    found" right after the AP came down.  Poll instead: results usually appear
+    within a couple of seconds (which makes the common case faster than the old
+    10 s sleep), and a slow radio gets a second rescan before we give up.
+    """
+    for attempt, wait in enumerate((SCAN_WAIT_SECONDS, SCAN_RETRY_WAIT_SECONDS), start=1):
+        _trigger_rescan()
+        deadline = time.monotonic() + wait
+        while True:
+            time.sleep(SCAN_POLL_SECONDS)
+            networks = _parse_scan_results()
+            if networks:
+                if attempt > 1:
+                    logger.info("Wi-Fi scan populated on attempt %d", attempt)
+                return networks
+            if time.monotonic() >= deadline:
+                break
+        if attempt == 1:
+            logger.info("Wi-Fi scan populated no networks within %.0fs — rescanning", wait)
+    return []
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -94,6 +226,19 @@ def _split_terse(line: str, maxsplit: int = -1) -> list[str]:
         i += 1
     fields.append("".join(current))
     return fields
+
+
+def _is_connected_state(state: str) -> bool:
+    """Whether an nmcli device STATE means the link is genuinely up.
+
+    NetworkManager reports ``connected`` for devices it manages itself, but
+    ``connected (externally)`` when another manager owns the link — e.g.
+    systemd-networkd configuring eth0 from the netboot kernel's ``ip=dhcp``
+    parameter.  Both are real upstream connectivity; an exact
+    ``state == "connected"`` match misses the external case and reports a
+    healthy link as disconnected (triggering the captive-portal AP fallback).
+    """
+    return state == "connected" or state.startswith("connected ")
 
 
 def is_wifi_radio_enabled() -> bool:
@@ -358,7 +503,7 @@ def is_connected() -> bool:
                 dev, state = parts[0], parts[1]
                 # Exclude the AP's own IP — 192.168.42.x is the
                 # captive portal subnet, not a real upstream link.
-                if dev != "lo" and state == "connected" and _interface_has_real_ip(dev):
+                if dev != "lo" and _is_connected_state(state) and _interface_has_real_ip(dev):
                     return True
         return False
     except Exception:
@@ -382,7 +527,7 @@ def is_ethernet_connected() -> bool:
         )
         for line in result.stdout.strip().splitlines():
             parts = _split_terse(line)
-            if len(parts) >= 3 and parts[1] == "ethernet" and parts[2] == "connected":
+            if len(parts) >= 3 and parts[1] == "ethernet" and _is_connected_state(parts[2]):
                 return True
         return False
     except Exception:
@@ -406,7 +551,7 @@ def is_wifi_connected() -> bool:
         )
         for line in result.stdout.strip().splitlines():
             parts = _split_terse(line)
-            if len(parts) >= 3 and parts[1] == "wifi" and parts[2] == "connected":
+            if len(parts) >= 3 and parts[1] == "wifi" and _is_connected_state(parts[2]):
                 return True
         return False
     except Exception:
@@ -439,19 +584,15 @@ def pre_scan_for_ap() -> None:
     takes over).  Results are cached for 5 minutes and served to the
     captive portal without dropping connected clients.
     """
-    global _cached_scan, _cached_scan_time
     try:
-        subprocess.run(
-            ["nmcli", "device", "wifi", "rescan"],
-            capture_output=True,
-            timeout=10,
-        )
-        time.sleep(10.0)
-        networks = _parse_scan_results()
+        networks = _live_scan()
         if networks:
-            _cached_scan = networks
-            _cached_scan_time = time.monotonic()
+            _remember_scan(networks)
             logger.info("Pre-scan cached %d network(s) for captive portal", len(networks))
+        else:
+            # Keep whatever the previous attempt published: an empty list here
+            # would replace a usable cache with nothing.
+            logger.warning("Pre-scan for AP found no networks; keeping the previous cache")
     except Exception:
         logger.warning("Pre-scan for AP failed", exc_info=True)
 
@@ -466,30 +607,38 @@ def scan_networks() -> list[dict[str, Any]]:
     Returns a list of dicts with keys:
         ssid, signal (0-100), security (e.g. "WPA2"), freq (MHz)
     """
-    global _cached_scan, _cached_scan_time
-
     # Serve cached results when AP is active (avoid disconnecting clients).
     # NEVER do a live scan while the AP is broadcasting — it tears down
     # hostapd, drops connected clients, and kills the captive portal.
     # Pre-scan data (captured before AP activation) is served indefinitely.
     if is_ap_mode_active():
+        if not _cached_scan:
+            # hostapd outlives the process that started it (systemd unit + a
+            # backend restart), so an empty in-process cache does NOT mean "no
+            # networks": it usually means "this process never got to scan".
+            recovered = _load_persisted_scan()
+            if recovered:
+                _set_cached_scan(recovered)
+                logger.info(
+                    "Recovered %d Wi-Fi scan result(s) from the previous backend run",
+                    len(recovered),
+                )
         if _cached_scan:
             logger.debug("Serving %d cached scan result(s)", len(_cached_scan))
         return list(_cached_scan) if _cached_scan else []
 
-    # AP is NOT active — safe to do a live scan
+    # AP is NOT active — safe to do a live scan.  A disabled radio makes every
+    # scan empty, so say so instead of burning ~16s of nmcli timeouts to return
+    # nothing (the web UI shows the radio state; this is the reason for the list).
+    if not is_wifi_radio_enabled():
+        logger.warning("Wi-Fi radio is disabled — returning cached networks")
+        return list(_cached_scan) if _cached_scan else []
+
     try:
-        subprocess.run(
-            ["nmcli", "device", "wifi", "rescan"],
-            capture_output=True,
-            timeout=10,
-        )
-        time.sleep(10.0)
-        networks = _parse_scan_results()
-        # Update cache
+        networks = _live_scan()
+        # Update cache (an empty result never overwrites a usable one).
         if networks:
-            _cached_scan = networks
-            _cached_scan_time = time.monotonic()
+            _remember_scan(networks)
         return networks
     except Exception:
         logger.warning("Wi-Fi scan failed", exc_info=True)
@@ -665,13 +814,13 @@ def connect_to_network(ssid: str, password: str) -> tuple[bool, str]:
         stop_ap_mode()
         # After leaving AP mode, wlan0 needs a scan to discover networks.
         # Without this, nmcli fails with "No network with SSID 'X' found."
+        # The radio also needs a moment back in managed mode before a rescan
+        # is accepted, and the rescan itself is asynchronous — so wait for the
+        # SSID we are about to join rather than guessing at a fixed sleep.
         time.sleep(2.0)
-        subprocess.run(
-            ["nmcli", "device", "wifi", "rescan"],
-            capture_output=True,
-            timeout=15,
-        )
-        time.sleep(3.0)  # Wait for scan results to populate
+        waits = (SCAN_WAIT_SECONDS, SCAN_RETRY_WAIT_SECONDS)
+        if not any(_wait_for_ssid(ssid, w) for w in waits):
+            logger.warning("SSID %s still not visible before connecting", ssid)
 
     try:
         result = _nmcli_with_password(
@@ -686,9 +835,16 @@ def connect_to_network(ssid: str, password: str) -> tuple[bool, str]:
         err = result.stderr.strip() or result.stdout.strip() or "Unknown error"
         logger.warning("Failed to connect to %s: %s", ssid, err)
 
-        # Fallback: if one-shot connect failed with "key-mgmt", try creating
-        # a connection profile explicitly (more reliable for mixed-mode routers)
-        if password and "key-mgmt" in err.lower():
+        # Fallback: the one-shot ``device wifi connect`` path is unreliable on
+        # some stacks (mixed WPA2/WPA3 routers missing key-mgmt in their beacon;
+        # Broadcom brcmfmac reporting generic association failures that NM
+        # surfaces as "Secrets were required, but not provided" even though the
+        # profile it created holds the correct PSK).  Creating an explicit
+        # WPA2-PSK profile instead is strictly more deterministic, so whenever
+        # the one-shot fails and we have a password, retry via the profile
+        # path.  Only skip when the network genuinely isn't there — retrying a
+        # missing SSID can only produce another failure.
+        if password and "no network with ssid" not in err.lower():
             logger.info("Retrying with explicit connection profile for %s", ssid)
             success, msg = _connect_with_profile(ssid, password)
             if success:
@@ -734,12 +890,24 @@ def forget_network(ssid: str) -> bool:
                 capture_output=True,
                 timeout=10,
             )
-            # Also disconnect wlan0 to trigger AP fallback
-            subprocess.run(
-                ["sudo", "nmcli", "device", "disconnect", "wlan0"],
-                capture_output=True,
-                timeout=10,
-            )
+            # Best-effort disconnect of wlan0 to trigger the AP fallback.  This
+            # is CLEANUP, not part of the forget itself — the saved profile is
+            # already deleted above, so the forget has succeeded.  A slow or
+            # hung disconnect (e.g. wlan0 still deactivating, or residue from a
+            # recent AP cycle) must NOT report the whole forget as failed.
+            try:
+                subprocess.run(
+                    ["sudo", "nmcli", "device", "disconnect", "wlan0"],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                logger.warning(
+                    "nmcli device disconnect wlan0 timed out while forgetting "
+                    "%s — the profile is deleted; the AP fallback may take "
+                    "longer to engage",
+                    ssid,
+                )
             logger.info("Forgot Wi-Fi network: %s", ssid)
             return True
         logger.debug("No saved connection found for SSID: %s", ssid)
@@ -786,7 +954,7 @@ def get_connection_status() -> dict[str, Any]:
             parts = _split_terse(line)
             if len(parts) >= 3:
                 dev, dev_type, state = parts[0], parts[1], parts[2]
-                if dev != "lo" and state == "connected":
+                if dev != "lo" and _is_connected_state(state):
                     connected_ifaces.append(
                         {
                             "device": dev,
@@ -963,6 +1131,95 @@ def _unit_failure_detail(unit: str) -> str:
     return detail
 
 
+#: ``iw`` reports ``type AP`` on current kernels and ``type master`` on older ones.
+_AP_IFACE_MODES = ("type AP", "type master")
+
+
+def _find_iw_binary() -> str | None:
+    """Resolve the absolute path to ``iw``, or None when it is not installed.
+
+    ``iw`` is package-installed at ``/usr/sbin/iw``, which is NOT on the PATH of a
+    non-login shell — and that is exactly how both systemd runs the backend and a
+    pytest session started over a plain ``ssh`` call runs.  A bare ``iw`` therefore
+    raises FileNotFoundError on a perfectly healthy install.
+
+    This matters more here than for a command that merely *changes* something: the
+    caller reads this output to decide whether the hotspot is visible to clients, so
+    a missing binary would be mistaken for a dead radio.  See
+    :func:`_find_rfkill_binary`, which exists for the same reason.
+    """
+    for candidate in ("/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("iw")
+    return found or None
+
+
+def _broadcast_ssid(iw_info: str) -> str:
+    """The SSID carried by ``iw dev <iface> info`` output, or "" if there is none."""
+    match = re.search(r"^\s*ssid\s+(.+)$", iw_info, re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
+def _ap_iface_state(iw_info: str) -> tuple[bool, str]:
+    """(in AP mode, SSID) as reported by ``iw dev <iface> info``.
+
+    The interface MODE is the primary evidence and the SSID is the detail: a user who
+    sets ``ignore_broadcast_ssid=1`` in their own (preserved) ``hostapd.conf`` hides
+    the network on purpose, and that must not be read as a broken radio.
+    """
+    in_ap = any(marker in iw_info for marker in _AP_IFACE_MODES)
+    return in_ap, _broadcast_ssid(iw_info)
+
+
+def _observed_ap_state(interface: str = "wlan0") -> tuple[bool, str] | None:
+    """What the interface is doing right now, or None when it cannot be read.
+
+    None means "no evidence", which is a different claim from ``(False, "")``:
+    that means the interface was read and is NOT in AP mode.  Callers must not
+    repair a radio on the strength of missing evidence.
+    """
+    binary = _find_iw_binary()
+    if binary is None:
+        logger.debug("`iw` is not installed — cannot verify %s interface mode", interface)
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "dev", interface, "info"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        logger.debug("Could not run `%s dev %s info`", binary, interface, exc_info=True)
+        return None
+    if "not found" in result.stderr.lower():
+        # e.g. the interface was removed between the readiness check and this one.
+        logger.debug("`iw dev %s info` reported no interface: %s", interface, result.stderr.strip())
+        return None
+    return _ap_iface_state(result.stdout)
+
+
+def _wait_for_ap_iface(
+    interface: str = "wlan0", timeout: float = AP_INTERFACE_WAIT_SECONDS
+) -> tuple[bool, str] | None:
+    """Poll until the interface is observably in AP mode.
+
+    Returns ``(True, ssid)`` once seen, ``(False, "")`` when the interface was
+    readable the whole time and never entered AP mode, and None when it could never
+    be read at all.
+    """
+    deadline = time.monotonic() + timeout
+    observed: tuple[bool, str] | None = None
+    while True:
+        observed = _observed_ap_state(interface)
+        if observed is not None and observed[0]:
+            return observed
+        if time.monotonic() >= deadline:
+            return observed
+        time.sleep(1.0)
+
+
 def start_ap_mode() -> bool:
     """Start the access point (hostapd + dnsmasq).
 
@@ -1135,7 +1392,49 @@ def start_ap_mode() -> bool:
             )
             return False
 
-        logger.info("AP mode activated: SSID=%s, IP=%s", ap_ssid(), AP_IP)
+        # ── Verify the interface really entered AP mode ───────────────
+        # "systemctl is-active hostapd" plus an AP-ENABLED line is not evidence a
+        # client can join: the Pi's brcmfmac driver is known to leave wlan0 in
+        # managed mode with NO-CARRIER while hostapd reports success.  Every other
+        # check in the stack passes in that state — ap-status says the portal is up,
+        # the frame displays a PIN, dnsmasq is handing out addresses on an interface
+        # nobody can associate with — and the only thing that catches it is reading
+        # the interface mode back off the radio.
+        observed = _wait_for_ap_iface()
+        if observed is None:
+            logger.debug(
+                "wlan0 interface mode could not be read after starting hostapd — "
+                "AP activation reported as unverified"
+            )
+        elif not observed[0]:
+            # Fail OPEN deliberately, and do NOT restart hostapd here.
+            #
+            # Failing closed (stop the AP, return False) sounds tidier but is the
+            # worse outcome: `connect_to_network()`'s recovery path calls this
+            # function expecting the hotspot to survive, and NetworkController
+            # reads a missing hostapd unit as "AP died unexpectedly" ->
+            # AP_EXHAUSTED, a terminal state.  A driver quirk would then remove the
+            # device's only setup path entirely.
+            #
+            # Restarting hostapd is worse still: this function is normally called
+            # *by* the controller, whose 5s tick polls `is-active`.  A restart is a
+            # flap that tick reads as a crash, with the same terminal consequence.
+            # The repair belongs in the controller's own state machine, where the
+            # restart is expected; here the job is to be accurate and loud.
+            logger.error(
+                "hostapd is active but wlan0 is NOT in AP mode (expected SSID %r). "
+                "Clients will not see this network. Diagnostics: `iw dev wlan0 info` "
+                "(expect `type AP`), `sudo journalctl -u hostapd -n 30`, and "
+                "`iw dev wlan0 get power_save` — driver or power-save state is the "
+                "usual cause.",
+                ap_ssid(),
+            )
+        else:
+            # Report what the radio really did, not what this function intended.
+            if observed[1]:
+                logger.info("AP mode activated: SSID=%s, IP=%s", observed[1], AP_IP)
+            else:
+                logger.info("AP mode activated: wlan0 is in AP mode (SSID hidden), IP=%s", AP_IP)
         return True
     except Exception:
         logger.exception("Failed to start AP mode")
@@ -1183,6 +1482,21 @@ def is_ap_mode_active() -> bool:
         return False
 
 
+def ap_interface_state() -> tuple[bool, str] | None:
+    """Whether wlan0 is observably in AP mode, and the SSID it carries.
+
+    The counterpart to :func:`is_ap_mode_active` for questions about *clients*:
+    that one answers "is hostapd running", this answers "can a phone join".  They
+    disagree whenever the driver leaves the interface in managed mode while hostapd
+    reports AP-ENABLED — the state in which the frame shows a PIN for a network
+    nobody can find.
+
+    Returns ``None`` when the interface could not be read (no ``iw``, or no
+    interface), which is deliberately distinguishable from ``(False, "")``.
+    """
+    return _observed_ap_state()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1191,13 +1505,25 @@ def is_ap_mode_active() -> bool:
 def _connect_with_profile(ssid: str, password: str) -> tuple[bool, str]:
     """Connect by creating an explicit connection profile.
 
-    Some routers (mixed WPA2/WPA3, certain TP-Link/ASUS models) don't
-    advertise key-mgmt in their beacon, causing the one-shot
-    ``nmcli device wifi connect`` to fail with "key-mgmt property is
-    missing".  Creating a profile with explicit WPA2-PSK settings
-    avoids this.
+    Used as a fallback when the one-shot ``nmcli device wifi connect`` fails.
+    Two failure classes motivated this path:
+
+    * Some routers (mixed WPA2/WPA3, certain TP-Link/ASUS models) don't
+      advertise key-mgmt in their beacon, causing the one-shot connect to
+      fail with "key-mgmt property is missing".
+    * On some stacks (e.g. Broadcom brcmfmac on the Pi) the one-shot path
+      fails at the association stage and NetworkManager surfaces the generic
+      "Secrets were required, but not provided" even though the profile it
+      created holds the correct PSK.  An explicit profile avoids that path.
+
+    Creating a profile with explicit WPA2-PSK settings sidesteps both.
+
+    The profile is named with the bare SSID (not a prefixed name) so it
+    naturally replaces any orphan ``{ssid}`` profile left behind by a failed
+    one-shot connect, and so ``forget_network()`` — which matches the SSID
+    exactly — can also remove it.
     """
-    con_name = f"Metixel-{ssid}"
+    con_name = ssid
     with contextlib.suppress(Exception):
         # Remove any stale profile from a previous attempt
         subprocess.run(

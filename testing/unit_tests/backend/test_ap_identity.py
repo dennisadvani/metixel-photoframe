@@ -124,7 +124,14 @@ class TestShellImplementationMatchesPython:
 
 
 class TestReconcileWritesTheSsid:
-    """reconcile.sh must actually use the helper for hostapd.conf."""
+    """reconcile.sh must actually use the helper for hostapd.conf.
+
+    DELIBERATE IMPLEMENTATION PINS: these grep-style assertions match the
+    shipped script's exact wording, so a rename or reformat fails here even
+    when behaviour is unchanged.  That is intentional — the shell side has no
+    other observable seam, and a silent wording change is exactly the drift
+    this file exists to catch.
+    """
 
     @pytest.mark.skipif(not RECONCILE.exists(), reason="reconcile.sh not present")
     def test_hostapd_ssid_is_rendered_from_the_mac(self) -> None:
@@ -196,7 +203,15 @@ class TestDisplayedSsidIsDerivedNotRead:
 
 
 class TestReconcileFixesDnsmasqOrdering:
-    """The DHCP bug's defining detail: conf-dir ordering, not mere presence."""
+    """The DHCP bug's defining detail: conf-dir ordering, not mere presence.
+
+    DELIBERATE IMPLEMENTATION PINS: the hoist logic is inline shell over
+    hardcoded ``/etc`` paths with no test seam, so it cannot be EXECUTED
+    without root — these grep-style assertions on the shipped wording are
+    the only CI-visible guard (the hardware-level check lives in
+    ``testing/functional/test_ap_dhcp.py``).  A wording-only refactor still
+    fails here, by design.
+    """
 
     @pytest.mark.skipif(not RECONCILE.exists(), reason="reconcile.sh not present")
     def test_sidecar_is_written(self) -> None:
@@ -215,6 +230,10 @@ class TestReconcileFixesDnsmasqOrdering:
         text = RECONCILE.read_text(encoding="utf-8")
         assert "head -5 /etc/dnsmasq.conf" in text, "no check that conf-dir comes first"
         assert "hoisted to the top" in text
+        # The hoist must rewrite the file with our line ahead of the rest —
+        # appending is the intuitive fix and the wrong one (the stock defaults
+        # above it would keep winning).
+        assert "printf '%s\\n' \"${DNSMASQ_CONF_MARKER}\"" in text
 
     @pytest.mark.skipif(not RECONCILE.exists(), reason="reconcile.sh not present")
     def test_no_interface_bind_that_may_not_exist(self) -> None:
@@ -247,96 +266,6 @@ class TestReconcileFixesDnsmasqOrdering:
         assert not any("command -v dnsmasq" in line for line in executable), (
             "/usr/sbin is not on PATH here — detect dnsmasq by conffile + unit"
         )
-
-
-class TestDnsmasqConfDirOrdering:
-    """The ordering rule that made a "configured" frame serve no DHCP.
-
-    Debian's stock /etc/dnsmasq.conf ends with its own ``conf-dir=`` line, so a
-    sidecar under /etc/dnsmasq.d/ is sourced LAST and its values lose to every
-    default above it — including ``interface=``.  A sidecar that is read is not
-    the same as a sidecar that WINS.
-
-    The predicate below mirrors the assertion in
-    ``testing/functional/test_ap_dhcp.py`` so the ordering rule is checked in
-    CI, without a Pi, rather than only on hardware.
-    """
-
-    @staticmethod
-    def _conf_dir_wins(lines: list[str]) -> bool:
-        """True when our conf-dir is sourced before the first active directive."""
-        ours = next(
-            (
-                i
-                for i, ln in enumerate(lines, start=1)
-                if ln.strip().startswith("conf-dir=") and "/etc/dnsmasq.d/" in ln
-            ),
-            None,
-        )
-        if ours is None:
-            return False
-        first_active = next(
-            (
-                i
-                for i, ln in enumerate(lines, start=1)
-                if ln.strip() and not ln.lstrip().startswith("#") and i != ours
-            ),
-            None,
-        )
-        return first_active is None or ours < first_active
-
-    def test_hoisted_line_wins(self) -> None:
-        assert self._conf_dir_wins(
-            [
-                "conf-dir=/etc/dnsmasq.d/,*.conf",
-                "# Configuration file for dnsmasq.",
-                "interface=lo",
-                "port=53",
-            ]
-        )
-
-    def test_appended_after_defaults_loses(self) -> None:
-        """The exact 1.2.5 shape: sidecar sourced after the stock directives."""
-        assert not self._conf_dir_wins(
-            ["interface=lo", "port=53", "conf-dir=/etc/dnsmasq.d/,*.conf"]
-        )
-
-    def test_never_uncommented_is_not_configured(self) -> None:
-        assert not self._conf_dir_wins(["#conf-dir=/etc/dnsmasq.d/,*.conf", "# x"])
-
-    def test_commented_copy_does_not_count(self) -> None:
-        """Debian's file has a COMMENTED conf-dir near its own end.
-
-        A naive scan for the string would match that one and wrongly conclude
-        the sidecar is read — the false positive that hid this bug.
-        """
-        stock = [
-            "conf-dir=/etc/dnsmasq.d/,*.conf",
-            "interface=lo",
-            "#conf-dir=/etc/dnsmasq.d,.bak",
-            "#conf-dir=/etc/dnsmasq.d/,*.conf",
-        ]
-        # Our (line 1) is before the active `interface=lo` (line 2) => wins.
-        assert self._conf_dir_wins(stock)
-        # Remove our hoisted line: only commented ones remain => not configured.
-        assert not self._conf_dir_wins(stock[1:])
-
-    def test_stock_file_alone_is_not_configured(self) -> None:
-        """No uncommented conf-dir anywhere => the sidecar is never read."""
-        assert not self._conf_dir_wins(["# comment"] * 50)
-
-    def test_reconcile_hoists_rather_than_appends(self) -> None:
-        """reconcile.sh must place the line FIRST, not just add it.
-
-        Appending is the intuitive fix and the wrong one: it leaves the stock
-        defaults above it winning.  The script must both detect the late line
-        and move it.
-        """
-        text = RECONCILE.read_text(encoding="utf-8")
-        assert "head -5 /etc/dnsmasq.conf" in text, "no check that conf-dir comes first"
-        assert "hoisted to the top" in text, "no in-place hoist path"
-        # The hoist must rewrite the file with our line ahead of the rest.
-        assert "printf '%s\\n' \"${DNSMASQ_CONF_MARKER}\"" in text
 
 
 class TestStartApRefusesWithoutDhcp:

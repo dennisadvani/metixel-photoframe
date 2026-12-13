@@ -76,17 +76,60 @@ def detect_pi_model() -> str | None:
     return _detect_pi_model()
 
 
+class VideoProbeError(RuntimeError):
+    """ffprobe could not read the file, with the reason it gave.
+
+    ffprobe failures used to surface as ``json.loads("")`` — a JSONDecodeError whose entire
+    content was ``line 1 column 1``.  The command ran with ``-v quiet``, so ffprobe's own
+    explanation was discarded before the failure ever reached the log, and a file that had
+    been deleted mid-scan looked identical to a corrupt one.  This carries the reason so the
+    caller can say it out loud.
+    """
+
+    def __init__(self, path: Path, reason: str, *, vanished: bool = False) -> None:
+        super().__init__(f"{path}: {reason}")
+        self.path = path
+        self.reason = reason
+        #: The file was gone by the time ffprobe ran: nothing to read, not a bad file.
+        self.vanished = vanished
+
+
+def _probe_failure(path: Path, result: subprocess.CompletedProcess[str]) -> VideoProbeError:
+    """Build the explanation ffprobe was silenced from giving."""
+    if not path.exists():
+        return VideoProbeError(path, "the file is no longer on disk", vanished=True)
+    stderr = (result.stderr or "").strip()
+    # ffprobe writes one line per problem; the last one is the summary.
+    detail = stderr.splitlines()[-1].strip() if stderr else ""
+    if detail:
+        return VideoProbeError(path, detail)
+    return VideoProbeError(path, f"ffprobe exited {result.returncode} without explanation")
+
+
 def probe_video(path: Path, timeout: int) -> dict:
     """Probe a video file for metadata using ffprobe.
 
     Returns a dict with keys: width, height, duration, codec_name,
     fps, bitrate, color_depth, h264_profile, h264_level,
     color_primaries, color_trc, colorspace, pix_fmt.
+
+    Raises :class:`VideoProbeError` when the file cannot be read, including when it has been
+    deleted since it was queued.
     """
     cmd = nice_cmd(probe_cmd(path))
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        # The executable, not the media: ffprobe is missing from the host.
+        raise VideoProbeError(path, "ffprobe is not installed") from None
 
-    data = json.loads(result.stdout)
+    if result.returncode != 0:
+        raise _probe_failure(path, result)
+
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise _probe_failure(path, result) from None
     info: dict = {
         "width": 0,
         "height": 0,

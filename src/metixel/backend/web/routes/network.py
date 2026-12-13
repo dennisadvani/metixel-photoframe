@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 from flask import Blueprint, current_app, jsonify, session
 
 from metixel.backend.network_manager import (
+    ap_interface_state,
     ap_ssid,
     connect_to_network,
     forget_network,
@@ -232,15 +233,40 @@ def ap_status():
     the raw helper made this endpoint report ``active: false`` while the AP was
     genuinely up under test mode (Ethernet is still "connected" physically), so
     every captive-portal test skipped on a working portal.
+
+    ``pin_active`` answers the next question — can the portal actually be USED?
+    A hotspot the controller holds no PIN for rejects every code, so callers
+    that validate PINs must check this rather than ``active``.
+
+    ``interface_ap_mode`` answers the third — can a client SEE the network at all?
+    ``active`` is derived from hostapd's unit state, and hostapd reports success even
+    when the driver has left wlan0 in managed mode.  ``true`` means the interface
+    itself is in AP/master mode, ``false`` means the hotspot is running but invisible
+    (the frame is showing a PIN for a network nobody can join), and ``null`` means the
+    interface could not be read, or the AP is not up.
     """
     controller = _get_controller()
-    ap_or_pin = is_ap_mode_active() or bool(controller and controller.pin)
+    pin_active = bool(controller and controller.pin)
+    broadcasting = is_ap_mode_active() or pin_active
     # In test mode the controller ignores Ethernet for connectivity, which is
     # exactly the question being asked here.
     in_use = controller.is_connection_in_use() if controller is not None else is_connected()
+    # Only read the radio when something claims to be broadcasting: this is a polled
+    # endpoint, and the answer is meaningless (and a wasted subprocess) with no AP.
+    iface = ap_interface_state() if broadcasting else None
     return jsonify(
         {
-            "active": ap_or_pin and not in_use,
+            "active": broadcasting and not in_use,
+            # ``active`` reports a broadcasting hotspot; ``pin_active`` reports
+            # whether the portal can actually be USED.  The two come apart
+            # whenever hostapd is up without the controller having generated a
+            # PIN — after a restart that killed a stale AP, or when something
+            # outside the controller raised the hotspot.  Callers that validate
+            # PINs (the portal, the functional tests) must check this field:
+            # a hotspot with no PIN rejects every code, which looks exactly like
+            # a wrong PIN from the user's side.
+            "pin_active": pin_active,
+            "interface_ap_mode": None if iface is None else iface[0],
             "ssid": ap_ssid(),
         }
     )
@@ -410,7 +436,19 @@ def ap_stop():
 
     Note: Manual AP stop is discouraged — the NetworkController manages
     AP lifecycle automatically.  This endpoint exists for debugging.
+
+    Stopped THROUGH the controller when one exists, for the mirror-image reason to
+    ``ap_start``: the monitor reads hostapd vanishing out from under an ``AP_ACTIVE``
+    state machine as a crash.  Stopping the unit here instead produced
+    ``AP died unexpectedly — marking exhausted`` in the log of a frame that had just
+    been asked, over its own API, to stop broadcasting.
     """
+    controller = _get_controller()
+    if controller is not None:
+        if controller.stop_ap():
+            return jsonify({"status": "ok", "message": "AP mode stopped"})
+        return jsonify_error("Failed to stop AP mode — check the backend log", 500)
+
     from metixel.backend.network_manager import stop_ap_mode
 
     ok = stop_ap_mode()

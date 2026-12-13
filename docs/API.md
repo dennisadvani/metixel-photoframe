@@ -100,6 +100,13 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
       | `unknown`.  `alive` is `null` when tracking is unavailable.
     - `healthy` / `status` — the overall verdict for the *requested* checks.
     - `required` — the checks this request enforced (`[]` by default).
+    - `restart_pending` — `null`, or `{units, reason, due_in_seconds}` when this
+      backend has scheduled a restart that has not run yet.  Saving
+      pipeline-affecting settings restarts the service ~2 s **after** the save's
+      own response flushes, so a caller that only checks `healthy` will get a
+      truthful answer from a process about to be replaced and then race the
+      restart.  Poll until this is `null` and the endpoint keeps answering.  A
+      restart that failed stops being advertised, so it can never stick.
     - `unhealthy_checks` — present only on a `503`.
   - Liveness comes from the frontend's heartbeat
     (`/run/metixel/frontend_heartbeat.json`, rewritten every ~10 s).  Because
@@ -115,8 +122,15 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
 - `GET /api/health/processing-status` — Per-phase processing progress
   (`scanning` / `optimising_images` / `inspecting_videos` / `transcoding`),
   plus `issues` (failed/skipped media from the processing journal, with
-  `path`, `name`, `state`, `reason`, `updated_at`) and `journal_stats`
-  (per-state counts).
+  `path`, `name`, `state`, `reason`, `updated_at`), `journal_stats`
+  (per-state counts), and `pipeline`.
+  - `pipeline` is the live queue: `{"busy": bool, "pending": int,
+    "processing": [file names a worker is inside right now]}`, or `null` when
+    this backend has no optimiser to ask (**not** the same as idle).  The phase
+    bars above describe the batch in hand and read `complete` in the gap
+    *between* batches, so `pipeline` is the only answer to "is anything open
+    right now" — the state to be in before deleting media out from under the
+    pipeline.
 
 ### Network
 - `GET /api/network/status` — Connection status + `wifi_radio_enabled` /
@@ -136,13 +150,25 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
     user-owned state: the backend enables it once on a device's first boot
     (latched by `network.wifi_radio_first_run_done`) and never re-asserts it on
     boot or on an OTA.  `scripts/reconcile.sh` intentionally does not manage it.
-- `GET /api/network/ap-status` — `{active}`: whether the setup hotspot / PIN
-  gate is currently up.
+- `GET /api/network/ap-status` — `{active, pin_active, interface_ap_mode, ssid}`:
+  `active` is the setup hotspot (`Metixel-Setup-<MAC suffix>`) being the way in right
+  now; `pin_active` says the portal can actually be used; `interface_ap_mode` says a
+  client can actually SEE it.  They each fail for a different reason: hostapd can be up
+  while the controller holds no PIN (such a hotspot rejects every code, so PIN
+  validation must check `pin_active`), and hostapd can report AP-ENABLED while the
+  driver left wlan0 in managed mode (`interface_ap_mode: false` — the frame is showing a
+  PIN for a network nobody can join).  `null` means the interface could not be read, or
+  there is no AP up.
 - `POST /api/network/validate-pin` — Validate the AP PIN shown on the frame.
   Body: `{"pin": "1234"}`.  After 3 wrong attempts the PIN locks for 10 minutes.
 - `POST /api/network/ap-start` / `POST /api/network/ap-stop` — Manually
   start/stop the access point (debugging only — the NetworkController
-  manages the AP lifecycle automatically).
+  manages the AP lifecycle automatically).  Both act **through** the
+  controller: `ap-start` is the only path that also mints the portal PIN, and
+  `ap-stop` moves `AP_ACTIVE → AP_EXHAUSTED` itself rather than leaving the
+  monitor to notice hostapd vanished.  Stopping is terminal by design —
+  `AP_EXHAUSTED` is re-armed only by a live upstream connection or a new
+  `ap-start`.
 
 ### Updates
 - `GET /api/updates/status` — Version, channel, available releases, schedule
@@ -162,8 +188,6 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   `auto_update_hurdle`.
 - `POST /api/updates/rollback` — Flip the `live` symlink to a locally
   installed release.
-- `POST /api/updates/apt-upgrade` — Full `apt update && apt upgrade` + reboot
-  (runs detached; returns `{"status": "ok"}` immediately).
 - `GET /api/updates/releases` — Cached list of GitHub releases installable
   manually (atomic-era, >= 1.2.3); triggers a background check if not cached.
 - `PUT /api/updates/auto-update` — Configure the weekly auto-update schedule.
@@ -199,8 +223,30 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   thumbnails, videos), clear the playlist and reset the frontend queue.
   Returns `{status, deleted_files, freed_bytes}`.
 
-There is no generic media delete route; failed/skipped files can be removed
-via `POST /api/processing/delete` (see Processing).
+The per-item routes below address a file by `folder` + `path`, exactly as
+`GET /api/media/list` publishes them; lookups are confined to the enabled
+watch folders (404 otherwise).
+
+- `POST /api/media/delete` — `{folder, path}`. Delete one library file.
+  Refused (403) for files owned by a sync source.
+- `POST /api/media/show` — `{folder, path}`. Jump the slideshow to this item
+  now (IPC `show_item`); the slideshow carries on from it and a pause is
+  lifted. 409 if the item is not in the playlist yet (still processing, or a
+  video while playback is off); 503 if the display is not connected.
+- `POST /api/media/rotate` — `{folder, path, direction: "cw" | "ccw"}`.
+  Rotate an image 90° on disk: JPEGs losslessly via the EXIF orientation tag,
+  PNG/BMP/single-frame GIF/WebP by rotating pixels (415 for other formats or
+  animations). Allowed on synced files. The rotated image is
+  prepared and swapped into the playlist before the call returns. Returns
+  `{status, ready, name, thumbnail_url, preview_url, width, height}`; `ready`
+  is false if preparing it failed, in which case the old entry stays until the
+  folder watcher's next scan.
+- `GET /api/media/preview?folder=&path=` — An upright JPEG of one image, at
+  most 1600 px (the optimiser's screen-sized cache when present). Images only.
+  List items carry a ready-made `preview_url` (with a `v` cache-buster).
+
+Failed/skipped files can also be removed via `POST /api/processing/delete`
+(see Processing).
 
 #### Uploading media (`POST /api/media/upload`)
 
@@ -241,6 +287,56 @@ saved_count, error_count}` with HTTP 201 when anything was saved, else 400.
 - `POST /api/ddc/refresh` — Invalidate caches and re-probe the monitor
 - `POST /api/ddc/reset` — Restore the monitor to factory defaults (VCP 0x04)
 
+### HTTPS & Certificates
+Inbound TLS for the dashboard (nginx reverse proxy) plus the outbound CA
+trust store.  Host state is converged by `scripts/nginx_apply.sh` — on every
+install/update via `reconcile.sh`, and immediately when any of these
+endpoints changes a setting.  All routes sit behind the normal web-password
+auth gate.
+
+- `GET /api/ssl/status` — `{https_enabled, redirect_http_to_https, cert_cn,
+  nginx: {installed, active, site_enabled}, cert: <info>|null}`.  Cert info:
+  `subject`, `common_name`, `issuer`, `not_before`, `not_after`, `days_left`,
+  `expired`, `self_signed`, `san`, `warnings`, `key_matches`.
+- `POST /api/ssl/enable` — Enable HTTPS.  Body (optional):
+  `{"redirect_http_to_https": bool}`.  Generates a self-signed certificate
+  first when none exists (a failed generation leaves the config untouched —
+  `500`).  The nginx/iptables convergence is **asynchronous**: the reply is
+  `{"status": "ok", "applying": true, ...}` and the host state lands a
+  second or two later (answering over the connection the toggle reconfigures
+  would black-hole the response).  Poll `GET /api/ssl/status` — the dashboard
+  re-polls it itself while the card converges.  A failed apply is logged
+  server-side and surfaces as "nginx is not running" on the status card; the
+  next update or toggle retries it.
+- `POST /api/ssl/disable` — Stop nginx, restore the plain 80→8080 redirect.
+  Async convergence, same shape as enable.
+- `POST /api/ssl/redirect` — Toggle the HTTP→HTTPS redirect (requires HTTPS
+  enabled).  Body: `{"enabled": bool}`.  The redirect answers **308** (not
+  301): browsers downgrade POST→GET on 301/302, which would break every
+  dashboard POST while the redirect is on.  Note: with a self-signed
+  certificate, browsers must accept it once over HTTPS or their dashboard
+  session's redirected requests fail (documented in USER_GUIDE).
+- `POST /api/ssl/generate` — (Re)generate the self-signed certificate.
+  Body (optional): `{"cn": "metixel.local"}` — persisted to
+  `web.ssl_cert_cn`.  Reloads nginx when HTTPS is enabled.
+- `POST /api/ssl/upload-cert` — Install a server certificate + key.
+  Multipart (`cert` + `key` file parts) or JSON (`cert_pem` + `key_pem`).
+  The pair is validated (must match; encrypted keys rejected); expiry and
+  self-signed status come back as non-fatal `warnings`.  `400` on rejection.
+- `GET /api/ssl/ca-list` — `{"ca_certs": [{name, subject, issuer, not_after,
+  days_left, expired, self_signed, san, warnings, file}]}`.
+- `POST /api/ssl/ca-upload` — Upload a CA certificate for outbound trust.
+  Multipart (`file` part, optional `name` form field — the file stem is the
+  default name) or JSON (`{"name": "...", "pem": "..."}`).  Re-uploading a
+  name replaces the certificate.
+- `DELETE /api/ssl/ca/<name>` — Remove a CA certificate.  Sources still
+  selecting it fall back to system verification; the reset sources are
+  reported in `{"status": "ok", "cleared_references": ["immich", ...]}`.
+
+The per-source selections live in `sync.immich.ssl_ca_cert` and
+`sync.google_photos.ssl_ca_cert` (a CA name, empty = system default) and are
+saved through the normal `PUT /api/config/sync`.
+
 ### Immich
 - `GET /api/immich/albums` — List albums from the configured server
   (`{id, name, assetCount}`)
@@ -255,10 +351,70 @@ saved_count, error_count}` with HTTP 201 when anything was saved, else 400.
 - `POST /api/immich/cancel` — Cancel the running sync (finishes the current
   download, then aborts)
 - `POST /api/immich/test-connection` — Probe a server URL + API key.  Body:
-  `{"server_url": "...", "api_key": "..."}`.  Always returns HTTP `200`
-  once the body is valid — the outcome is in the body: `{"ok": true, ...}`
-  or `{"ok": false, "status": <upstream HTTP code | "connection_error" |
-  "timeout" | "error">, "error": "..."}`.
+  `{"server_url": "...", "api_key": "...", "ssl_ca_cert": "..."}`
+  (`ssl_ca_cert` optional — name of an uploaded CA certificate for
+  self-signed / private-CA servers; see *HTTPS & Certificates*).  Always
+  returns HTTP `200` once the body is valid — the outcome is in the body:
+  `{"ok": true, ...}` or `{"ok": false, "status": <upstream HTTP code |
+  "connection_error" | "timeout" | "error">, "error": "..."}`.
+
+### Google Photos
+The frame mirrors every configured shared album, set by
+`sync.google_photos.albums` — a list of
+`{"url", "album_key", "title"}` rows, each a
+`photos.app.goo.gl/…` or `photos.google.com/share/…` link.  `album_key` and
+`title` are resolved from the share page when a row is saved (and written back
+after the first sync of a row that lacked them); `album_key` names the
+album's `album_<album_key>/` subfolder.  The legacy single
+`shared_album_url` key is migrated into a one-row list on load.  There is no
+Google account access: Google's Library API can no longer read user albums
+(March 2025), so the album's public share page is read instead.  That page is
+**undocumented** and can change without notice; a format change shows up as a
+clear sync error.
+
+- `POST /api/google-photos/sync` — Re-read every album and download
+  what is new (runs in the background; poll `GET /api/google-photos/status`).
+  `400` when no album row is set.  `{"status": "already_running"}` when a cycle
+  is mid-album — the backend's own poll cycle, the dashboard button and an API
+  caller can all want the same album at the same moment, and the syncer drops
+  the duplicate; saying so is what lets a caller wait instead of time out
+  waiting for a result that was never going to be written.
+- `GET /api/google-photos/status` — `{"status", "configured", "syncing",
+  "last_sync", "progress"}`.  `last_sync` is `null` if a sync has never run, and otherwise
+  carries an `albums` array (one entry per album: `album_key`, `title`,
+  `album_pages`, `total_remote`, `downloaded`, `skipped`, `deleted`, `deferred`,
+  `errors`, `success`) plus aggregate `total_remote`, `downloaded`, `skipped`,
+  `deleted`, `deferred` and `errors`
+- `POST /api/google-photos/cancel` — Cancel the running sync (finishes the
+  current download, then aborts)
+- `POST /api/google-photos/test-connection` — Read an album's first page.
+  Body (optional, the first configured row's link is used when omitted):
+  `{"shared_album_url": "https://photos.app.goo.gl/...", "ssl_ca_cert":
+  "..."}` (`ssl_ca_cert` optional — defaults to the source's saved
+  selection).  Answers `{"ok": true, "message": "...", "count": N,
+  "title": "...", "album_key": "...", "has_more_pages": bool}` or
+  `{"ok": false, "error": "..."}` — always HTTP `200` once the body is valid
+
+Each album mirrors into `album_<album_key>/` under the sync directory — the
+Immich convention — keyed on Google's immutable album id, so renaming the
+album never renames the folder.  With `sync.google_photos.strict_sync` on (the
+default), files no longer in an album are deleted from its folder so the frame
+shows exactly the configured albums — but never after a sync that could only
+read part of an album, and album folders that no row references (an edited
+link, a removed row) are removed too.  A file the optimiser is still reading is
+**deferred** rather than deleted (counted in `deferred`, logged at INFO as
+`Deferring N file(s) …`): the next cycle, seconds later, removes it with nothing
+reading it.  Counting it as an error, or unlinking it anyway, is what used to
+leave an `album_*` folder stranded and unreadable in the log.  Upgrades from the
+older flat layout move existing `gphoto_*` files into the album folder instead of
+re-downloading them.
+
+- `POST /api/google-photos/remove-album` — Remove one album: the body names it
+  (`{"album_key": "..."}` or `{"url": "..."}`), and the backend drops that row
+  from `sync.google_photos.albums` and deletes its `album_<album_key>/`
+  subfolder.  Every other album's folder, the sync directory itself, and
+  anything the syncer did not write are untouched.  Cancels an in-flight sync
+  first.  Answers `{"status": "ok", "deleted_files": N}`
 
 ### Messages
 - `GET /api/messages/persistent` — Current list of persistent on-screen messages

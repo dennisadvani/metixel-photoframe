@@ -135,18 +135,44 @@ def test_media_scan_adds_file_to_playlist() -> None:
 
 def test_slideshow_advances() -> None:
     """The slideshow must advance to the next item over time."""
-    # Ensure there's at least one item so the slideshow has something to show.
-    if not _playlist():
-        pytest.skip("no media in playlist — cannot verify slideshow advance")
+    playlist = _playlist()
+    assert playlist, (
+        "playlist is empty — the scan test must have left at least one item "
+        "behind; without media there is nothing to advance to (a skip here "
+        "would prove nothing, so fail loudly)"
+    )
 
     first = _current_media()
-    # Force an advance via the control API, then confirm the index changes.
+    assert first is not None, (
+        "current_media.json is missing or unreadable — the frontend is not "
+        "reporting what it is showing.  Without a baseline the advance check "
+        "would pass vacuously for ANY current item, so this is a setup failure."
+    )
+    first_index = first.get("index")
+    first_file = first.get("file")
+
+    # Force an advance via the control API, then confirm BOTH the index and
+    # the media identity changed.  An index-only check was vacuous twice over:
+    # with no baseline (first=None) every current item "differed" from the
+    # empty dict, and an index that moved onto the SAME media (e.g. a
+    # single-item playlist, where 'next' has nowhere to go) would still pass.
+    # The identity field is "file" — the basename the frontend publishes.
     _api_post("/api/control", {"cmd": "next"})
 
     deadline = time.monotonic() + _ADVANCE_WAIT
+    last_seen: dict | None = None
     while time.monotonic() < deadline:
         current = _current_media()
-        if current and current.get("index") != (first or {}).get("index"):
-            return
+        if current is not None:
+            last_seen = current
+            if current.get("index") != first_index and current.get("file") != first_file:
+                return
         time.sleep(2)
-    pytest.fail("slideshow did not advance after 'next' command")
+    pytest.fail(
+        f"slideshow did not advance after 'next' command: baseline was "
+        f"index={first_index} file={first_file!r}, last seen "
+        f"index={None if last_seen is None else last_seen.get('index')} "
+        f"file={None if last_seen is None else last_seen.get('file')!r} "
+        f"(playlist has {len(playlist)} item(s); a single-item playlist "
+        "cannot advance)"
+    )

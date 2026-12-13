@@ -3,7 +3,7 @@
 
 /**
  * OTA updates module. Channel selector, update status, available versions,
- * specific-release install, rollback, auto-update schedule and full OS upgrade.
+ * specific-release install, rollback and auto-update schedule.
  */
 
 import {
@@ -439,30 +439,6 @@ function bindUpdateControls() {
             }
         } catch (_) {
             showToast("Services restarting — the page will reconnect shortly.", "info", 8000);
-        }
-    });
-
-    // ── Full OS upgrade ───────────────────────────────────────
-    var aptBtn = document.getElementById("btn-apt-upgrade");
-    aptBtn?.addEventListener("click", async function () {
-        if (!(await confirmDialog(
-            "Run a full OS upgrade (apt update && apt upgrade) and reboot when complete? This can take a while.",
-            { okText: "Upgrade & Reboot" }
-        ))) {
-            return;
-        }
-
-        var restore = setButtonBusy(aptBtn, "Upgrading\u2026");
-        try {
-            var result = await apiPost("/updates/apt-upgrade");
-            if (result && result.status === "ok") {
-                showToast("Full OS upgrade started — the system will reboot when complete.", "success", 8000);
-            } else {
-                showToast((result && result.message) || "Upgrade failed", "error", 5000);
-                restore();
-            }
-        } catch (_) {
-            showToast("Upgrade in progress — the page will reconnect after reboot.", "info", 8000);
         }
     });
 

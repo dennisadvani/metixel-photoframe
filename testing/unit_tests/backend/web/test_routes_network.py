@@ -8,6 +8,8 @@ import json
 import time
 from unittest import mock
 
+import pytest
+
 
 def _wait_for_call(callable_mock, timeout: float = 3.0) -> None:
     """Busy-wait until a background thread has invoked the mock."""
@@ -107,6 +109,13 @@ class TestNetworkForget:
 
 
 class TestApStatus:
+    @pytest.fixture(autouse=True)
+    def _no_interface_evidence(self, monkeypatch):
+        """Keep the class hermetic: never shell out to `iw` from a unit test."""
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "ap_interface_state", lambda: None)
+
     def test_ap_active(self, client, monkeypatch):
         import metixel.backend.web.routes.network as net_mod
 
@@ -117,6 +126,8 @@ class TestApStatus:
         assert resp.status_code == 200
         data = json.loads(resp.data)
         assert data["active"] is True
+        # Nothing generated a PIN here: the hotspot is up, the portal is not usable.
+        assert data["pin_active"] is False
         # The SSID is reported so the UI never hardcodes a name: with several
         # frames in one house each broadcasts a MAC-suffixed SSID, and naming
         # the wrong one sends the user to a different access point.
@@ -130,6 +141,105 @@ class TestApStatus:
 
         resp = client.get("/api/network/ap-status")
         assert json.loads(resp.data)["ssid"] == "Metixel-Setup-12ABC3"
+
+    def test_hotspot_without_a_pin_reports_pin_inactive(self, client, monkeypatch):
+        """A broadcasting hotspot the controller has no PIN for is not usable.
+
+        hostapd can be up without the controller being in AP_ACTIVE — a restart
+        that tore down a stale AP, or anything that raised the hotspot outside
+        the state machine.  ``validate_pin`` then rejects every code, which the
+        user reads as "my PIN is wrong", so the status endpoint must be able to
+        say "broadcasting, but no PIN".
+        """
+        import metixel.backend.web.routes.network as net_mod
+
+        class _NoPinController:
+            pin = ""
+
+            def is_connection_in_use(self) -> bool:
+                return False
+
+        monkeypatch.setattr(net_mod, "is_ap_mode_active", lambda: True)
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: _NoPinController())
+
+        data = json.loads(client.get("/api/network/ap-status").data)
+        assert data["active"] is True
+        assert data["pin_active"] is False
+
+    def test_controller_pin_marks_the_portal_usable(self, client, monkeypatch):
+        import metixel.backend.web.routes.network as net_mod
+
+        class _PinnedController:
+            pin = "1234"
+
+            def is_connection_in_use(self) -> bool:
+                return False
+
+        monkeypatch.setattr(net_mod, "is_ap_mode_active", lambda: False)
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: _PinnedController())
+
+        data = json.loads(client.get("/api/network/ap-status").data)
+        assert data["active"] is True
+        assert data["pin_active"] is True
+
+
+class TestApStatusInterfaceMode:
+    """`interface_ap_mode` separates "hostapd is running" from "a client can join".
+
+    Without it, a frame whose driver left wlan0 in managed mode reports a healthy
+    captive portal, shows the user a PIN, and offers a network their phone does not
+    list.  Every other signal in the stack — the unit state, hostapd's own
+    AP-ENABLED log line, dnsmasq handing out addresses — is green in that state.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_interface_evidence(self, monkeypatch):
+        """Default to "could not read the radio", so each test states its own case."""
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "ap_interface_state", lambda: None)
+        monkeypatch.setattr(net_mod, "is_connected", lambda: False)
+
+    def test_joinable_ap_reports_the_interface_in_ap_mode(self, client, monkeypatch):
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "is_ap_mode_active", lambda: True)
+        monkeypatch.setattr(net_mod, "ap_interface_state", lambda: (True, "Metixel-Setup-AABBCC"))
+
+        data = json.loads(client.get("/api/network/ap-status").data)
+        assert data["active"] is True
+        assert data["interface_ap_mode"] is True
+
+    def test_running_but_invisible_ap_reports_false(self, client, monkeypatch):
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "is_ap_mode_active", lambda: True)
+        monkeypatch.setattr(net_mod, "ap_interface_state", lambda: (False, ""))
+
+        data = json.loads(client.get("/api/network/ap-status").data)
+        # `active` stays true: the portal IS the way in, and callers still need to
+        # know that.  The new field is what makes it diagnosable rather than deniable.
+        assert data["active"] is True
+        assert data["interface_ap_mode"] is False
+
+    def test_no_ap_means_no_radio_read_at_all(self, client, monkeypatch):
+        """This endpoint is polled by the SPA: no AP, no subprocess."""
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "is_ap_mode_active", lambda: False)
+
+        calls: list[None] = []
+
+        def _probe() -> None:
+            calls.append(None)
+            return None
+
+        monkeypatch.setattr(net_mod, "ap_interface_state", _probe)
+
+        data = json.loads(client.get("/api/network/ap-status").data)
+        assert data["active"] is False
+        assert data["interface_ap_mode"] is None
+        assert not calls
 
 
 class TestApStart:
@@ -218,6 +328,66 @@ class TestApStart:
         resp = client.post("/api/network/ap-start")
         assert resp.status_code == 500
         assert "log" in json.loads(resp.data)["message"].lower()
+
+
+class TestApStop:
+    """POST /api/network/ap-stop — the mirror image of ``ap_start``.
+
+    Stopping the unit behind the controller's back is what wrote
+    ``AP died unexpectedly — marking exhausted`` into the journal of a frame that had
+    just been asked, over its own API, to stop broadcasting: the monitor only knows
+    three exits from ``AP_ACTIVE``, and an API call was not one of them.  That false
+    WARNING is indistinguishable from a real hostapd crash, which is the line that
+    sends whoever is debugging the radio to the wrong conclusion.
+    """
+
+    def test_stops_through_the_controller(self, client, monkeypatch):
+        import metixel.backend.network_manager as nm
+        import metixel.backend.web.routes.network as net_mod
+
+        calls: list[str] = []
+
+        class FakeController:
+            def stop_ap(self) -> bool:
+                calls.append("stop")
+                return True
+
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: FakeController())
+
+        def _explode() -> bool:  # pragma: no cover - asserted not to run
+            raise AssertionError("stop_ap_mode() must not be called with a controller")
+
+        monkeypatch.setattr(nm, "stop_ap_mode", _explode)
+
+        resp = client.post("/api/network/ap-stop")
+        assert resp.status_code == 200
+        assert calls == ["stop"]
+        assert json.loads(resp.data)["status"] == "ok"
+
+    def test_controller_failure_reports_500(self, client, monkeypatch):
+        import metixel.backend.web.routes.network as net_mod
+
+        class FakeController:
+            def stop_ap(self) -> bool:
+                return False
+
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: FakeController())
+
+        resp = client.post("/api/network/ap-stop")
+        assert resp.status_code == 500
+        assert "log" in json.loads(resp.data)["message"].lower()
+
+    def test_falls_back_to_the_manager_without_a_controller(self, client, monkeypatch):
+        """No controller (a backend started without the monitor) must still work."""
+        import metixel.backend.network_manager as nm
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: None)
+        monkeypatch.setattr(nm, "stop_ap_mode", lambda: True)
+
+        resp = client.post("/api/network/ap-stop")
+        assert resp.status_code == 200
+        assert json.loads(resp.data)["status"] == "ok"
 
 
 class TestNetworkRadio:

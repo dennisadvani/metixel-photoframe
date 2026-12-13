@@ -10,10 +10,14 @@
 
 import {
     closeDrawer,
+    getCurrentPage,
+    hasSubList,
+    isSubListOpen,
     navigateTo,
     openDrawer,
     registerPage,
     setAuthRequiredHandler,
+    setSubListOpen,
 } from "./core.js";
 import { loadDashboard } from "./dashboard-page.js";
 import { loadSettings } from "./settings-page.js";
@@ -30,8 +34,20 @@ import { showLogin } from "./login.js";
         link.addEventListener("click", (e) => {
             e.preventDefault();
             const page = link.dataset.page;
-            navigateTo(page);
-            closeDrawer();
+            if (hasSubList(page)) {
+                // Pages with a card sub-list: clicking the same (already
+                // active, expanded) item collapses it; otherwise navigate to
+                // the top of the page — navigateTo expands the sub-list.  The
+                // drawer stays open (mobile included) so sub-items are tappable.
+                if (page === getCurrentPage() && isSubListOpen(page)) {
+                    setSubListOpen(page, false);
+                    return;
+                }
+                navigateTo(page);
+            } else {
+                navigateTo(page);
+                closeDrawer();
+            }
         });
     });
 

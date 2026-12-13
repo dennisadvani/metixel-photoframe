@@ -10,15 +10,50 @@ unchanged.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+
 import pytest
 
 from metixel.backend import network_controller as nc
 from metixel.backend.network_controller import NetworkController, NetworkState
 
 
-@pytest.fixture
-def controller() -> NetworkController:
-    return NetworkController({})
+@pytest.fixture(autouse=True)
+def _no_real_cli(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """No test in this file may reach a real subprocess (CONTRIBUTING.md).
+
+    The controller shells out through network_manager for every radio/CLI
+    decision: ``__init__`` consults ``is_ap_mode_active()`` — and stops a
+    stale AP via ``_stop_ap()`` — so CONSTRUCTION alone runs ``systemctl``;
+    on a Pi with the AP genuinely up it would tear it down with ``sudo``.
+    ``tick()`` and the state transitions probe further (interfaces, saved
+    networks, AP start/scan).  Inert defaults are installed here; tests that
+    need a specific answer override with their own ``monkeypatch.setattr``,
+    which runs later and wins.
+    """
+    monkeypatch.setattr(nc, "is_ap_mode_active", lambda: False)
+    monkeypatch.setattr(nc, "is_ethernet_connected", lambda: False)
+    monkeypatch.setattr(nc, "is_wifi_connected", lambda: False)
+    monkeypatch.setattr(nc, "is_wifi_hardware_present", lambda: False)
+    monkeypatch.setattr(nc, "has_saved_wifi_networks", lambda: False)
+    monkeypatch.setattr(nc, "is_connected", lambda: False)
+    monkeypatch.setattr(nc, "pre_scan_for_ap", lambda: None)
+    monkeypatch.setattr(nc, "_start_ap", lambda: False)
+
+    stopped: list[bool] = []
+
+    def _stop() -> bool:
+        stopped.append(True)
+        return True
+
+    monkeypatch.setattr(nc, "_stop_ap", _stop)
+    yield
+    assert stopped == [], (
+        "a test drove _stop_ap — the real implementation runs "
+        "`sudo systemctl stop hostapd dnsmasq`; patch it explicitly if that "
+        "is intended"
+    )
 
 
 class TestTestModeFlag:
@@ -109,6 +144,123 @@ class TestForceApActive:
         assert ctrl.force_ap_active() is False
         # A failed start must not leave a PIN claiming an AP that isn't there.
         assert ctrl.pin == ""
+
+
+def _raise_ap(ctrl: NetworkController, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Put *ctrl* in ``AP_ACTIVE`` with a PIN and return the ``_stop_ap`` call log.
+
+    The real `_stop_ap` runs `sudo systemctl stop hostapd dnsmasq`, so it is replaced by
+    a recorder in every test that drives a stop — the autouse fixture forbids the real
+    one precisely so a test cannot silently act on the radio of the machine it runs on.
+    """
+    monkeypatch.setattr(nc, "_start_ap", lambda: True)
+    monkeypatch.setattr(nc, "pre_scan_for_ap", lambda: None)
+
+    stopped: list[str] = []
+
+    def _stop() -> bool:
+        stopped.append("stop")
+        return True
+
+    monkeypatch.setattr(nc, "_stop_ap", _stop)
+    # The tick has an early return for an Ethernet-only device (no wlan0), which the
+    # autouse fixture's default would otherwise take — the AP branches never run.
+    monkeypatch.setattr(nc, "is_wifi_hardware_present", lambda: True)
+
+    ctrl._state = NetworkState.CLIENT_DISCONNECTED
+    assert ctrl.force_ap_active() is True
+    return stopped
+
+
+class TestStopAp:
+    """``stop_ap()`` — the controller-side exit for a deliberate AP stop.
+
+    The monitor reads "hostapd is gone while I am AP_ACTIVE" as a crash, because the only
+    exits it knows are a reconnect, the ``ap_max_duration_seconds`` timer and a guarded
+    connection attempt.  The old ``/api/network/ap-stop`` stopped the unit itself, so every
+    manual stop — and every functional-test teardown — logged
+    ``AP died unexpectedly — marking exhausted`` on a device behaving exactly as told.  A
+    false WARNING that looks identical to a real hostapd crash is worse than no WARNING:
+    it is what sends whoever debugs the radio to the wrong conclusion.
+    """
+
+    def test_deliberate_stop_leaves_ap_active_before_the_tick(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ctrl = NetworkController({})
+        stopped = _raise_ap(ctrl, monkeypatch)
+
+        with caplog.at_level(logging.WARNING, logger="metixel.backend.network_controller"):
+            assert ctrl.stop_ap() is True
+            # The monitor tick that follows must find nothing to be surprised by.
+            ctrl.tick()
+
+        assert ctrl.state == NetworkState.AP_EXHAUSTED
+        assert stopped == ["stop"]
+        assert not [r for r in caplog.records if "died unexpectedly" in r.getMessage()]
+
+    def test_stop_clears_the_pin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stopped AP must not keep advertising a PIN that nothing will accept."""
+        ctrl = NetworkController({})
+        _raise_ap(ctrl, monkeypatch)
+        assert ctrl.pin != ""
+
+        assert ctrl.stop_ap() is True
+        assert ctrl.pin == ""
+
+    def test_genuine_crash_is_still_reported(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The guard must not swallow the real failure mode it was added to avoid.
+
+        hostapd dying on its own (driver reset, config error, OOM) has to stay visible:
+        nothing here marks the AP as "stopped on request".
+        """
+        ctrl = NetworkController({})
+        _raise_ap(ctrl, monkeypatch)
+
+        monkeypatch.setattr(nc, "is_ap_mode_active", lambda: False)
+        with caplog.at_level(logging.WARNING, logger="metixel.backend.network_controller"):
+            ctrl.tick()
+
+        assert ctrl.state == NetworkState.AP_EXHAUSTED
+        assert any("died unexpectedly" in r.getMessage() for r in caplog.records)
+
+    def test_stops_an_ap_the_controller_never_raised(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An AP the state machine does not own still has to come down.
+
+        hostapd surviving a reboot, or a manual ``systemctl start hostapd``, leaves wlan0
+        in master mode with no PIN anyone can validate — and blocks the interface from
+        rejoining a network.  The stop endpoint has to fix that even when the controller
+        thinks there is no AP to stop.
+        """
+        monkeypatch.delenv(nc._TEST_MODE_ENV, raising=False)
+        ctrl = NetworkController({})
+        stopped = _raise_ap(ctrl, monkeypatch)
+        assert ctrl.stop_ap() is True  # now AP_EXHAUSTED, AP down
+
+        # A stale unit reappears while the controller is not in AP_ACTIVE.
+        monkeypatch.setattr(nc, "is_ap_mode_active", lambda: True)
+        ctrl._state = NetworkState.CLIENT_CONNECTED
+        stopped.clear()
+
+        assert ctrl.stop_ap() is True
+        assert stopped == ["stop"]
+        assert ctrl.state == NetworkState.CLIENT_CONNECTED
+
+    def test_noop_when_no_ap_exists_anywhere(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Nothing up, nothing to do — and no `sudo systemctl stop` for the sake of it."""
+        monkeypatch.delenv(nc._TEST_MODE_ENV, raising=False)
+        ctrl = NetworkController({})
+        stopped = _raise_ap(ctrl, monkeypatch)
+        assert ctrl.stop_ap() is True
+        stopped.clear()
+
+        monkeypatch.setattr(nc, "is_ap_mode_active", lambda: False)
+        ctrl._state = NetworkState.CLIENT_CONNECTED
+
+        assert ctrl.stop_ap() is True
+        assert stopped == []
 
 
 class TestStateMachineInTestMode:

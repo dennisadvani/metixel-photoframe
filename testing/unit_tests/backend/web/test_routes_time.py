@@ -10,6 +10,8 @@ timezone and can force an NTP sync on demand.
 from __future__ import annotations
 
 import json
+import os
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -89,13 +91,37 @@ class TestTimezoneList:
 
 
 class TestSetTimezoneAppliesToProcess:
+    """The REAL ``_apply_process_timezone`` must run: ``timedatectl`` only
+    rewrites ``/etc/localtime``; without the helper the backend process keeps
+    reporting its start-up zone.  Only ``subprocess.run`` is faked — the
+    helper's observable effect (``os.environ["TZ"]`` + ``tzset()``) is asserted
+    directly, and the process environment is restored afterwards."""
+
+    @staticmethod
+    def _restore_tz(original: str | None) -> None:
+        if original is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original
+        time.tzset()
+
     def test_process_zone_updated_after_set(self, client, monkeypatch):
         monkeypatch.setattr(time_mod.subprocess, "run", mock.MagicMock(return_value=_ok()))
-        applied = mock.MagicMock()
-        monkeypatch.setattr(time_mod, "_apply_process_timezone", applied)
-        resp = client.post("/api/time/timezone", json={"timezone": "Europe/Paris"})
-        assert resp.status_code == 200
-        applied.assert_called_once_with("Europe/Paris")
+        # Baseline: pin the process to UTC so the assertion below is
+        # deterministic regardless of the host's own zone.
+        time_mod._apply_process_timezone("UTC")
+        assert time.tzname == ("UTC", "UTC")
+        original_tz = os.environ.get("TZ")
+        try:
+            resp = client.post("/api/time/timezone", json={"timezone": "Europe/Paris"})
+            assert resp.status_code == 200
+            # The helper's real effect: the environment adopted the zone and
+            # tzset() applied it at the C level — the process zone names
+            # changed (Paris = CET winter / CEST summer).
+            assert os.environ["TZ"] == "Europe/Paris"
+            assert time.tzname == ("CET", "CEST")
+        finally:
+            self._restore_tz(original_tz)
 
     def test_process_zone_not_touched_on_failure(self, client, monkeypatch):
         monkeypatch.setattr(
@@ -103,11 +129,16 @@ class TestSetTimezoneAppliesToProcess:
             "run",
             mock.MagicMock(return_value=SimpleNamespace(returncode=1, stderr="bad", stdout="")),
         )
-        applied = mock.MagicMock()
-        monkeypatch.setattr(time_mod, "_apply_process_timezone", applied)
-        resp = client.post("/api/time/timezone", json={"timezone": "Europe/Paris"})
-        assert resp.status_code == 500
-        applied.assert_not_called()
+        time_mod._apply_process_timezone("UTC")
+        original_tz = os.environ.get("TZ")
+        try:
+            resp = client.post("/api/time/timezone", json={"timezone": "Europe/Paris"})
+            assert resp.status_code == 500
+            # A failed timedatectl must leave the process zone alone.
+            assert os.environ["TZ"] == "UTC"
+            assert time.tzname == ("UTC", "UTC")
+        finally:
+            self._restore_tz(original_tz)
 
 
 class TestSyncTimeNow:

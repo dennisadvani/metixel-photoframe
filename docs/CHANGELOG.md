@@ -5,6 +5,383 @@ All notable changes to Metixel Photoframe will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`GET /api/health` now reports a restart that is already scheduled.** Saving
+  pipeline-affecting settings restarts the backend about two seconds **after**
+  the save's own response has flushed, so every client asking "is it healthy?"
+  got an honest YES from a process about to be replaced — and the restart landed
+  inside whatever ran next. `restart_pending` names the units and the reason, or
+  is `null` when nothing is queued. It is bounded deliberately: a restart that
+  failed stops being advertised, so a healthy device can never look pending
+  forever. The functional suite and the dashboard test harness settle on it
+  instead of guessing at a sleep, so a settings save that bounced the service out
+  from under a test no longer surfaces as a failure in some unrelated test.
+
+### Fixed
+
+- **A backend restart could leave the captive portal with no networks.**
+  hostapd is a systemd service, so the AP outlives the backend process that
+  raised it — and a restarted backend starts with an empty in-process scan
+  cache while the radio cannot scan in AP mode at all. Anyone opening the
+  setup page after a config-save restart got an empty network list. The last
+  scan is now published to tmpfs (`/run/metixel/wifi_scan.json`) and recovered
+  on demand (within an hour), so a restart costs RAM, never flash.
+- **Wi-Fi scans that returned nothing.** `nmcli device wifi rescan` is
+  asynchronous, but the code read the list back once after a fixed 10 s sleep —
+  which frequently still came back empty, especially right after the AP came
+  down. Scans now poll until results appear and take one more rescan before
+  giving up, which also makes the common case faster (~2 s instead of 10 s).
+  `connect_to_network` waits for the SSID it is about to join instead of
+  guessing at a sleep, removing the "No network with SSID … found" failure
+  after AP teardown, and a disabled radio returns immediately rather than
+  burning the scan timeout to produce an empty list.
+
+- **`/api/network/ap-status` could report a captive portal that cannot be
+  used.** A hotspot can be broadcasting while the controller holds no PIN — a
+  restart that tore down a stale AP, or anything that raised hostapd outside the
+  state machine — and such a portal rejects **every** code, which the user reads
+  as "my PIN is wrong". The endpoint now answers `pin_active` alongside
+  `active`, and the docs say which one PIN validation must check.
+
+- **A frame could advertise a hotspot no device could find.** `start_ap_mode()` checked
+  that hostapd and dnsmasq were *active*, which is not the same claim: the Pi's
+  brcmfmac driver can leave wlan0 in managed mode with NO-CARRIER while hostapd reports
+  AP-ENABLED. Every other signal in the stack agrees in that state — the unit is active,
+  `ap-status` says the portal is up, the frame shows the PIN, dnsmasq hands out addresses
+  on an interface nobody can join — so the failure was invisible. wlan0's interface mode
+  is now read back off the radio before the AP is declared activated; the log says what
+  the radio actually did rather than what was intended, and `ap-status` answers
+  `interface_ap_mode` (true / false / null) so "running but invisible" is a fact the API
+  can report instead of a guess.
+- **That check would have lied if it had shipped as written.** `iw` lives in `/usr/sbin`,
+  which is not on the PATH systemd gives the backend — the same trap that already bit
+  `rfkill` and the functional suite — so a bare `iw` fails on a healthy device and a
+  "read the radio" check reads that as a silent radio. Paths are resolved explicitly now,
+  and "could not read the interface" is kept distinct from "the interface is not an AP":
+  only the second one is evidence. The verification also deliberately does **not** restart
+  hostapd: the NetworkController polls `systemctl is-active hostapd` every 5 s and reads a
+  flap as "AP died unexpectedly" → `AP_EXHAUSTED`, which is terminal and would turn a
+  maybe-invisible hotspot into a guaranteed absent one. Activation still fails **open**.
+
+- **A deliberate AP stop was logged as a crash.** `POST /api/network/ap-stop` called
+  `stop_ap_mode()` directly, i.e. it took hostapd down behind the state machine's back.
+  The monitor's only known exits from `AP_ACTIVE` are a reconnect, the
+  `ap_max_duration_seconds` timer and a guarded connection attempt, so it reported the
+  disappearance as `AP died unexpectedly — marking exhausted`: a WARNING claiming a hostapd
+  failure on a frame doing exactly what it had just been told to do, indistinguishable in
+  the journal from the real crash it exists to catch. Stopping now goes through
+  `NetworkController.stop_ap()`, which leaves `AP_ACTIVE` under the same lock and logs the
+  ordinary `ap_active → ap_exhausted` transition. The terminal outcome is unchanged on
+  purpose — a hotspot the user switched off stays off until connectivity returns or
+  `ap-start` is called again — and a genuine crash is still reported, which the tests now
+  pin from both sides.
+
+### Testing
+
+- **The AP suites stopped racing the daemon for one hostapd unit.** They raised the
+  hotspot by calling `start_ap_mode()` in their own process while the running backend's
+  `NetworkController` was doing the same on its own schedule — and that controller polls
+  `systemctl is-active hostapd` every 5 s and reads the test's churn as "AP died
+  unexpectedly" → `AP_EXHAUSTED`, so it tore down the AP mid-suite and the failure landed
+  on whichever test happened to be running. `test_ap.py` and the `ap_up` fixture now raise
+  it through `POST /api/network/ap-start`, which is also the only path that mints the
+  portal PIN. They take the AP down first and then **keep asking** while they wait: an
+  `ap-start` that lands before the daemon has noticed that stop is answered as a no-op
+  ("already `AP_ACTIVE`, still holding the old PIN") for an interface that is already
+  down, and a single ask cannot tell that from "still starting" — the suite used to sit
+  in its poll for the full timeout.
+- **The functional suite no longer ends with a hotspot broadcasting.** The AP modules
+  leave the portal up between themselves (the PIN tests need it) but the invocation now
+  tears it down at session end. Left running, it has to be repaired by the runner's
+  post-run report — and a hot AP at the *start* of the next run changes what the Wi-Fi
+  suite measures, because a live scan is illegal in AP mode.
+- **The AP tests now wait for the radio, not the systemd unit.** They read the interface
+  mode and SSID off `iw dev wlan0 info`, which stays empty until wlan0 has actually
+  entered AP mode — so a freshly raised AP made three of them fail as "hostapd broadcasts
+  `''`" on a device that was fine a second later. They now poll for it, and fail with the
+  commands that diagnose a radio that never starts beaming.
+- **The runner now hands the network suites a fresh controller, and stops stranding the
+  display while it does it.** `AP_EXHAUSTED` is intentional terminal behaviour — a
+  disconnected frame must not broadcast a setup hotspot forever — and nothing in the
+  product re-arms it, so the only reliable reset is a new process: the state machine is
+  rebuilt and a stale AP is stopped at init. `run_functional_tests.sh` now restarts the
+  services that way before the network suites. Doing so exposed a real trap in the runner
+  itself: enabling and disabling network test mode restarted **only** `metixel-backend`,
+  and because `metixel-cage.service` declares `Requires=metixel-backend.service`, that
+  stopped the frontend and never brought it back — the AP suite ran against a black frame
+  and the post-run repair step hid it. Service restarts now name both units in one
+  transaction.
+- **The AP fixture no longer tears down a hotspot that is already working.** Tearing down
+  a healthy AP is what writes `AP died unexpectedly — marking exhausted` into the log of a
+  device that is fine, and that is precisely the line that sends the next person debugging
+  the wrong thing. It now re-raises only when the portal is not demonstrably usable
+  (interface not in AP mode, or no live PIN), asking the radio as well as the API. The
+  other half of that noise was not the harness's to fix: every intentional stop was
+  misreported by the daemon itself, and that is fixed in the product (see **Fixed** — a
+  deliberate AP stop was logged as a crash).  Measured on the frame: the AP +
+  captive-portal invocation went from 2 `AP died unexpectedly` entries in the device's
+  journal to 0, with the same 13 tests passing.
+- **An AP failure now quotes the daemon's own state transitions.** The suite attaches the
+  last few `network_controller` / `network_manager` journal lines to the message, so "the
+  AP never came up" becomes "`ap_exhausted → ap_active` never ran", or "auto-stopped after
+  `ap_max_duration_seconds`".
+- **`docs/testing.md` gained the host-state contract** the network suites depend on: the
+  daemon owns the AP, `AP_EXHAUSTED` is expected terminal behaviour, suites settle instead
+  of sleeping, and there is a recovery ladder (restart both services → release wlan0 from
+  AP mode → reboot) for a run that leaves the frame mid-transition. It also records how to
+  run the gates against **unreleased** code: the suites talk to the running backend, so a
+  change to the daemon's own behaviour has to reach the frame through `update.sh`
+  (`--staged-dir`) or the gate passes against the previous release — and a bundle made from
+  a named ref needs `git clone -b`, or the clone is silently empty.
+- **The functional runner now checks the frame before and after a run.** A
+  pre-flight removes a test-mode drop-in left behind by an interrupted run
+  (it silently changes what the Wi-Fi suites measure), stops a hotspot still
+  broadcasting from that run, and insists the frontend heartbeat is fresh; the
+  run ends by reporting services, hotspot state and heartbeat, and repairing
+  what it can. It also turns out `metixel-cage` declares
+  `Requires=metixel-backend.service`: stopping the backend stops the display,
+  and a later plain `start` does **not** bring it back — so pausing the backend
+  now pauses and resumes the frontend with it. Without that, every suite after
+  the Wi-Fi suite ran against a black screen and failed as "no current media".
+- **Captive-portal PIN tests now require a PIN.** They used to trust
+  `ap-status.active`, which is true for a hotspot the controller never raised —
+  so `test_ap.py` leaving hostapd running made the PIN tests fail with
+  "No PIN active". The fixture now drops a PIN-less hotspot and asks the
+  controller to raise its own, and skips with the real reason if it cannot.
+- **The functional Wi-Fi suite no longer races the daemon.** Both the suite's
+  own `NetworkController` and the running backend's controller drive the same
+  hostapd unit and wlan0, so whichever ticked last decided the result — and
+  which one that was depended on a test-mode drop-in left behind by an earlier
+  run. `run_functional_tests.sh` now pauses the backend for the Wi-Fi suite
+  (nothing in it talks to the backend over HTTP) and brings it back afterwards,
+  clears any stale drop-in, adds SSH keepalives plus a single retry when a
+  session dies mid-suite (rc=255 is ssh, not pytest), and the suite now stops a
+  leftover AP before scanning, retries a scan, re-checks the **Wi-Fi** link
+  rather than any interface, and retries the post-AP connect race.
+- **The Playwright pre-flight now guarantees the frame is in a known state.**
+  `global-setup.js` verifies — and repairs — the state the suite assumes: no web
+  password, HTTPS off, nginx stopped, and `METIXEL_URL` answering plain HTTP. It
+  probes the backend's direct `:8080` origin over SSH so it stays readable even
+  while port 80 is mid-redirect, and it aborts the run with a precise message
+  instead of letting 47 misleading failures cascade. The dashboard pause/resume
+  test now waits for the playlist to converge after the restarts the previous
+  test schedules, which is what made it flaky.
+- **MQTT functional test tolerates a transient broker.** A TCP-level failure
+  reaching the broker is retried three times with the reason logged, so a
+  momentary LAN/broker hiccup no longer reddens an otherwise green run, while a
+  genuinely dead broker still fails loudly.
+
+## [1.3.0]
+
+### Added
+
+- **Per-source relaxed TLS verification** — the Immich and Google Photos
+  cards gained a **Relax certificate verification** checkbox
+  (`sync.immich.ssl_relaxed`, `sync.google_photos.ssl_relaxed`). Off by
+  default: an invalid or self-signed certificate fails the connection.
+  It is an opt-in escape hatch for users who cannot install a proper CA
+  cert; uploading one via the CA Certificate dropdown remains the safer
+  option, and the UI says so. The certificate upload controls also gained
+  a custom styled **file picker** (replacing the native file input), and
+  the navigation drawer now supports card sub-lists.
+
+- **Reconnect-reload cooldown** in the dashboard SPA: a reconnect after a
+  connection failure reloads the page at most once per 20 s window.  The
+  stamp lives in `sessionStorage` so it survives the reload itself (an
+  in-memory stamp re-arms on every page and the storm continues).  Without
+  it, a flickering link — or a browser-side rewrite of requests — turns
+  every reconnect into a full reload (measured 186 navigations in 30 s
+  under 50 % API failure; 4 with the cooldown).
+- **HTTPS for the web dashboard + trusted CA certificates for sync
+  sources** (System → Security → **HTTPS & Certificates**). Two flavours of
+  TLS, both configured entirely from the web UI:  *Inbound — the dashboard itself.* Enabling HTTPS starts a minimal
+  **nginx reverse proxy** (`nginx-light`) in front of Flask: ports **80 and
+  443 both listen** at the same time, and an optional (off by default)
+  redirect sends plain HTTP to HTTPS. A **self-signed certificate is
+  generated automatically** on first enable (CN `metixel.local`, SANs for
+  localhost / loopback / the hostname / the current LAN address), or you can
+  **upload your own** certificate + key — as files or pasted PEM. Uploads
+  are validated server-side: the pair must match, encrypted keys are
+  rejected, and expiry / self-signed status are reported as warnings. The
+  whole nginx host state (site config, symlinks, service, and the 80→8080
+  iptables redirect, which is removed while nginx owns port 80 and restored
+  when HTTPS is off) is converged by `scripts/nginx_apply.sh` — invoked by
+  `reconcile.sh` on every install/update and by the backend the moment a
+  setting changes. nginx is installed with Metixel but **only runs while
+  HTTPS is enabled**, so devices that never use it pay no memory. Toggles
+  answer immediately and converge the host state in the background (the
+  response rides the very connection the toggle reconfigures, so answering
+  after the flip would lose it), and the HTTP→HTTPS redirect answers **308**
+  so dashboard POSTs survive it (browsers downgrade POST→GET on 301).
+
+  *Outbound — trusting your servers.* Upload a server's **CA certificate**
+  once in the same card, then select it per source: the Immich and Google
+  Photos cards each gained a **CA Certificate** dropdown (used by both the
+  connection test and every sync request). This lets the frame talk to an
+  Immich instance — or any HTTPS endpoint — with a self-signed or
+  private-CA certificate. Removing a CA resets any source selecting it to
+  system verification and says so.
+
+  New config keys: `web.https_enabled`, `web.redirect_http_to_https`,
+  `web.ssl_cert_path`, `web.ssl_key_path`, `web.ssl_cert_cn`,
+  `sync.immich.ssl_ca_cert`, `sync.google_photos.ssl_ca_cert`. New API:
+  `/api/ssl/*`. New system dependency: `nginx-light`; new Python
+  dependency: `cryptography` (auto-installed on update).
+
+- **Google Photos sync** — a second sync source alongside Immich, on the
+  Sources page. Add as many shared albums as you like: paste a Google Photos
+  album's share link into a row and press **Save**; the frame mirrors each
+  whole album into its own `media/sync/google_photos/album_<album key>/`
+  subfolder, keyed on Google's immutable album id (the Immich convention), so
+  renaming the album never renames the folder — re-reading every album
+  on the poll interval, so photos you add arrive on their own. With strict
+  sync on (the default), photos removed from an album leave the frame too — but
+  never after a sync that could only read part of it; album folders no row
+  references (an edited link, a removed row) are removed as well. Upgrades from
+  the earlier flat layout move existing downloads into the album folder instead
+  of re-fetching them. The **X** on a row removes one album after a
+  confirmation — its row and its folder, never the others — and discards an
+  unsaved row outright. The single-link config of the first release migrates
+  into a one-row list automatically.
+
+  No Google account access is involved. Google retired the Library API's read
+  scopes on 31 March 2025, so the album's public share page is read instead
+  (first page from the embedded data, the rest via Google's internal
+  continuation rpc): it is **undocumented and can break when Google changes its
+  web UI**, the album must be shared by link, and videos may fail. Every
+  pagination loop is capped (200 pages / 50,000 items / 10 MB per response) and
+  a partial read still downloads what it found, reporting the gap.
+
+  It comes with a connection test, live progress, cancellation and a scheduled
+  pass. Files are named from the item's media key — so an item already on the
+  frame is never fetched twice — with the extension taken from the download
+  itself. The sync folder is protected the same way the Immich one is: the
+  Media Library refuses to delete files inside it, and the folder browser
+  refuses to delete the folder itself.
+
+- **Media Library: Show now, Rotate, and full-picture preview.** Each tile's
+  ⋮ menu gains **Show now** (the frame cuts straight to that item and carries
+  on from there) and, for images, **Rotate left / Rotate right**. Synced
+  (Immich / Google Photos) items now get the menu too, without Delete.
+  Rotating a JPEG is lossless — only its EXIF orientation tag changes; PNG, BMP,
+  single-frame GIF and WebP have their pixels turned. Rotating a synced photo
+  changes only Metixel's copy: the original in Google Photos or Immich is
+  untouched, and the confirmation message says so. The rotation survives later
+  syncs, but is lost if the file is removed and downloaded again. The rotated
+  photo is swapped into the slideshow at once, so Show now works immediately.
+
+  Hovering a thumbnail pops up the whole picture beside it, with its longest
+  edge at 250% of the thumbnail's width. Clicking it (or tapping it on a phone)
+  opens a large version instead.
+
+### Removed
+
+- **"Upgrade OS & Reboot" action** (Updates page) and its API endpoint
+  (`POST /api/updates/apt-upgrade`). A full OS upgrade could pull newer Mesa
+  packages that break the display stack, leaving the frontend in a restart
+  loop behind a black screen with no self-service recovery. OS updates are
+  deliberately not offered from the frame; the device stays on its validated
+  OS.
+
+### Fixed
+
+- Image thumbnails ignored EXIF orientation, so phone photos that play upright
+  on the frame could show sideways in the Media Library. Image dimensions in
+  the library now also follow the orientation. Existing sideways thumbnails are
+  rebuilt on the next start, or when the photo is rotated.
+- Photos played from their original file could be stretched when their EXIF
+  orientation turns them a quarter, because layout used the unrotated size.
+- A photo needing rotation was rejected ("Image optimisation failed") if any
+  unrelated EXIF tag was malformed. Such photos now play, preview and rotate.
+- **DSI panels (Raspberry Pi Touch Display 2) now work.** Built-in DSI/DPI
+  panels have no EDID, so `cage_launch.sh` and
+  `WlrOutput.disable_empty_outputs()` treated them as phantom HDMI ports and
+  switched them off. Cage was left with no output and the frontend restarted
+  in a loop (screen flicker, slideshow never appeared). DSI/DPI outputs are
+  now never disabled, and `DisplayPower` accepts a DSI/DPI connector without
+  an EDID.
+- **Display sleep on DSI panels.** `DisplayPower.set()` now tries the panel
+  backlight (`/sys/class/backlight/*/bl_power`) first, so sleep schedules work
+  without removing cage's only output. HDMI-only frames have no backlight
+  device and keep the existing behaviour.
+- **A Mesa update could prevent Metixel from starting.** Mesa changed how
+  `EGL_RENDERABLE_TYPE` is validated, breaking pi3d's EGL context creation.
+  A compatibility shim in the display backend restores the previous
+  behaviour on newer Mesa.
+- **Wi-Fi connect failing on Broadcom hardware.** On some stacks (brcmfmac
+  on the Pi) the one-shot `nmcli` connect path fails with generic association
+  errors that NetworkManager misreports as "Secrets were required, but not
+  provided", even though the saved profile holds the correct PSK. The
+  explicit-profile retry — which does connect — now also fires on these
+  association failures, not only on key-mgmt errors.
+- **A healthy wired link reported as disconnected.** NetworkManager reports
+  `connected (externally)` when another manager owns the link (e.g.
+  systemd-networkd configuring eth0 from the netboot kernel's `ip=dhcp`
+  parameter). The uplink checks matched only the exact `connected` state, so
+  the dashboard showed "disconnected" and the captive-portal AP fallback
+  fired on a working network. Both states now count as connected.
+- **Wi-Fi forget reported failure on a slow cleanup.** `forget_network`
+  deletes the saved profile first, so the follow-up `nmcli device disconnect`
+  is only best-effort cleanup; a hung or slow disconnect (wlan0 still
+  deactivating, residue from a recent AP cycle) raised a timeout and made the
+  whole forget report as failed. The disconnect is now wrapped so its timeout
+  is logged as a warning and the (successful) forget still succeeds.
+- **The installer's "stable" channel could offer a pre-release.** Tag-name
+  heuristics ("no dash in the name ⇒ stable") misread releases published
+  with GitHub's `--prerelease` flag — a pre-release is a property of the
+  *release*, not of the tag string. `bootstrap.sh` now resolves the channel
+  through the GitHub releases API and its `prerelease` flag, and the channel
+  descriptions were clarified.
+- **The first runtime-state write was suppressed on a freshly booted
+  machine.** The write throttle compared `time.monotonic()` (time since
+  boot) against a `0.0` "never written" sentinel, so any machine with an
+  uptime shorter than the throttle window silently skipped its first write —
+  on a Pi, suppressing the first update-check stamp after power-on. The
+  sentinel is now `None`.
+- **Material icons rendered at Google Fonts' default 24px.** Google Fonts
+  serves an unlayered `.material-symbols-outlined { font-size: 24px }`
+  rule, and unlayered author styles beat layered ones — so every layered
+  rule sizing an icon silently lost. All icon font-sizes now live in an
+  unlayered block. The media menu's kebab dots are additionally drawn in
+  CSS (three symmetric dots) instead of the `more_vert` glyph, whose
+  odd-width ink rendered off-centre at subpixel positions.
+- **PWA manifest icons 404'd on every load** — `site.webmanifest` pointed
+  at the site root instead of `/static/favicon/`.
+
+### Behind the scenes
+
+- **Pi hardware test-rig suite (`testing/pi/`)** — integration tests that
+  drive real devices end-to-end over the network: a fresh `bootstrap.sh`
+  install onto a vanilla Trixie Lite image, booting the latest pi-gen image
+  over netboot, and an OTA upgrade from an older image, each verifying the
+  Metixel stack, display, and journal. The rig library (`testing/pi/rig.py`)
+  controls a Tasmota smart plug for **true power cycles** (with a MAC safety
+  gate so a reassigned IP can never cut the wrong device), clean SSH
+  shutdown + power-off so the NFS export never sees a dirty unmount, a
+  journal-error gate that catches boot errors, and fail-fast scanning of the
+  installer log so an aborted install reports the real error instead of
+  timing out. Rig IPv6 is disabled for LANs that advertise it without a
+  working path. Documented in `docs/testing.md` and `testing/pi/README.md`.
+- **Tests & CI hardened** — the nginx-status test is now hermetic (stubs the
+  filesystem probe instead of only `shutil.which`), `cryptography` is
+  mirrored into the CI dependency list so mypy resolves the SSL imports,
+  vacuous test assertions were replaced with falsifiable behavioural checks,
+  the DHCP tests validate AP names and suffixes, and `@playwright/test` was
+  bumped to 1.65.2.
+- **Dev tooling** — a bash `sync-to-pi` script (Linux twin of the PowerShell
+  one) that asks for the SSH password once instead of repeatedly.
+
+### Thanks
+
+- **@JoshWG** (Joshua Goldstein) for the **Google Photos sync** contribution
+  (PR #64), and the rotate / hover-preview work behind the Media Library
+  entry above (PR #68).
+- **@thomas912** (Thomas) for **DSI panel support** — the Raspberry Pi Touch
+  Display 2 fix under Fixed (PR #69).
+
 ## [1.2.6]
 
 ### Added

@@ -66,8 +66,10 @@ except Exception:
     outputs = []
 
 for o in outputs:
+    name = o.get("name")
+    if isinstance(name, str) and name.startswith(("DSI", "DPI")):
+        continue  # built-in panels (e.g. Touch Display 2) never have EDID
     if o.get("enabled") and not (o.get("make") or o.get("model")):
-        name = o.get("name")
         if isinstance(name, str):
             print("metixel cage-launch: disabling phantom output (no monitor):", name)
             run(wlr, "--output", name, "--off")

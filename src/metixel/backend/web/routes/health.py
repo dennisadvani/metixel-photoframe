@@ -13,6 +13,7 @@ from typing import Any
 from flask import Blueprint, current_app, jsonify, request
 
 from metixel.shared.paths import run_path
+from metixel.shared.subprocess import pending_service_restart
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,11 @@ def health_check():
     # Read current media info from the frontend's state file
     health["current_media"] = _read_current_media()
     health["config_path"] = str(state.config_path)
+    # Settle signal: a restart this process has scheduled but has not run yet.
+    # Saving pipeline-affecting settings restarts the backend ~2s AFTER the
+    # response flushes, so without this every client races a service that is
+    # about to vanish (see metixel.shared.subprocess.pending_service_restart).
+    health["restart_pending"] = pending_service_restart()
     # Include display power state so the Web UI button reflects
     # the actual state (e.g. when the schedule turns it off).
     daemon = current_app.config.get("METIXEL_DAEMON")
@@ -218,10 +224,14 @@ def get_processing_status():
 
     Reads from the same file the frontend uses for its splash screen
     progress bar (``<run_dir>/processing_status.json``).
+
+    ``pipeline`` is the live queue (``busy`` / ``pending`` / ``processing``) — the progress
+    file describes the batch in hand, the queue says whether anything is in flight at all.
     """
     data = _read_json(str(run_path("processing_status.json")))
     if data is None:
-        return jsonify({"phase": "unknown", "total": 0, "processed": 0, "current_file": ""})
+        data = {"phase": "unknown", "total": 0, "processed": 0, "current_file": ""}
+    data["pipeline"] = _pipeline_state()
     return jsonify(data)
 
 
@@ -281,6 +291,28 @@ def _read_display_info() -> dict | None:
     return _read_json(str(run_path("display_info.json")))
 
 
+def _pipeline_state() -> dict[str, Any] | None:
+    """Live queue state from the optimiser running in this process, if there is one.
+
+    ``processing_status.json`` is the boot progress bar: it describes the batch in hand and
+    reads ``complete`` in the gap *between* batches.  The queue itself answers the harder
+    question — is anything being read or written right now — which is the state a caller
+    needs before it deletes media out of a folder the pipeline is working through
+    (see :mod:`metixel.backend.sync.prune`).
+
+    ``None`` means this process has no optimiser to ask, which is not the same as idle.
+    """
+    queue = current_app.config.get("METIXEL_OPT_QUEUE")
+    if queue is None:
+        return None
+    try:
+        status: dict[str, Any] = queue.pipeline_status()
+    except Exception:
+        logger.debug("Could not read pipeline state", exc_info=True)
+        return None
+    return status
+
+
 @health_bp.route("/processing-status", methods=["GET"])
 def processing_status():
     """Return per-phase processing progress + journal issues for the dashboard.
@@ -289,6 +321,10 @@ def processing_status():
     ``transcoding``) tracks its own ``total``/``processed`` independently.
     ``issues`` lists failed/skipped media from the processing journal so the
     UI can show why items are missing from the slideshow.
+
+    ``pipeline`` is the live queue state (``busy`` / ``pending`` / ``processing``) — the
+    progress file above describes the batch in hand, the queue says whether anything is in
+    flight at all (see :func:`_pipeline_state`).
     """
     data = _read_json(str(run_path("processing_status.json")))
     if data is None:
@@ -313,4 +349,5 @@ def processing_status():
 
     data.setdefault("active", None)
     data.setdefault("phases", {})
+    data["pipeline"] = _pipeline_state()
     return jsonify(data)

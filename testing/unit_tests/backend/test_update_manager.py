@@ -688,6 +688,24 @@ class TestUpdateScript:
 
         assert "already installed" in content
 
+        # The message alone is not the guard: the existing-install CHECK must
+        # exist as code, the guard block must EXIT (not warn-and-continue),
+        # and it must run BEFORE every mutating command — otherwise deleting
+        # the check while keeping the echo would still pass.
+        code_lines = [
+            ln for ln in content.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        ]
+        code = "\n".join(code_lines)
+        check = code.index('[ -L "${INSTALL_ROOT}/live" ]')
+        block = code[check : code.index("\nfi", check)]
+        assert "already installed" in block, "the refusal message is outside the guard block"
+        assert "exit 1" in block, "the guard warns but does not exit"
+        for mutating in ("apt-get update", "mkdir -p", "git clone", "cp -a"):
+            if mutating in code:
+                assert code.index(mutating) > check, (
+                    f"'{mutating}' runs BEFORE the already-installed guard"
+                )
+
     def test_update_script_has_rollback(self) -> None:
         content = _UPDATE_SCRIPT.read_text(encoding="utf-8")
 
@@ -863,9 +881,18 @@ class TestReconcileScript:
         )
         # Ownership is repaired, and the chown is non-recursive except where a
         # root-created file is the failure mode (recursive flag only for small
-        # dirs — never over the media tree).
-        assert 'chown "${owner}" "${path}"' in content
-        assert "recursive" in content
+        # dirs — never over the media tree).  Asserted on CODE with comments
+        # stripped: the rationale block mentions "recursive" at length without
+        # the command having to exist.
+        code = "\n".join(
+            ln for ln in content.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        )
+        # The data tree is owned by the app user, named explicitly at every
+        # call site — and the chown commands themselves are present as code.
+        assert '_ensure_dir "${DATA_DIR}" "pi:pi"' in code
+        assert '_ensure_dir "${DATA_DIR}/${d}" "pi:pi"' in code
+        assert 'chown "${owner}" "${path}"' in code
+        assert 'chown -R "${owner}" "${path}"' in code
 
 
 class TestUpdateChannelConsistency:

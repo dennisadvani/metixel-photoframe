@@ -19,6 +19,7 @@ node_modules/
 # IDE
 .vscode/*
 !.vscode/sync-to-pi.ps1
+!.vscode/sync-to-pi.sh
 !.vscode/tasks.json
 .idea/
 *.swp

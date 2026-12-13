@@ -13,6 +13,7 @@ with ``routes/media.py`` — invalidated by :func:`clear_cache`.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import os
@@ -21,7 +22,7 @@ import shutil
 import threading
 from pathlib import Path
 
-from metixel.shared.media import content_hash
+from metixel.shared.media import content_hash, displayed_size, upright
 from metixel.shared.paths import resolve_install_path
 
 logger = logging.getLogger(__name__)
@@ -53,12 +54,16 @@ def resolve_cache_dir(state) -> Path:
 
 
 def probe_image(path: Path) -> tuple[int, int]:
-    """Get image dimensions without a full decode."""
+    """Get displayed image dimensions without a full decode.
+
+    EXIF orientations 5–8 turn the image a quarter, so width and height are
+    swapped to match what the slideshow actually shows.
+    """
     try:
         from PIL import Image
 
         with Image.open(path) as img:
-            return img.size
+            return displayed_size(img)
     except Exception:
         return (0, 0)
 
@@ -204,11 +209,11 @@ def convert_heic(source, out_path: Path) -> bool:
     """
     try:
         import pillow_heif  # type: ignore[import-not-found, import-untyped]  # optional dep, no stubs
-        from PIL import Image, ImageOps
+        from PIL import Image
 
         pillow_heif.register_heif_opener()
         with Image.open(source) as opened:
-            img: Image.Image = ImageOps.exif_transpose(opened)
+            img: Image.Image = upright(opened)
             if img.mode not in ("RGB", "RGBA", "L"):
                 img = img.convert("RGB")
             img.save(out_path, "JPEG", quality=90)
@@ -237,6 +242,73 @@ def serve_resized_frame_bytes(path: Path) -> bytes | None:
     except Exception:
         logger.warning("Failed to resize frame: %s", path, exc_info=True)
         return None
+
+
+#: Longest edge of an on-the-fly preview (the web UI's full-picture popup).
+PREVIEW_MAX_PX = 1600
+#: At most this many previews decode at once — a fast mouse sweep across the
+#: grid must not stack up full-size decodes on a Pi.
+_preview_slots = threading.BoundedSemaphore(2)
+
+
+def render_preview_bytes(path: Path, max_px: int = PREVIEW_MAX_PX) -> bytes | None:
+    """Render an upright, downscaled JPEG preview of the image at ``path``.
+
+    JPEG ``draft`` mode lets libjpeg decode at 1/2–1/8 scale, so even a 24 MP
+    photo previews quickly on a Pi.  Returns ``None`` if the image cannot be
+    decoded.
+    """
+    with _preview_slots:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as handle:
+                with contextlib.suppress(Exception):
+                    handle.draft("RGB", (max_px, max_px))
+                img: Image.Image = upright(handle)
+                if img.mode in ("RGBA", "LA", "PA") or (
+                    img.mode == "P" and "transparency" in img.info
+                ):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", img.size, (0, 0, 0))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    img = bg
+                elif img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                img.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=85)
+                return buf.getvalue()
+        except Exception:
+            logger.warning("Failed to render preview: %s", path, exc_info=True)
+            return None
+
+
+def drop_playlist_entries(state, target: Path) -> set[str]:
+    """Remove every playlist item whose original is ``target``; return their ids."""
+    resolved = target.resolve()
+    ids = set()
+    for item in state.get_playlist():
+        try:
+            if item.original_path.resolve() == resolved:
+                ids.add(item.id)
+        except OSError:
+            pass
+    if ids:
+        state.remove_playlist_items(ids)
+    return ids
+
+
+def find_playlist_item(state, target: Path):
+    """Return the playlist ``MediaItem`` whose original is ``target``, or ``None``."""
+    resolved = target.resolve()
+    for item in state.get_playlist():
+        try:
+            if item.original_path.resolve() == resolved:
+                return item
+        except OSError:
+            pass
+    return None
 
 
 def invalidate_file_list_cache() -> None:
@@ -285,17 +357,7 @@ def delete_source_file(state, target: Path) -> bool:
     if the file exists but could not be removed.
     """
     resolved = target.resolve()
-
-    ids = set()
-    for item in state.get_playlist():
-        try:
-            if item.original_path.resolve() == resolved:
-                ids.add(item.id)
-        except OSError:
-            pass
-    if ids:
-        state.remove_playlist_items(ids)
-
+    drop_playlist_entries(state, target)
     state.journal.remove(resolved)
 
     deleted = False

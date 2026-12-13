@@ -33,7 +33,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from conftest import parse_json_array, parse_json_object
+from conftest import parse_json_array, parse_json_object, wait_for_pipeline_idle
 
 logger = logging.getLogger(__name__)
 
@@ -154,11 +154,25 @@ def immich_configured(immich_creds: dict[str, str]) -> Iterator[dict[str, str]]:
         # isn't left processing a large backlog of test media.  The sync dir
         # is a watch path, so the folder watcher will pick up the deletions
         # and remove them from the playlist on its next scan.
+        #
+        # Settle first: unlinking a file the optimiser still has open does not remove it
+        # from its folder on this device until that handle closes, so a cleanup that races
+        # the queue leaves ``album_*`` folders behind — and an album folder is an assertion
+        # the next suite reads.  A survivor is reported with what is in it, not swallowed.
+        wait_for_pipeline_idle()
         sync_dir = _sync_dir()
         if sync_dir.exists():
-            for album_dir in sync_dir.glob("album_*"):
-                if album_dir.is_dir():
-                    shutil.rmtree(album_dir, ignore_errors=True)
+            for album_dir in sorted(sync_dir.glob("album_*")):
+                if not album_dir.is_dir():
+                    continue
+                shutil.rmtree(album_dir, ignore_errors=True)
+                if album_dir.exists():
+                    logger.warning(
+                        "Immich test album folder %s survived cleanup — it still holds: %s",
+                        album_dir.name,
+                        ", ".join(child.name for child in album_dir.iterdir()),
+                    )
+                else:
                     logger.info("Cleaned up Immich test album folder: %s", album_dir)
 
 
@@ -204,6 +218,16 @@ def test_immich_sync_downloads_albums(immich_configured: dict[str, str]) -> None
     # Resolve the two test albums to IDs and configure them for sync.
     ids = _album_ids_by_name(creds)
     albums = [{"id": aid, "name": name} for name, aid in ids.items()]
+
+    # Snapshot what is already on disk BEFORE configuring/triggering, so
+    # "downloaded" means THIS cycle put it there — a stale file from a
+    # previous run (or a scheduled sync racing us) must not satisfy the
+    # assertions below.
+    sync_dir = _sync_dir()
+    pre_existing: set[Path] = (
+        {p for p in sync_dir.rglob("*") if p.is_file()} if sync_dir.exists() else set()
+    )
+
     _api_put("/api/config/sync", {"immich": {"albums": albums, "enabled": True}})
 
     # Trigger a manual sync cycle.
@@ -218,9 +242,26 @@ def test_immich_sync_downloads_albums(immich_configured: dict[str, str]) -> None
         f"expected at least 2 albums synced, got {len(synced_albums)}: {result}"
     )
 
-    # The local sync directory must now contain the downloaded media.
-    sync_dir = _sync_dir()
+    # The download must be tied to the CONFIGURED albums: ImmichSyncer writes
+    # each album into its own <sync_dir>/album_<id>/ folder, so assert that
+    # every album folder exists and gained NEW files during this cycle.  The
+    # old check (ANY non-dot file anywhere under the sync dir, via rglob) was
+    # satisfied by stale files and never proved the configured albums synced.
     assert sync_dir.exists(), f"sync dir {sync_dir} does not exist"
-    downloaded = list(sync_dir.rglob("*"))
-    media_files = [f for f in downloaded if f.is_file() and not f.name.startswith(".")]
-    assert media_files, f"no media downloaded into {sync_dir}"
+    for name, aid in ids.items():
+        album_dir = sync_dir / f"album_{aid}"
+        assert album_dir.is_dir(), (
+            f"album '{name}' has no folder {album_dir} under {sync_dir} — the "
+            f"sync result was: {result}"
+        )
+        new_files = [
+            f
+            for f in album_dir.iterdir()
+            if f.is_file() and not f.name.startswith(".") and f not in pre_existing
+        ]
+        assert new_files, (
+            f"album '{name}' ({album_dir}) gained no new files during the sync "
+            f"— per-album sync result: "
+            f"{[a for a in synced_albums if a.get('album_id') == aid]}; "
+            "is the test album empty on the server?"
+        )

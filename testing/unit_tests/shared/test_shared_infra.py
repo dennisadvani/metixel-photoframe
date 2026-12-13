@@ -191,6 +191,30 @@ class TestRuntimeState:
         assert runtime_state.write_runtime_state({"b": 2}, min_interval=60) is True
         assert runtime_state.write_runtime_state({"a": 1}, min_interval=60) is False
 
+    def test_first_write_succeeds_on_a_freshly_booted_machine(self, tmp_path, monkeypatch):
+        """Regression: throttle must not suppress the first write at low uptime.
+
+        ``time.monotonic()`` is time since boot, so on a machine seconds after
+        power-on (a fresh CI runner, a Pi just booted) it is *smaller* than a
+        typical ``min_interval``.  A ``0.0`` "never written" default made
+        ``now - 0.0 >= min_interval`` false and silently dropped the first
+        write — this test pins the correct behaviour.
+        """
+        import time
+
+        from metixel.shared import runtime_state
+
+        monkeypatch.setenv("METIXEL_RUN_DIR", str(tmp_path))
+        runtime_state._last_write.clear()
+        monkeypatch.setattr(time, "monotonic", lambda: 42.0)  # uptime < 60s
+
+        assert runtime_state.write_runtime_state({"k": 1}, min_interval=60) is True
+        # The throttle still works from that point on...
+        assert runtime_state.write_runtime_state({"k": 2}, min_interval=60) is False
+        # ...and releases the key once the interval has elapsed.
+        monkeypatch.setattr(time, "monotonic", lambda: 110.0)
+        assert runtime_state.write_runtime_state({"k": 2}, min_interval=60) is True
+
     def test_merge_preserves_other_keys(self, tmp_path, monkeypatch):
         from metixel.shared import runtime_state
 

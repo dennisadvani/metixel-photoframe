@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 
 #: Accepted image file extensions (lowercase, with dot).
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"})
@@ -45,6 +46,46 @@ def is_video(path: Path | str) -> bool:
 def is_media(path: Path | str) -> bool:
     """True if *path* has an accepted image or video extension."""
     return Path(path).suffix.lower() in MEDIA_EXTENSIONS
+
+
+def displayed_size(img: Any) -> tuple[int, int]:
+    """Size of an open PIL image as shown, i.e. after EXIF orientation.
+
+    Orientations 5-8 turn the image a quarter, swapping width and height.
+    Layout uses these dimensions, so the raw ones would stretch the picture.
+    """
+    width, height = img.size
+    try:
+        turned = int(img.getexif().get(0x0112, 1) or 1) in (5, 6, 7, 8)
+    except Exception:
+        turned = False
+    return (height, width) if turned else (width, height)
+
+
+#: EXIF orientation → PIL ``Image.Transpose`` value that makes it upright.
+#: (2 flip-h, 3 rotate-180, 4 flip-v, 5 transpose, 6 rotate-270,
+#: 7 transverse, 8 rotate-90)
+_UPRIGHT_TRANSPOSE = {2: 0, 3: 3, 4: 1, 5: 5, 6: 4, 7: 6, 8: 2}
+
+
+def upright(img: Any) -> Any:
+    """Return an open PIL image turned the way its EXIF orientation says.
+
+    Use instead of ``ImageOps.exif_transpose``, which re-serialises the whole
+    EXIF block and so fails on a perfectly good photo if any unrelated tag is
+    malformed.  Only the pixels matter here: a turned image is returned
+    without its EXIF/XMP, so nothing can apply the orientation twice.
+    """
+    try:
+        method = _UPRIGHT_TRANSPOSE.get(int(img.getexif().get(0x0112, 1) or 1))
+    except Exception:
+        method = None
+    if method is None:
+        return img.copy()
+    turned = img.transpose(method)
+    for key in ("exif", "Raw profile type exif", "xmp", "XML:com.adobe.xmp"):
+        turned.info.pop(key, None)
+    return turned
 
 
 def content_hash(path: Path | str) -> str:

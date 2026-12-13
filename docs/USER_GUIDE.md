@@ -9,11 +9,12 @@
 - [3. Adding Your Own Photos](#3-adding-your-own-photos)
 - [4. Using the Web Dashboard](#4-using-the-web-dashboard)
 - [5. Immich Sync (detailed)](#5-immich-sync-detailed)
-- [6. MQTT / Home Assistant (detailed)](#6-mqtt--home-assistant-detailed)
-- [7. Keyboard & Remote Control](#7-keyboard--remote-control)
-- [8. OTA Updates](#8-ota-updates)
-- [9. Everyday Use & Care](#9-everyday-use--care)
-- [10. Troubleshooting](#10-troubleshooting)
+- [6. Google Photos Sync (detailed)](#6-google-photos-sync-detailed)
+- [7. MQTT / Home Assistant (detailed)](#7-mqtt--home-assistant-detailed)
+- [8. Keyboard & Remote Control](#8-keyboard--remote-control)
+- [9. OTA Updates](#9-ota-updates)
+- [10. Everyday Use & Care](#10-everyday-use--care)
+- [11. Troubleshooting](#11-troubleshooting)
 
 ---
 
@@ -24,11 +25,12 @@ frame. It sits on your wall or shelf and cycles through your own photos and
 videos with smooth crossfade transitions. You manage everything from a web
 dashboard on your phone or computer — no coding, no command line needed.
 
-Your photos come from two places:
+Your photos come from three places:
 
 1. **Files you copy in** (upload from the browser, or drop them onto a shared
    network folder), and/or
-2. **Photos synced from an Immich server** (see [section 5](#5-immich-sync-detailed)).
+2. **Photos synced from an Immich server** (see [section 5](#5-immich-sync-detailed)), and/or
+3. **Photos picked from Google Photos** (see [section 6](#6-google-photos-sync-detailed)).
 
 The frame is designed to be left on and forgotten about:
 
@@ -257,6 +259,12 @@ them up.
 If you use [Immich](https://immich.app) to organise your photo library, Metixel
 can download photos automatically. See the full [Immich section](#5-immich-sync-detailed).
 
+### Option D — Google Photos
+
+Paste a shared album's link and the frame shows that whole album, keeping up as
+you add photos to it. See
+[section 6](#6-google-photos-sync-detailed).
+
 ### Supported file types
 
 | Type | Formats |
@@ -278,9 +286,9 @@ a phone) takes you between pages.
 | Page | What you can do |
 |------|----------------|
 | **Dashboard** | See system status, what's playing, playback controls, background processing, and sync status. |
-| **Media Library** | Browse, filter, upload, and delete your photos and videos. |
+| **Media Library** | Browse, filter, preview, upload, rotate and delete your photos and videos, or show one on the frame right now. |
 | **Settings** | Configure slideshow, display, monitor control, video, image, local folders, timezone, and clock. |
-| **Image Sync** | Set up and monitor Immich sync. |
+| **Image Sync** | Set up and monitor Immich and Google Photos sync. |
 | **Network** | Check connectivity and the current IP, change Wi-Fi. |
 | **Advanced** | System info, keyboard/remote mapping, OTA updates, security, and MQTT. |
 
@@ -292,7 +300,7 @@ The dashboard gives you a live overview:
 - **Now Playing** — the current photo or video.
 - **Controls** — pause/resume and next/previous.
 - **Background Processing** — progress bars for *scanning folders*, *optimising images*, *scanning video*, and *transcoding video*. When a file can't be processed (e.g. a transcode failed), it appears in an **issues** list below the bars with **Retry** and **Delete** actions.
-- **Sync Status** — the last Immich sync result.
+- **Sync Status** — the last Immich and Google Photos sync results.
 
 ![Screenshot: dashboard page showing status, controls, and processing bars](images/dashboard-status.png)
 
@@ -305,6 +313,20 @@ The dashboard gives you a live overview:
 - **Filter** — by filename, folder, or type (Images / Videos).
 - **Grid** — A badge shows whether a video is
   *Queued*, *Transcoding*, or ready.
+- **Preview** — hover over a photo's thumbnail to see the whole picture; on a
+  phone or tablet, tap it (tap again to close).
+- **⋮ menu** on each tile:
+  - **Show now** — the frame switches to that photo or video straight away,
+    then carries on with the slideshow from there. A file that was only just
+    added may need a minute of processing first.
+  - **Rotate left / Rotate right** (photos) — turns the photo a quarter turn.
+    The photo stays in the slideshow and can be shown straight away. If
+    it could not be prepared, the message says it will change after the next
+    folder scan. JPEG photos are rotated
+    without any loss of quality. For photos from Immich or Google Photos, only
+    Metixel's copy is rotated; the original is unchanged.
+  - **Delete** — removes the file. Not offered for photos that come from
+    Immich or Google Photos; remove those at the source instead.
 
 ![Screenshot: media library grid with filters and badges](images/media-upload.png)
 
@@ -341,9 +363,12 @@ networks, or forget a saved network.
 ### Advanced page
 
 - **System** — Pi model, OS, kernel, Python, GPU memory, and hostname.
-- **Updates** — check for and install updates (see [section 8](#8-ota-updates)).
-- **Keyboard / Remote Control** — map a remote (see [section 7](#7-keyboard--remote-control)).
-- **MQTT / Home Assistant** — connect the frame to your smart-home hub (see [section 6](#6-mqtt--home-assistant-detailed)).
+- **HTTPS & Certificates** — serve the dashboard over HTTPS (nginx reverse
+  proxy) and trust self-signed sync servers (see
+  [section 10](#10-https--certificates)).
+- **Updates** — check for and install updates (see [section 9](#9-ota-updates)).
+- **Keyboard / Remote Control** — map a remote (see [section 8](#8-keyboard--remote-control)).
+- **MQTT / Home Assistant** — connect the frame to your smart-home hub (see [section 7](#7-mqtt--home-assistant-detailed)).
 - **Reboot / Shutdown** — restart or power off the frame cleanly.
 
 ---
@@ -444,7 +469,85 @@ photos were downloaded, skipped, or failed.
 
 ---
 
-## 6. MQTT / Home Assistant (detailed)
+## 6. Google Photos Sync (detailed)
+
+The frame mirrors **every Google Photos album you add — all of it**. You share
+each album by link, paste the link into a row in Metixel and save it; every
+sync re-reads each album: photos you add to them arrive by themselves, and
+with **Strict sync** on, photos you remove from them leave the frame too. Each
+album lives in its own folder (`album_<album key>/`) under the sync directory.
+
+No Google account sign-in, OAuth client or token is involved — the frame never
+gets access to the rest of your library. That is also why it works the way it
+does: in **March 2025 Google removed the API scopes** that let apps read albums,
+so Metixel reads the album's public share page instead.
+
+> **Good to know.** Google publishes no API for shared albums, so the frame
+> reads the album's web page the way a browser does. That means it **can stop
+> working without warning** if Google changes that page — the sync then reports
+> a clear error until Metixel is updated. The album must be **shared by link,
+> so anyone who gets the link can see the photos**. **Videos may fail to
+> download.** Very large albums are paged in, up to 200 pages (50,000 photos).
+
+### Step 1 — Share the album by link
+
+In Google Photos, open the album → **Share** → **Create link** → **Copy**. You
+do not need to share it with anyone; the link itself is what Metixel reads. A
+link looks like `https://photos.app.goo.gl/XXXX` or
+`https://photos.google.com/share/XXXX?key=YYYY` — both work.
+
+> Treat the link like a password: anyone who has it can view the album. If you
+> ever want to cut access off, use **Remove link** in Google Photos (Metixel
+> will then report that the album is no longer shared).
+
+### Step 2 — Point the frame at it
+
+In the dashboard, go to **Sources → Google Photos Sync**, click **+ Add Album**,
+paste the link into the row and press **Save**. Metixel reads the first page of
+the album and reports the album name and how many photos it found; on success
+the row is saved. Repeat for as many albums as you like — each one mirrors
+into its own folder.
+
+### Step 3 — Sync
+
+Click **Sync Now** for the first run, and turn on **Enable scheduled sync** so
+the frame re-reads every album on the interval. Large albums are
+fetched page by page; progress shows the running count.
+
+To make the frame show **exactly** your albums — nothing more — also turn on
+**Strict sync**.
+
+### Settings
+
+- **Enable scheduled sync** — re-reads every album on the interval and
+  downloads anything new. Turn it on to keep the frame up to date.
+- **Sync interval** — how often the albums are re-read. Default 6 hours.
+- **Strict sync** (on by default) — each album's folder mirrors its album
+  exactly: files that are no longer in the album are deleted. As a safeguard,
+  nothing is deleted after a sync that could only read part of an album (the
+  status then says *Strict sync skipped this cycle*), and album folders no row
+  references are removed. Turn it off to keep every photo the frame has
+  downloaded, even after it leaves the album.
+- **Sync Now** — re-read every album immediately.
+- **Save** (on an album row) — tests that row's share link and saves it.
+- **X** (on an album row) — for a saved album, removes it after a
+  confirmation and deletes only its downloaded photos; on an unsaved row it
+  simply discards the row.
+
+### Troubleshooting
+
+| Problem | What to check |
+|---------|---------------|
+| **Nothing appears in the library** | Check that `media/sync/google_photos/` is in **Sources → Local Folders** (Metixel adds it after the first successful download). |
+| **"No photos found on the album page"** | The album is probably not shared by link — check the link opens in a private browser window. If it does, Google has changed the page format and Metixel needs updating; please report it. |
+| **"Only the first N photos could be read"** | The album is bigger than the page limit, or Google stopped paging mid-album. The photos that were read are still downloaded; the next sync picks up where it can. |
+| **"Strict sync skipped this cycle"** | The album could only be partly read, so Metixel deleted nothing rather than risk removing photos it simply did not see. The next complete sync mirrors the album again. |
+| **"Google refused the download … link may have been turned off"** | The album's share link was removed in Google Photos. Create a new link and paste it in. |
+| **Videos missing** | Known limitation of reading the share page. |
+
+---
+
+## 7. MQTT / Home Assistant (detailed)
 
 ### What MQTT is and what it does here
 
@@ -569,7 +672,7 @@ the frame shows **Connected**.
 
 ---
 
-## 7. Keyboard & Remote Control
+## 8. Keyboard & Remote Control
 
 You can map buttons on a **USB wireless remote** or a **keyboard** to frame
 controls (next, previous, pause, power, etc.).
@@ -590,7 +693,7 @@ does not exist on Trixie and is not used — see `docs/INSTALLATION.md`.)
 
 ---
 
-## 8. OTA Updates
+## 9. OTA Updates
 
 Metixel checks for updates automatically (default every 6 hours) and shows when
 a new version is available.
@@ -638,7 +741,67 @@ the frame's data lives in `/opt/metixel/data/`, so it moves with the card.
 
 ---
 
-## 9. Everyday Use & Care
+## 10. HTTPS & Certificates
+
+Two independent TLS features, both under **System → Security → HTTPS &
+Certificates**:
+
+### Serving the dashboard over HTTPS
+
+Turning on **Enable HTTPS** starts a minimal nginx reverse proxy in front of
+the dashboard:
+
+- **Ports 80 and 443 both stay open.** By default port 80 keeps serving plain
+  HTTP alongside HTTPS; tick **Redirect HTTP → HTTPS** if you would rather
+  have port 80 answer with a redirect to `https://`. (With the redirect on,
+  some phones/laptops may briefly report the network as "captive portal" —
+  their probes expect a plain page on port 80 and get a redirect instead.
+  Harmless; the dashboard itself works.)
+- **Self-signed certificate + redirect:** with a self-signed certificate and
+  the redirect on, open `https://<frame>/` once in each browser you use and
+  accept the certificate warning. Until you do, the dashboard session's own
+  requests (which now follow the redirect into HTTPS) are rejected and the
+  dashboard may show a "reconnecting" overlay — the frame is fine; the
+  browser just doesn't trust the certificate yet. With a CA-issued
+  certificate this never happens.
+- **A certificate is needed.** If you don't upload one, Metixel generates a
+  **self-signed certificate** automatically (common name `metixel.local`,
+  valid for localhost and the frame's addresses). Browsers will show a
+  security warning for self-signed certificates — that's expected; accept it
+  once per device, or upload a certificate from your own CA (or a free
+  internal ACME) instead. Note the generated certificate also embeds the
+  frame's **current** LAN address — if the frame later gets a new DHCP
+  address, browsers may warn again until you press **Generate Self-Signed**.
+- **Uploading your own:** choose the certificate file (`.crt`/`.pem`) and the
+  private key file (`.key`), then **Install Certificate** — or paste the PEM
+  text instead. The pair is validated on the frame: certificate and key must
+  match, encrypted keys are rejected, and an expired or self-signed
+  certificate is flagged with a warning (but still installable).
+- **Generate Self-Signed** replaces the current certificate with a fresh one
+  (e.g. after changing the common name).
+- nginx is installed with Metixel but **only runs while HTTPS is enabled** —
+  disabling HTTPS stops it and restores the plain port-80 behaviour. The
+  whole setup survives updates and reboots.
+
+### Trusting your own servers (CA certificates)
+
+If your **Immich** server (or any HTTPS endpoint the frame talks to) uses a
+**self-signed or private-CA certificate**, the frame would normally refuse
+the connection. Fix:
+
+1. Upload the server's **CA certificate** here (the `.pem`/`.crt` that signed
+   it — not the server's own certificate). The file name becomes its name.
+2. Go to **Sources**, open the Immich (or Google Photos) card, and pick that
+   name from the **CA Certificate** dropdown. **Test Connection** and every
+   sync then verify against it.
+
+Uploading happens in one place; selecting happens per source. Removing a CA
+here resets any source that selected it to normal system verification and
+tells you which ones.
+
+---
+
+## 11. Everyday Use & Care
 
 - **Pause / resume:** use the pause/play button on the dashboard, the on-screen
   remote, or an MQTT command.
@@ -651,7 +814,7 @@ the frame's data lives in `/opt/metixel/data/`, so it moves with the card.
 
 ---
 
-## 10. Troubleshooting
+## 12. Troubleshooting
 
 Quick fixes for common issues. See also `docs/FAQ.md` for more.
 
@@ -663,6 +826,7 @@ Quick fixes for common issues. See also `docs/FAQ.md` for more.
 | **Videos don't play** | Check *Video playback* is on (Settings → Video) and it's finished transcoding. |
 | **Screen black during the day** | Check the sleep schedule (Settings → Display) isn't covering now. |
 | **Dashboard won't load** | Same network as the frame? Correct IP? The frame shows a PIN setup screen if it's offline. |
+| **Dashboard flickers, reconnects or reloads repeatedly** | Usually a stale tab: one left open across an update or a frame restart keeps a half-old module graph and reloads into bad states. Close the tab and reopen it (or hard-refresh) — a fresh tab always loads cleanly. If it persists, check the address bar is the frame's IP and try a fresh private window. |
 | **Forget everything (factory reset)** | See `docs/FAQ.md` — an advanced, command-line step. |
 
 ---
@@ -672,8 +836,13 @@ Quick fixes for common issues. See also `docs/FAQ.md` for more.
 - **Photos you upload / drop in:** the watched local folders (see **Settings →
   Local Folders**).
 - **Immich downloads:** `/opt/metixel/data/media/sync/immich/album_<id>/` on the frame.
+- **Google Photos downloads:** `/opt/metixel/data/media/sync/google_photos/album_<album key>/`
+  on the frame — one subfolder per album, keyed on Google's immutable album id
+  (the same convention Immich uses).
 - **Optimised/thumbnail cache:** `/opt/metixel/data/cache/` — safe to clear if
   you ever need space (the frame regenerates it).
+- **HTTPS certificate + uploaded CA certificates:** `/opt/metixel/data/certs/`
+  (see [section 10](#10-https--certificates)) — persist across updates.
 
 For advanced setup, hardware notes, and developer docs, see `docs/INSTALLATION.md`
 and `docs/WIDGET_DEV.md`.

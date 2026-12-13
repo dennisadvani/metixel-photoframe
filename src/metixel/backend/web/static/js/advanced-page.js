@@ -20,6 +20,7 @@ import {
 
 import { refreshLogs } from "./logs-page.js";
 import { loadUpdateStatus, bindUpdateControls } from "./updates-page.js";
+import { loadHttpsCard } from "./ssl-page.js";
 
     // -- UI Helpers ---------------------------------------------------------
 
@@ -260,6 +261,11 @@ import { loadUpdateStatus, bindUpdateControls } from "./updates-page.js";
 
         // Security — web session timeout (System page).
         setValue("cfg-web-session-timeout", web.session_timeout_minutes != null ? web.session_timeout_minutes : 30);
+
+        // HTTPS & Certificates card (System page) — loads its own status and
+        // binds its own controls once.
+        loadHttpsCard();
+
         if (!_advancedBound) {
             _advancedBound = true;
 

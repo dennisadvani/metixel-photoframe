@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from conftest import parse_json_object
+from conftest import parse_json_object, wait_for_frontend_alive
 
 pytestmark = pytest.mark.functional
 
@@ -142,6 +142,18 @@ def test_config_survives_backend_restart() -> None:
 
         assert after.get(_TEST_KEY) == _TEST_VALUE, (
             f"config value did not survive restart: {after.get(_TEST_KEY)}"
+        )
+
+        # Restarting the backend restarts the frontend too (metixel-cage
+        # Requires=metixel-backend), and /api/health returns 200 as soon as Flask
+        # binds — even with nothing rendering.  Waiting only for the backend
+        # therefore leaves the NEXT suite reading current_media from a frame that
+        # is still drawing its first frame, and the failure lands in a test that
+        # had nothing to do with this restart.
+        assert wait_for_frontend_alive(), (
+            "frontend was not alive again after the backend restart — later suites "
+            "read current_media and the heartbeat, so they would fail for this reason "
+            "rather than their own"
         )
     finally:
         # Restore the original value.

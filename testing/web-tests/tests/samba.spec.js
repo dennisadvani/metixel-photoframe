@@ -26,9 +26,20 @@
 //                   reporting a false SMB regression.
 //
 // The frame's device password is assumed to be the default `raspberry` (the
-// value the setup script seeds).  If it differs, set `METIXEL_DEVICE_PW`.  The
-// share can be overridden with `METIXEL_SMB_SHARE` in either form
-// (`\\<host>\<share>` or `//<host>/<share>`).
+// value the setup script seeds).  If it differs, set `METIXEL_DEVICE_PW`.
+// Because guessing wrong would make the "restore" step write a WRONG password
+// and poison the device, the test first GATES on the share listing with
+// ORIGINAL_DEVICE_PW and skips when it does not (a genuine environment gap —
+// the assumed credential is not the frame's).  Caveat: that gate is weak for
+// shares with guest access (a wrong password could still list); this share is
+// `guest ok = no` (scripts/reconcile.sh), so a successful listing really
+// proves the credential.  The share can be overridden with `METIXEL_SMB_SHARE`
+// in either form (`\\<host>\<share>` or `//<host>/<share>`).
+//
+// The restore is fail-loud: if restoring the original password fails, the run
+// FAILS with recovery instructions (chained to any original error via
+// { cause }) — it never downgrades to a console.warn that leaves the frame
+// holding the throwaway password under a green run.
 const { test, expect } = require("@playwright/test");
 const { execFileSync, execSync } = require("child_process");
 const { goToPage, collectErrors, expectNoErrors } = require("./helpers");
@@ -163,7 +174,11 @@ async function setDevicePassword(page, password) {
     await page.locator("#btn-save-device-password").click();
     await expect(page.locator("#confirm-modal")).toHaveClass(/open/);
     await page.locator("#confirm-ok").click();
-    await expect(page.locator(".toast").first()).toBeVisible();
+    // Content-matched so a stale toast from an earlier test (or the error
+    // toast of a FAILED change) cannot make the restore look successful.
+    await expect(
+        page.locator(".toast", { hasText: "Device password changed" }).first()
+    ).toBeVisible();
 }
 
 test.describe("samba", () => {
@@ -174,9 +189,24 @@ test.describe("samba", () => {
     test("device password set via UI + SMB share works from workstation", async ({ page }) => {
         test.skip(SMB_CLIENT_MISSING, SMB_CLIENT_HINT);
 
+        // Precondition gate: the restore step writes ORIGINAL_DEVICE_PW back,
+        // so if the frame's real password ISN'T that value we would poison the
+        // device with a wrong one.  Verify the share lists with it first (the
+        // share is `guest ok = no`, so a successful listing proves the
+        // credential — see the module header for the guest-access caveat).
+        if (!smbShareLists(ORIGINAL_DEVICE_PW)) {
+            test.skip(
+                true,
+                "frame's device password is not the assumed default — set METIXEL_DEVICE_PW"
+            );
+        }
+
         const errors = collectErrors(page);
         await goToPage(page, "system");
 
+        // Run the body, capturing (not throwing past) its failure so the
+        // restore ALWAYS runs — then surface whichever failed.
+        let bodyError = null;
         try {
             // 1. Set the throwaway device password through the web UI.
             await setDevicePassword(page, TEST_DEVICE_PW);
@@ -188,22 +218,37 @@ test.describe("samba", () => {
                 smbShareLists(TEST_DEVICE_PW),
                 "SMB share should be reachable with the UI-set password"
             ).toBe(true);
-        } finally {
-            // 3. ALWAYS restore, even when step 2 failed.  The device password
-            //    is pushed straight to /etc/shadow and Samba's passdb — it is
-            //    not in config.json and cannot be read back — so a failure here
-            //    silently leaves the frame holding a test password.  That is
-            //    exactly what happened before this was wrapped in a finally.
-            try {
-                await setDevicePassword(page, ORIGINAL_DEVICE_PW);
-            } catch (err) {
-                // Never mask the original failure, but make the leak loud.
-                console.warn(
-                    "[samba] Could NOT restore the device password — the frame may " +
-                        `still hold the test password; reset it via System -> Security. (${err.message})`
-                );
-            }
+        } catch (err) {
+            bodyError = err;
         }
+
+        // 3. ALWAYS restore, even when the body failed.  The device password
+        //    is pushed straight to /etc/shadow and Samba's passdb — it is
+        //    not in config.json and cannot be read back — so a failure here
+        //    silently leaves the frame holding a test password.  That is
+        //    exactly what happened before this was wrapped — and a
+        //    console.warn is NOT enough: a green run over a frame stuck on
+        //    SmbTestPass123! is the worst outcome, so a restore failure
+        //    fails the test with recovery instructions, chained to the
+        //    original error so BOTH failures surface.
+        let restoreError = null;
+        try {
+            await setDevicePassword(page, ORIGINAL_DEVICE_PW);
+        } catch (err) {
+            restoreError = err;
+        }
+        if (restoreError) {
+            throw new Error(
+                "Could NOT restore the device password — the frame may still hold the " +
+                    `test password (${TEST_DEVICE_PW}). Reset it via System -> Security -> ` +
+                    "Device Password, or over SSH: `sudo sh -c 'echo pi:<newpw> | chpasswd'` " +
+                    "then `sudo systemctl restart smbd`." +
+                    (bodyError ? ` Original failure: ${bodyError.message}` : "") +
+                    ` Restore failure: ${restoreError.message}`,
+                { cause: bodyError || restoreError }
+            );
+        }
+        if (bodyError) throw bodyError;
 
         // 4. Confirm the share still works after restoring.
         expect(

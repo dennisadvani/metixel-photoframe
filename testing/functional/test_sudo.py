@@ -42,6 +42,49 @@ def _run_sudo(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _root_is_nfs() -> bool:
+    """True if the root filesystem is an NFS mount (a netboot rig).
+
+    Read from ``/proc/mounts`` (no subprocess, no sudo) so it works in any
+    shell.  A netboot rig mounts its rootfs over NFS; a real device boots from
+    SD-card/eMMC (ext4/fat/etc.).
+    """
+    try:
+        with open("/proc/mounts", encoding="ascii") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == "/":
+                    return parts[2] in ("nfs", "nfs4", "nfs4f")
+    except OSError:
+        pass
+    return False
+
+
+def _failed_unit_names() -> set[str]:
+    """Names of the units currently in the failed state (read-only, no sudo)."""
+    result = subprocess.run(
+        ["systemctl", "--failed", "--plain", "--no-legend", "--no-pager"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return {line.split()[0] for line in result.stdout.splitlines() if line.strip()}
+
+
+def _netboot_growfs_degraded() -> bool:
+    """True if the system is ``degraded`` ONLY by the netboot growfs artifact.
+
+    On a netboot rig the rootfs is NFS, so ``systemd-growfs-root`` — which grows
+    a *block-device* root partition — has nothing to grow and fails at every
+    boot, leaving the system ``degraded`` through no fault of the device.  That
+    is the benign case :func:`test_sudo_privileged_commands` must tolerate.  On
+    block-device hardware growfs succeeds, so a degraded state (or a degraded
+    state caused by anything other than growfs alone) is a genuine defect and is
+    NOT tolerated.
+    """
+    return _root_is_nfs() and _failed_unit_names() == {"systemd-growfs-root.service"}
+
+
 def test_sudo_nopasswd_works() -> None:
     """The pi user must have passwordless sudo (``sudo -n true``).
 
@@ -67,6 +110,21 @@ def test_sudo_nopasswd_works() -> None:
 def test_sudo_privileged_commands(cmd: list[str]) -> None:
     """Common privileged commands must run under sudo -n without a prompt."""
     result = _run_sudo(cmd)
+    if (
+        result.returncode != 0
+        and cmd == ["systemctl", "is-system-running"]
+        and result.stdout.strip() == "degraded"
+        and _netboot_growfs_degraded()
+    ):
+        # ``is-system-running`` exits non-zero whenever the system is not fully
+        # "running" — that is the system STATE, not a sudo failure.  The
+        # ``degraded`` on stdout proves sudo RAN the command (a sudo failure
+        # leaves stdout empty and a password error on stderr).  On a netboot rig
+        # the NFS rootfs makes systemd-growfs-root fail at every boot (nothing
+        # to grow), which alone leaves the system degraded — a benign artifact,
+        # so tolerate it.  Anything else (sudo failure, or a degraded state from
+        # a different/other unit) still fails the assertion below.
+        return
     assert result.returncode == 0, f"sudo -n {' '.join(cmd)} failed: {result.stderr.strip()}"
 
 

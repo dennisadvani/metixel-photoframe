@@ -37,12 +37,13 @@ from metixel.backend.processing.frames import (
     extract_video_frames,
 )
 from metixel.backend.processing.probe import (
+    VideoProbeError,
     available_ram_bytes,
     detect_pi_model,
     probe_video,
     validate_cached_video,
 )
-from metixel.backend.processing.video import VideoProcessor
+from metixel.backend.processing.video import VideoProcessor, VideoScan
 
 
 class _FakeOpen:
@@ -127,7 +128,9 @@ class TestProbe:
         return json.dumps({"streams": [stream], "format": {"duration": "10.5"}})
 
     def test_probe_video_parses_streams(self, monkeypatch):
-        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=self._probe_json()))
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(stdout=self._probe_json(), returncode=0, stderr="")
+        )
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         info = probe_video(Path("clip.mp4"), timeout=30)
         assert info["width"] == 1920
@@ -142,20 +145,28 @@ class TestProbe:
         assert info["bitrate"] == 5
 
     def test_probe_video_level_normalised_from_int(self, monkeypatch):
-        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=self._probe_json(level=40)))
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(stdout=self._probe_json(level=40), returncode=0, stderr="")
+        )
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         info = probe_video(Path("clip.mp4"), timeout=30)
         assert info["h264_level"] == 4.0
 
     def test_probe_video_level_string_parsed(self, monkeypatch):
-        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=self._probe_json(level="5.1")))
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(
+                stdout=self._probe_json(level="5.1"), returncode=0, stderr=""
+            )
+        )
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         info = probe_video(Path("clip.mp4"), timeout=30)
         assert info["h264_level"] == 5.1
 
     def test_probe_video_fps_parsed(self, monkeypatch):
         fake = mock.MagicMock(
-            return_value=SimpleNamespace(stdout=self._probe_json(r_frame_rate="30000/1001"))
+            return_value=SimpleNamespace(
+                stdout=self._probe_json(r_frame_rate="30000/1001"), returncode=0, stderr=""
+            )
         )
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         info = probe_video(Path("clip.mp4"), timeout=30)
@@ -170,21 +181,25 @@ class TestProbe:
                 "format": {"bit_rate": "8000000", "duration": "1.0"},
             }
         )
-        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=payload))
+        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=payload, returncode=0, stderr=""))
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         info = probe_video(Path("clip.mp4"), timeout=30)
         assert info["bitrate"] == 8
 
     def test_probe_video_detects_10bit(self, monkeypatch):
         fake = mock.MagicMock(
-            return_value=SimpleNamespace(stdout=self._probe_json(pix_fmt="yuv420p10le"))
+            return_value=SimpleNamespace(
+                stdout=self._probe_json(pix_fmt="yuv420p10le"), returncode=0, stderr=""
+            )
         )
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         info = probe_video(Path("clip.mp4"), timeout=30)
         assert info["color_depth"] == 10
 
     def test_probe_video_runs_nice_cmd(self, monkeypatch):
-        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=self._probe_json()))
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(stdout=self._probe_json(), returncode=0, stderr="")
+        )
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         probe_video(Path("clip.mp4"), timeout=30)
         cmd = fake.call_args[0][0]
@@ -423,7 +438,9 @@ class TestFfmpegCmds:
 
     def test_select_encoders_hardware_detection(self, monkeypatch):
         fake = mock.MagicMock(
-            return_value=SimpleNamespace(stdout="h264_v4l2m2m\nh264_mmal\nh264_vaapi")
+            return_value=SimpleNamespace(
+                stdout="h264_v4l2m2m\nh264_mmal\nh264_vaapi", returncode=0, stderr=""
+            )
         )
         monkeypatch.setattr("metixel.backend.processing.ffmpeg_cmds.subprocess.run", fake)
         encoders = select_encoders(force_software_encoder=False, timeout=30)
@@ -1196,7 +1213,7 @@ class TestTranscodeUsesSessionRunner:
 class TestProbeNormalisation:
     def _run(self, monkeypatch, **overrides):
         payload = TestProbe()._probe_json(**overrides)
-        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=payload))
+        fake = mock.MagicMock(return_value=SimpleNamespace(stdout=payload, returncode=0, stderr=""))
         monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
         return probe_video(Path("clip.mp4"), timeout=30)
 
@@ -1322,3 +1339,149 @@ class TestThumbnailFixes:
         with real_open(args.cache) as cached:
             assert cached.mode == "RGB"
             assert all(c <= 4 for c in cached.getpixel((0, 0)))
+
+
+class TestVanishedSource:
+    """A queued video that was deleted before its turn is not a broken video.
+
+    A strict album sync, the Media page or the Samba share can remove a file after the
+    folder watcher has already queued it.  Reporting that as ``Failed to scan video`` with
+    a traceback makes a routine deletion look like a fault in the media — and on a real
+    frame it wrote one traceback per pruned photo into the log of a healthy device.
+    """
+
+    def test_scan_of_a_missing_source_is_quiet(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from metixel.backend.processing.video import VideoProcessor
+
+        proc = VideoProcessor(cache_dir=tmp_path / "cache")
+        gone = tmp_path / "album_OLDKEY123" / "gphoto_gone.mp4"
+
+        with caplog.at_level(logging.DEBUG, logger="metixel.backend.processing.video"):
+            assert proc.scan(gone) is None
+
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR], (
+            "a file that is simply gone must not be reported as a processing failure"
+        )
+        assert any("removed before it could be scanned" in r.getMessage() for r in caplog.records)
+
+
+class TestProbeFailureHonesty:
+    """An unreadable video has to be reported as an unreadable video.
+
+    ffprobe ran with ``-v quiet``, so every probe failure reached the log as ``json.loads("")``:
+    a JSONDecodeError whose whole message was "Expecting value: line 1 column 1".  A file deleted
+    mid-scan, a truncated download and a genuinely corrupt file were indistinguishable from each
+    other and from the file's name, and a healthy frame wrote a multi-line traceback it could not
+    act on.
+    """
+
+    def test_probe_command_lets_ffprobe_explain_itself(self) -> None:
+        cmd = probe_cmd(Path("clip.mp4"))
+        assert cmd[cmd.index("-v") + 1] == "error", (
+            "quiet discards the only explanation of why the probe failed"
+        )
+
+    def test_ffprobes_own_message_survives(self, tmp_path: Path, monkeypatch) -> None:
+        source = tmp_path / "clip.mp4"
+        source.write_bytes(b"present but unreadable")
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(
+                stdout="",
+                stderr=(
+                    "[mov] Program has no streams: clip.mp4\n"
+                    "clip.mp4: Invalid data found when processing input"
+                ),
+                returncode=1,
+            )
+        )
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
+        with pytest.raises(VideoProbeError) as exc:
+            probe_video(source, timeout=30)
+        assert exc.value.vanished is False
+        assert exc.value.reason == "clip.mp4: Invalid data found when processing input"
+
+    def test_a_failure_with_no_message_says_what_it_can(self, tmp_path: Path, monkeypatch) -> None:
+        source = tmp_path / "clip.mp4"
+        source.write_bytes(b"present but unreadable")
+        fake = mock.MagicMock(return_value=SimpleNamespace(stdout="", stderr="", returncode=137))
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
+        with pytest.raises(VideoProbeError) as exc:
+            probe_video(source, timeout=30)
+        assert exc.value.vanished is False
+        assert "exited 137" in exc.value.reason
+
+    def test_a_file_deleted_mid_probe_is_not_called_corrupt(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        gone = tmp_path / "clip.mp4"
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(
+                stdout="", stderr="clip.mp4: No such file or directory", returncode=1
+            )
+        )
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
+        with pytest.raises(VideoProbeError) as exc:
+            probe_video(gone, timeout=30)
+        assert exc.value.vanished is True
+        assert "no longer on disk" in exc.value.reason
+
+    def test_a_missing_ffprobe_is_named_as_the_problem(self, monkeypatch) -> None:
+        def boom(*args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory: 'ffprobe'")
+
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", boom)
+        with pytest.raises(VideoProbeError) as exc:
+            probe_video(Path("clip.mp4"), timeout=30)
+        assert "ffprobe is not installed" in exc.value.reason
+
+    def test_scan_names_the_reason_and_writes_no_traceback(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch
+    ) -> None:
+        proc = VideoProcessor(cache_dir=tmp_path / "cache")
+        source = tmp_path / "clip.mp4"
+        source.write_bytes(b"not a video")
+
+        def boom(path: Path) -> dict:
+            raise VideoProbeError(path, "clip.mp4: Invalid data found when processing input")
+
+        monkeypatch.setattr(proc, "_probe", boom)
+
+        with caplog.at_level(logging.DEBUG, logger="metixel.backend.processing.video"):
+            assert proc.scan(source) is None
+
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR], (
+            "an unreadable file is a fault in the media, not a crash of the pipeline"
+        )
+        assert any("Invalid data found" in r.getMessage() for r in caplog.records), (
+            "the log has to carry the reason, not just the fact that something failed"
+        )
+
+    def test_an_unreadable_cache_is_rebuilt_instead_of_raising(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        proc = VideoProcessor(cache_dir=tmp_path / "cache")
+        cached = proc._video_cache / "HASH123.mp4"
+        cached.write_bytes(b"truncated encode")
+        scan = VideoScan(
+            source_path=tmp_path / "clip.mp4",
+            source="local",
+            file_hash="HASH123",
+            info={"width": 1920, "height": 1080, "codec_name": "h264"},
+            thumbnail_path=proc._thumb_cache / "HASH123.jpg",
+            first_frame_path=None,
+            last_frame_path=None,
+            needs_transcode=True,
+            errors=[],
+        )
+        monkeypatch.setattr(proc, "_validate_cached_video", lambda path: True)
+
+        def boom(path: Path) -> dict:
+            raise VideoProbeError(path, "clip.mp4: Invalid data found when processing input")
+
+        monkeypatch.setattr(proc, "_probe", boom)
+
+        assert proc.requires_encode(scan) is True, (
+            "a cache the frame cannot read is a cache to re-encode, not an exception"
+        )

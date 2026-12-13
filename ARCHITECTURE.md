@@ -597,6 +597,35 @@ alongside its ``(mtime_ns, size)`` fingerprint and a ``failure_reason``.
   unchanged and whose state is terminal (``ready`` / ``failed`` / ``skipped``).
   Ready files are re-gathered once on startup so the tmpfs playlist is rebuilt
   from cache; failed/skipped files are **not** re-attempted while unchanged.
+* **A queued file that vanishes is not a failure** — media is removed from under
+  the queue routinely (a strict Google Photos sync pruning an album it no longer
+  mirrors, the Media page deleting a file, a delete over Samba), and
+  ``remove_items()`` can only un-queue what has not been dispatched yet.  When the
+  queue finds the file already gone it drops the item and clears its journal entry
+  (``[OPTQ] IMG gone`` / ``VID gone``) instead of marking it ``failed``: a
+  ``failed`` entry for a file that no longer exists offers the dashboard a Retry
+  that can never do anything, and the traceback made a healthy frame look faulty in
+  the log for the length of every album switch.
+* **A prune never removes a file the queue is inside** — deleting media is not a private
+  act on this device.  A strict album sync mirrors an album by unlinking files, and the
+  media it unlinks is often what the queue is reading *in the same cycle*: the sync's own
+  downloads are what the optimiser is busy with, and the prune runs at the end of that
+  cycle.  The queue therefore exposes what it is holding (``active_paths()``) and what it
+  can still forget (``forget_paths()``), and both strict syncs ask through the
+  ``MediaPipeline`` port before unlinking anything (``backend/sync/prune.py``).  Anything
+  in flight is left for the next cycle — seconds later, and with nothing reading it.
+  Ignoring this is not a cosmetic problem: on a local filesystem the reader simply keeps a
+  handle on a deleted file, but on the NFS-mounted data tree some frames use, unlinking an
+  open file leaves it behind as ``.nfs<inode>`` *inside its own folder* until the last
+  handle closes, so the folder the prune had just emptied refuses ``rmdir()`` and the
+  leftover matches nothing either syncer wrote.
+* **Busy is a queryable state** — ``GET /api/health/processing`` and
+  ``/api/health/processing-status`` report ``pipeline`` (``busy`` / ``pending`` /
+  ``processing``) from the live queue.  The progress file beside them is the boot progress
+  bar: it describes the batch in hand and reads ``complete`` in the gap *between* batches,
+  so it cannot answer "is anything open right now".  Anything that deletes media, or that
+  waits for a frame to settle before it does, needs the queue's own answer — the functional
+  harness polls this until it holds steady.
 * **Failed videos never play** — ``TranscodeStatus.FAILED`` is excluded from
   ``MediaItem.is_ready_to_play`` and the queue refuses to add failed videos to
   the playlist (no native-resolution fallback).  A file change or the
@@ -631,6 +660,23 @@ next slide is already on the GPU when the crossfade begins:
    for the next image.
 
 At most three textures are GPU-resident at any time (current, next, blend).
+
+**No texture is narrower than four pixels.** pi3d coerces every texture's width down to a
+multiple of four before uploading it, so a 1-, 2- or 3-pixel-wide image coerces to a width of
+zero and the texture load raises inside pi3d — the slide has no texture and the frame draws
+black for its whole duration.  The preloader therefore grows anything too small to the
+smallest size the GPU accepts (integer factor, so the item's measured aspect ratio still
+matches the texture).  The constraint is pi3d's, not Metixel's: a Phase 2 backend is free to
+drop the upscale, but it must not reintroduce the black screen.
+
+**A slide whose file is gone is skipped, not shown.** The playlist is the backend's, so it
+can hold an item whose file has already been deleted — the Media page, the Samba share, or
+a strict album sync pruning an album the frame no longer mirrors — and the render loop only
+learns by looking.  When the slide on screen has no texture and neither its cached copy nor
+its original is on disk, the engine steps past it (``_skip_off_disk_slide``), logging once
+per file.  Without that the frame holds an undrawable slide: a black screen retried at
+render rate with a traceback per attempt, until the backend's next scan rebuilt the playlist
+around the deletion.
 
 ### Video Playback Architecture (Frontend)
 
@@ -990,6 +1036,95 @@ business logic and giving tests a single seam to inject fakes
   `isinstance(fake, HttpGateway)` works). Hardware-dependent tests use
   `pytest.importorskip`. Web tests use the shared fixtures in
   `testing/unit_tests/backend/web/conftest.py` (real `create_app()` + mocked outbound deps).
+
+---
+
+### 6.8 HTTPS / TLS (dashboard proxy + outbound trust)
+
+Two independent TLS concerns, both configured entirely from the web UI
+(System → Security → **HTTPS & Certificates**):
+
+**Inbound — the dashboard itself.** Flask keeps listening on `:8080` exactly
+as before. When `web.https_enabled` is set, a minimal **nginx reverse proxy**
+(`nginx-light`) fronts it: ports **80 and 443 both listen**, both proxying to
+`127.0.0.1:8080`, with an optional (off by default) 80→443 redirect
+(`web.redirect_http_to_https`). A self-signed certificate is generated on
+first enable (`web.ssl_cert_cn`, default `metixel.local`; SANs cover
+localhost / loopback / hostname / current LAN IP) unless the user uploads
+their own pair (`web.ssl_cert_path` / `web.ssl_key_path`, under the data dir).
+
+**Untrusted config, validated at three layers.** `web.port`,
+`web.ssl_cert_path` and `web.ssl_key_path` are consumed by a *root*-executed
+path (`nginx_apply.sh` renders them into `/etc/nginx`, and the cert/key paths
+feed file writes), and `config.json` can be hand-edited or written through
+the open-by-default config API. So they are validated before ever reaching
+those sinks: (1) `Config.update`/`Config.replace` sanitise the `web` section
+(`_sanitise_web_section` — a port must be 1-65535, a cert/key path must be
+relative and free of `..`, invalid values fall back to the previous/default
+with a warning); (2) `SSLManager._safe_cert_key_path` re-checks the same rule
+when resolving paths; (3) `nginx_apply.sh` re-validates `web.port` and both
+paths and **exits 1** rather than interpolate a hostile value into the nginx
+config. The three use one consistent rule (substring `..`/leading `/`) so the
+API never accepts a path the converger would then reject.
+
+```
+                 ┌───────────── metixel-backend (Flask :8080) ─────────────┐
+Browser ──:80──▶ │ nginx :80  ─┐                                           │
+        ──:443─▶ │ nginx :443 ─┴─▶ proxy_pass 127.0.0.1:8080 (TLS off)     │
+                 └──────────────────────────────────────────────────────────┘
+   nginx terminates TLS; Flask never sees a certificate.  The OTA health
+   gate keeps probing Flask on :8080 directly, so updates are unaffected.
+```
+
+**Ownership of the host state.** The nginx site config, the site symlinks,
+the nginx service, and the 80→8080 iptables redirect are converged by
+**`scripts/nginx_apply.sh` — the single definition** of that state (AGENTS.md
+rule 16 sub-owner). Two callers, one implementation:
+
+- `scripts/reconcile.sh` §11 invokes it on **every** fresh install and OTA,
+  as root, so a device always matches its `config.json`;
+- the backend invokes the **same script** at runtime — via
+  `sudo -n systemd-run` (escaping the hardened `ProtectSystem=full` namespace,
+  the mechanism the device-password and dependency self-heal paths use) — the
+  moment a setting changes through `/api/ssl/*`.
+
+The redirect's correct state depends on `web.https_enabled`: **present** when
+HTTPS is off (Flask is reached directly on :80, the pre-HTTPS behaviour),
+**removed** when it is on (nginx owns :80). It used to be asserted
+unconditionally by `reconcile.sh` §4; that block moved into the script so the
+two states cannot fight on every update. nginx is installed with Metixel but
+**only runs while HTTPS is enabled**, so devices that never use it pay no
+runtime memory.
+
+**Why the runtime apply is asynchronous.** The HTTP request that toggles a
+setting rides on the very connection the toggle is about to reconfigure — port
+80 is either the DNAT redirect (HTTPS off) or the nginx listener (HTTPS on),
+and the apply tears down exactly one of them. A synchronous apply would
+black-hole its own response (verified on-device: an enable POST over :80 hung
+until timeout while the server had already converged). So the `/api/ssl/*`
+toggles schedule `apply_host_state_async()` — a serialised daemon thread with
+a one-second grace period — and answer `{"applying": true}`; the dashboard
+re-polls `/status` so the card converges visibly, and a failed apply surfaces
+there ("nginx is not running") and is retried by the next update or toggle.
+
+The redirect block answers **308**, not 301: browsers and `fetch` downgrade
+POST→GET on 301/302, so a 301 would turn every dashboard POST made while the
+redirect is on into a 405 — an effectively read-only dashboard.
+
+**Outbound — trusting your servers.** `backend/ssl_manager.py` also owns a
+user-uploaded **CA trust store** (`data/certs/ca/*.pem`). Each sync source
+selects one by name (`sync.immich.ssl_ca_cert`,
+`sync.google_photos.ssl_ca_cert`; empty = system trust), resolved to a path
+at request time and passed as `verify=` through the `HttpGateway` port — so a
+self-signed Immich instance (or any private-CA endpoint) verifies cleanly.
+Uploads are validated once in one place and selected per source, matching the
+"upload in one part of the UI, select in the relevant part" model.
+
+**Certificate crypto** (`cryptography`) is imported **lazily** inside
+`ssl_manager.py`: a missing install degrades the feature with a clear error
+instead of crashing the backend at import time — which also keeps
+`reconcile.sh`'s root entry point (`python3 -m metixel.backend.ssl_manager`)
+importable before pip dependencies are guaranteed.
 
 ---
 

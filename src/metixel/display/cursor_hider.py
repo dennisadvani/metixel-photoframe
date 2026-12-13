@@ -38,7 +38,7 @@ import os
 import random
 import socket
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +103,13 @@ class CursorHider:
 
             self._abs_x = e.ABS_X
             self._abs_y = e.ABS_Y
-            cap = {
+            # Capability map, in evdev's own (polymorphic) form: EV_KEY takes a
+            # flat list of key codes, EV_ABS takes per-axis tuples.  evdev's
+            # shipped stubs only model the flat shape
+            # (``dict[int, Sequence[int]]``), so the local is typed
+            # ``dict[int, Any]`` rather than silencing the call site with an
+            # ignore — the runtime behaviour is exactly what evdev documents.
+            cap: dict[int, Any] = {
                 e.EV_ABS: (
                     (e.ABS_X, (0, 0, _ABS_MAX)),
                     (e.ABS_Y, (0, 0, _ABS_MAX)),

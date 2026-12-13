@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2024-2026 Metixel Photoframe Contributors
+"""Scenario A — boot the newest pi-gen image over netboot and verify the stack.
+
+Swaps the NAS export to the image resolved from ``IMAGE_NEW`` (or the newest
+``image_*.img[.xz]`` in ``PIGEN_DEPLOY_DIR``), reboots the Pi onto it, and
+asserts the full Metixel stack comes up healthy — including the display path
+that the Dec-2026 Mesa/pi3d EGL regression used to crash-loop.
+"""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from .rig import (
+    PreparedImage,
+    RigEnv,
+    SshTarget,
+    boot_new_tree,
+    collect_findings,
+    journal_gate_problems,
+    prepare_image,
+    run_functional_tests,
+    run_web_tests,
+    verify_stack,
+    wait_for_processing_complete,
+    wait_for_slideshow_evidence,
+)
+
+pytestmark = pytest.mark.pi
+
+
+@pytest.fixture(scope="module")
+def scenario(
+    rig_env: RigEnv,
+    sudo_session: None,
+    pi: SshTarget,
+    nas: SshTarget,
+    extractor,
+    workstation_pubkey: str,
+    rig_known_hosts,
+) -> dict[str, Any]:
+    prepared: PreparedImage = prepare_image(
+        rig_env, nas, extractor, "new", workstation_pubkey, rig_known_hosts
+    )
+    boot = boot_new_tree(pi, rig_env, known_hosts=rig_known_hosts)
+    report = verify_stack(pi, timeout=rig_env.service_timeout)
+    # Let the device finish first-boot media processing before any test runs —
+    # otherwise tests race the optimisation queue (the display stays on the boot
+    # screen until the playlist fills).
+    wait_for_processing_complete(pi)
+    return {"prepared": prepared, "boot": boot, "report": report}
+
+
+def test_boots_from_nfs_root(scenario: dict[str, Any], rig_env: RigEnv) -> None:
+    boot = scenario["boot"]
+    assert boot["nfs"] is True, f"device did not netboot: {boot}"
+    assert rig_env.nas_export_path in str(boot["source"]), (
+        f"NFS source {boot['source']!r} does not reference export {rig_env.nas_export_path!r}"
+    )
+
+
+def test_services_healthy(scenario: dict[str, Any]) -> None:
+    report = scenario["report"]
+    bad_units = {unit: state for unit, state in report["units"].items() if state != "active"}
+    assert not bad_units, f"units not active: {bad_units}"
+    assert report["health"], "health endpoint returned nothing"
+    assert report["frontend_pid"], "frontend process is not running"
+    assert report["cage_restarts"] == 0, (
+        f"metixel-cage restarted {report['cage_restarts']}x — display stack is crash-looping"
+    )
+
+
+def test_version_matches_image(scenario: dict[str, Any]) -> None:
+    prepared: PreparedImage = scenario["prepared"]
+    if prepared.version is None:
+        warnings.warn(
+            f"could not parse a version tag or commit hash from {prepared.image.name}; "
+            "cannot compare",
+            stacklevel=1,
+        )
+        return
+    assert scenario["report"]["version"] == prepared.version, (
+        f"live release {scenario['report']['version']!r} != image version {prepared.version!r}"
+    )
+
+
+def test_display_reaches_slideshow(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """The frontend reached the slideshow (boot-screen-dismissed evidence in the journal).
+
+    Polls rather than greps once: on a first boot the backend optimises the
+    shipped sample media before the playlist fills, so the evidence can appear
+    minutes after the health endpoint already answers.
+    """
+    count = wait_for_slideshow_evidence(pi)
+    if count < 1:
+        # Surface the known Mesa/pi3d EGL crash signature if present, so a
+        # failed run says WHY the display never came up.
+        crash = pi.run(
+            "journalctl -u metixel-cage -b --no-pager -o cat 2>/dev/null "
+            "| grep -m2 -E \"AttributeError|eglChooseConfig|no attribute 'context'\" || true",
+            timeout=30,
+        )
+        detail = f"; journal shows:\n{crash.out.strip()}" if crash.out.strip() else ""
+        pytest.fail(
+            "no evidence in the cage journal that the slideshow reached the display "
+            "within the wait window" + detail
+        )
+
+
+def test_no_journal_errors(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """Error gate: no error-level app output or kernel errors during this boot."""
+    problems = journal_gate_problems(pi)
+    assert not problems, "journal error gate:\n  " + "\n  ".join(problems)
+
+
+def test_image_health_findings(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """Report-only: surface known image defects without failing the run."""
+    findings = collect_findings(pi)
+    if findings:
+        warnings.warn("image health findings:\n  - " + "\n  - ".join(findings), stacklevel=1)
+
+
+# The two external suites run LAST in every scenario module (definition order
+# is run order), so the journal gate above only ever scans the scenario's own
+# era — never the service restarts / AP churn these suites deliberately cause.
+
+
+def test_web_ui_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The Playwright web-UI suite passes against the device in this scenario's state."""
+    problems = run_web_tests(rig_env, rig_known_hosts, label="new-image")
+    assert not problems, problems
+
+
+def test_functional_suite(
+    extra_suites: None,
+    rig_env: RigEnv,
+    rig_known_hosts: Path,
+    scenario: dict[str, Any],
+) -> None:
+    """The on-device functional suite passes against the device in this scenario's state."""
+    problems = run_functional_tests(rig_env, rig_known_hosts, label="new-image")
+    assert not problems, problems
