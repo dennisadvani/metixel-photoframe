@@ -330,6 +330,66 @@ class TestApStart:
         assert "log" in json.loads(resp.data)["message"].lower()
 
 
+class TestApStop:
+    """POST /api/network/ap-stop — the mirror image of ``ap_start``.
+
+    Stopping the unit behind the controller's back is what wrote
+    ``AP died unexpectedly — marking exhausted`` into the journal of a frame that had
+    just been asked, over its own API, to stop broadcasting: the monitor only knows
+    three exits from ``AP_ACTIVE``, and an API call was not one of them.  That false
+    WARNING is indistinguishable from a real hostapd crash, which is the line that
+    sends whoever is debugging the radio to the wrong conclusion.
+    """
+
+    def test_stops_through_the_controller(self, client, monkeypatch):
+        import metixel.backend.network_manager as nm
+        import metixel.backend.web.routes.network as net_mod
+
+        calls: list[str] = []
+
+        class FakeController:
+            def stop_ap(self) -> bool:
+                calls.append("stop")
+                return True
+
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: FakeController())
+
+        def _explode() -> bool:  # pragma: no cover - asserted not to run
+            raise AssertionError("stop_ap_mode() must not be called with a controller")
+
+        monkeypatch.setattr(nm, "stop_ap_mode", _explode)
+
+        resp = client.post("/api/network/ap-stop")
+        assert resp.status_code == 200
+        assert calls == ["stop"]
+        assert json.loads(resp.data)["status"] == "ok"
+
+    def test_controller_failure_reports_500(self, client, monkeypatch):
+        import metixel.backend.web.routes.network as net_mod
+
+        class FakeController:
+            def stop_ap(self) -> bool:
+                return False
+
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: FakeController())
+
+        resp = client.post("/api/network/ap-stop")
+        assert resp.status_code == 500
+        assert "log" in json.loads(resp.data)["message"].lower()
+
+    def test_falls_back_to_the_manager_without_a_controller(self, client, monkeypatch):
+        """No controller (a backend started without the monitor) must still work."""
+        import metixel.backend.network_manager as nm
+        import metixel.backend.web.routes.network as net_mod
+
+        monkeypatch.setattr(net_mod, "_get_controller", lambda: None)
+        monkeypatch.setattr(nm, "stop_ap_mode", lambda: True)
+
+        resp = client.post("/api/network/ap-stop")
+        assert resp.status_code == 200
+        assert json.loads(resp.data)["status"] == "ok"
+
+
 class TestNetworkRadio:
     """POST /api/network/radio — the user-facing OS radio toggle.
 

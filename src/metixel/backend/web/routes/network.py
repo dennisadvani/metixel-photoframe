@@ -436,7 +436,19 @@ def ap_stop():
 
     Note: Manual AP stop is discouraged — the NetworkController manages
     AP lifecycle automatically.  This endpoint exists for debugging.
+
+    Stopped THROUGH the controller when one exists, for the mirror-image reason to
+    ``ap_start``: the monitor reads hostapd vanishing out from under an ``AP_ACTIVE``
+    state machine as a crash.  Stopping the unit here instead produced
+    ``AP died unexpectedly — marking exhausted`` in the log of a frame that had just
+    been asked, over its own API, to stop broadcasting.
     """
+    controller = _get_controller()
+    if controller is not None:
+        if controller.stop_ap():
+            return jsonify({"status": "ok", "message": "AP mode stopped"})
+        return jsonify_error("Failed to stop AP mode — check the backend log", 500)
+
     from metixel.backend.network_manager import stop_ap_mode
 
     ok = stop_ap_mode()
