@@ -13,6 +13,7 @@ from typing import Any
 from flask import Blueprint, current_app, jsonify, request
 
 from metixel.shared.paths import run_path
+from metixel.shared.subprocess import pending_service_restart
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,11 @@ def health_check():
     # Read current media info from the frontend's state file
     health["current_media"] = _read_current_media()
     health["config_path"] = str(state.config_path)
+    # Settle signal: a restart this process has scheduled but has not run yet.
+    # Saving pipeline-affecting settings restarts the backend ~2s AFTER the
+    # response flushes, so without this every client races a service that is
+    # about to vanish (see metixel.shared.subprocess.pending_service_restart).
+    health["restart_pending"] = pending_service_restart()
     # Include display power state so the Web UI button reflects
     # the actual state (e.g. when the schedule turns it off).
     daemon = current_app.config.get("METIXEL_DAEMON")

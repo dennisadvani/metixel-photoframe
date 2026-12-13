@@ -49,6 +49,7 @@ from metixel.shared.media import (
     content_hash,
 )
 from metixel.shared.paths import resolve_install_path
+from metixel.shared.subprocess import mark_service_restart_scheduled
 
 logger = logging.getLogger(__name__)
 
@@ -848,6 +849,14 @@ def clear_image_cache():
     # Restart both services after a short delay so the HTTP response
     # is sent before the backend process is killed.  Uses a detached
     # subprocess so the restart survives the backend's own shutdown.
+    # Because it bypasses schedule_sudo(), the pending restart is published
+    # here: /api/health must report it, or the next API client races a backend
+    # that is about to be replaced.
+    mark_service_restart_scheduled(
+        ["systemctl", "restart", "metixel-backend", "metixel-cage"],
+        reason="media-cache-clear",
+        delay=1.5,
+    )
     subprocess.Popen(
         ["bash", "-c", "sleep 1.5 && sudo systemctl restart metixel-backend metixel-cage"],
         start_new_session=True,
