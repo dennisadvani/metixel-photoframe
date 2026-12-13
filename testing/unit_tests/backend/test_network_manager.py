@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -576,3 +578,298 @@ class TestConnectWithProfileNaming:
         assert deletes and deletes[0][4] == "MyNet"
         # connection up brings up the bare-named profile.
         assert up_args and up_args[0][2] == "MyNet"
+
+
+class TestScanCache:
+    """Wi-Fi scan caching and the bounded live-scan retry.
+
+    hostapd is a systemd service, so an AP outlives the backend process that
+    started it — while the new process starts with an empty in-process cache and
+    the radio cannot scan in AP mode.  Without a published cache the captive
+    portal offers an empty network list exactly when the user needs it (a
+    config-save restart while the frame sits in AP mode).  The last scan is
+    therefore published to tmpfs and recovered on demand.
+    """
+
+    _NETWORKS: list[dict[str, Any]] = [
+        {"ssid": "HomeNet", "signal": 72, "security": "WPA2", "freq": 2437}
+    ]
+
+    @pytest.fixture(autouse=True)
+    def scan_store(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
+        """Empty in-process cache plus an in-memory stand-in for the tmpfs file."""
+        store: dict[str, dict[str, Any]] = {}
+
+        def read(name: str = "update_state.json") -> dict[str, Any]:
+            return dict(store.get(name, {}))
+
+        def write(updates: dict[str, Any], *, name: str = "update_state.json", **_: object) -> bool:
+            merged = dict(store.get(name, {}))
+            merged.update(updates)
+            store[name] = merged
+            return True
+
+        monkeypatch.setattr(nm, "_cached_scan", [])
+        monkeypatch.setattr(nm, "read_runtime_state", read)
+        monkeypatch.setattr(nm, "write_runtime_state", write)
+        # These tests assert the SHAPE of the retry, not the wall clock.
+        monkeypatch.setattr(nm, "SCAN_WAIT_SECONDS", 0.05)
+        monkeypatch.setattr(nm, "SCAN_RETRY_WAIT_SECONDS", 0.05)
+        monkeypatch.setattr(nm, "SCAN_POLL_SECONDS", 0.01)
+        return store
+
+    def _no_nmcli(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Fail loudly if the code touches nmcli (used for the AP-mode paths)."""
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise AssertionError("must not touch nmcli while the AP is broadcasting")
+
+        monkeypatch.setattr(nm, "_trigger_rescan", boom)
+        monkeypatch.setattr(nm, "_parse_scan_results", boom)
+
+    def test_ap_mode_recovers_the_previous_scan(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        scan_store[nm.SCAN_CACHE_STATE_FILE] = {
+            nm.SCAN_CACHE_KEY: {"stored_at": time.time(), "networks": self._NETWORKS}
+        }
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: True)
+        self._no_nmcli(monkeypatch)
+
+        assert nm.scan_networks() == self._NETWORKS
+        # Recovered once, then served from memory: no repeated tmpfs reads.
+        assert nm._cached_scan == self._NETWORKS
+        assert nm.scan_networks() == self._NETWORKS
+
+    def test_ap_mode_without_any_cache_returns_empty(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: True)
+        self._no_nmcli(monkeypatch)
+        assert nm.scan_networks() == []
+
+    def test_stale_recovered_scan_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        stale = time.time() - nm.SCAN_CACHE_MAX_AGE_SECONDS - 60
+        scan_store[nm.SCAN_CACHE_STATE_FILE] = {
+            nm.SCAN_CACHE_KEY: {"stored_at": stale, "networks": self._NETWORKS}
+        }
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: True)
+        self._no_nmcli(monkeypatch)
+        assert nm.scan_networks() == []
+
+    def test_live_scan_publishes_to_runtime_state(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: False)
+        monkeypatch.setattr(nm, "is_wifi_radio_enabled", lambda: True)
+        calls: list[str] = []
+        monkeypatch.setattr(nm, "_trigger_rescan", lambda: calls.append("rescan"))
+        monkeypatch.setattr(nm, "_parse_scan_results", lambda: list(self._NETWORKS))
+
+        assert nm.scan_networks() == self._NETWORKS
+        assert calls == ["rescan"]  # populated on the first attempt: no second rescan
+        published = scan_store[nm.SCAN_CACHE_STATE_FILE][nm.SCAN_CACHE_KEY]
+        assert published["networks"] == self._NETWORKS
+
+    def test_live_scan_retries_once_before_giving_up(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: False)
+        monkeypatch.setattr(nm, "is_wifi_radio_enabled", lambda: True)
+        calls: list[str] = []
+        state = {"attempt": 0}
+
+        def trigger() -> None:
+            calls.append("rescan")
+            state["attempt"] = len(calls)
+
+        def parse() -> list[dict[str, Any]]:
+            # The whole first window comes back empty, as it does on a radio
+            # still returning from AP mode.
+            return [] if state["attempt"] == 1 else list(self._NETWORKS)
+
+        monkeypatch.setattr(nm, "_trigger_rescan", trigger)
+        monkeypatch.setattr(nm, "_parse_scan_results", parse)
+
+        assert nm.scan_networks() == self._NETWORKS
+        assert calls == ["rescan", "rescan"]
+
+    def test_disabled_radio_does_not_burn_the_scan_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: False)
+        monkeypatch.setattr(nm, "is_wifi_radio_enabled", lambda: False)
+        calls: list[str] = []
+        monkeypatch.setattr(nm, "_trigger_rescan", lambda: calls.append("rescan"))
+        monkeypatch.setattr(nm, "_parse_scan_results", lambda: [])
+
+        assert nm.scan_networks() == []
+        assert calls == []
+
+    def test_empty_scan_never_overwrites_a_usable_cache(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        scan_store[nm.SCAN_CACHE_STATE_FILE] = {
+            nm.SCAN_CACHE_KEY: {"stored_at": time.time(), "networks": self._NETWORKS}
+        }
+        monkeypatch.setattr(nm, "is_ap_mode_active", lambda: False)
+        monkeypatch.setattr(nm, "is_wifi_radio_enabled", lambda: True)
+        monkeypatch.setattr(nm, "_trigger_rescan", lambda: None)
+        monkeypatch.setattr(nm, "_parse_scan_results", lambda: [])
+
+        assert nm.scan_networks() == []
+        assert scan_store[nm.SCAN_CACHE_STATE_FILE][nm.SCAN_CACHE_KEY]["networks"] == self._NETWORKS
+
+    def test_pre_scan_for_ap_publishes_and_keeps_cache_on_failure(
+        self, monkeypatch: pytest.MonkeyPatch, scan_store: dict[str, dict[str, Any]]
+    ) -> None:
+        monkeypatch.setattr(nm, "_trigger_rescan", lambda: None)
+        monkeypatch.setattr(nm, "_parse_scan_results", lambda: list(self._NETWORKS))
+        nm.pre_scan_for_ap()
+        assert nm._cached_scan == self._NETWORKS
+
+        monkeypatch.setattr(nm, "_parse_scan_results", lambda: [])
+        nm.pre_scan_for_ap()
+        assert nm._cached_scan == self._NETWORKS
+
+
+class TestApInterfaceVerification:
+    """The AP activation path must know whether a client could actually join.
+
+    hostapd reports AP-ENABLED and systemd reports the unit active even when the
+    driver (brcmfmac on the Pi) has left wlan0 in managed mode with NO-CARRIER.
+    Every other check in the stack passes in that state — including ``ap-status``
+    and the on-screen PIN — while no client can find the network.
+    """
+
+    _IW_AP = """  Interface wlan0
+  ifindex 3
+  wdev 0x1
+  addr b8:27:eb:05:23:fa
+  type AP
+  wiphy 0
+  channel 6 (2437 MHz), width: 20 MHz
+  ssid Metixel-Setup-0523FA
+"""
+
+    _IW_MANAGED = """  Interface wlan0
+  ifindex 3
+  addr b8:27:eb:05:23:fa
+  type managed
+  wiphy 0
+"""
+
+    def test_ap_mode_and_ssid_are_parsed(self) -> None:
+        assert nm._ap_iface_state(self._IW_AP) == (True, "Metixel-Setup-0523FA")
+
+    def test_interface_left_in_managed_mode_is_reported_as_not_ap(self) -> None:
+        assert nm._ap_iface_state(self._IW_MANAGED) == (False, "")
+
+    def test_pre_3_17_iw_reports_master_mode(self) -> None:
+        assert nm._ap_iface_state("  Interface wlan0\n  type master\n  ssid X\n")[0] is True
+
+    def test_a_deliberately_hidden_ssid_is_still_ap_mode(self) -> None:
+        """``ignore_broadcast_ssid=1`` hides the network on purpose.
+
+        The user's own hostapd.conf is preserved by reconcile.sh, so an interface in
+        AP mode with no SSID on it is a configuration, not a failure.  Keying the
+        whole check off the SSID would report a working AP as broken.
+        """
+        assert nm._ap_iface_state("  Interface wlan0\n  type AP\n") == (True, "")
+
+    def test_ssid_containing_spaces_survives(self) -> None:
+        assert nm._broadcast_ssid("        ssid Metixel Setup AP\n") == "Metixel Setup AP"
+
+    def test_probe_uses_an_absolute_iw_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``iw`` lives in /usr/sbin, which is not on the backend's PATH.
+
+        systemd runs the backend (and a bare ssh session runs the functional tests)
+        with a PATH that does not include /usr/sbin, so a bare ``iw`` raises
+        FileNotFoundError on a healthy install — and a caller that reads that as
+        "the radio is not broadcasting" acts on a radio that is fine.
+        """
+        run, calls = _fake_run(stdout=self._IW_AP)
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        monkeypatch.setattr(nm.shutil, "which", lambda _cmd: None)
+        monkeypatch.setattr(nm.os, "access", lambda path, _mode: path == "/usr/sbin/iw")
+
+        assert nm._observed_ap_state() == (True, "Metixel-Setup-0523FA")
+        assert calls[0][0] == "/usr/sbin/iw", calls
+
+    def test_probe_reports_no_evidence_when_iw_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """None (no evidence) must stay distinguishable from False (readable, not AP)."""
+        run, calls = _fake_run(stdout=self._IW_AP)
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        monkeypatch.setattr(nm.shutil, "which", lambda _cmd: None)
+        monkeypatch.setattr(nm.os, "access", lambda _path, _mode: False)
+
+        assert nm._observed_ap_state() is None
+        assert not calls
+
+    def test_wait_polls_until_the_interface_enters_ap_mode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        answers = iter([(False, ""), (False, ""), (True, "Metixel-Setup-0523FA")])
+        monkeypatch.setattr(nm, "_observed_ap_state", lambda interface="wlan0": next(answers))
+        monkeypatch.setattr(nm.time, "sleep", lambda _s: None)
+
+        assert nm._wait_for_ap_iface(timeout=5.0) == (True, "Metixel-Setup-0523FA")
+
+    def test_wait_reports_missing_evidence_rather_than_a_dead_radio(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(nm, "_observed_ap_state", lambda interface="wlan0": None)
+        monkeypatch.setattr(nm.time, "sleep", lambda _s: None)
+
+        assert nm._wait_for_ap_iface(timeout=5.0) is None
+
+    def test_wait_gives_up_at_the_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(nm, "_observed_ap_state", lambda interface="wlan0": (False, ""))
+        monkeypatch.setattr(nm.time, "sleep", lambda _s: None)
+
+        assert nm._wait_for_ap_iface(timeout=0.0) == (False, "")
+
+    def test_start_ap_mode_does_not_restart_hostapd_on_a_bad_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed verification must not flap the unit the controller supervises.
+
+        NetworkController calls this, then polls ``systemctl is-active hostapd`` on
+        its 5s tick and treats a missing unit as "AP died unexpectedly" — a terminal
+        AP_EXHAUSTED state that removes the device's only setup path.  Restarting
+        here therefore turns a maybe-invisible hotspot into a guaranteed absent one.
+        """
+
+        def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if "list-unit-files" in cmd:
+                stdout = " ".join(cmd[2:]) + " enabled"
+            elif "is-active" in cmd:
+                stdout = "active"
+            else:
+                stdout = "wlan0: <BC:DE:FF:EE:00:00> inet 192.168.1.5/24"
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        calls: list[list[str]] = []
+        monkeypatch.setattr(nm.subprocess, "run", run)
+        monkeypatch.setattr(nm, "_dnsmasq_dhcp_configured", lambda: True)
+        monkeypatch.setattr(nm, "_wait_for_ap_iface", lambda interface="wlan0": (False, ""))
+        monkeypatch.setattr(nm.time, "sleep", lambda _s: None)
+
+        assert nm.start_ap_mode() is True
+        assert all("restart" not in cmd for cmd in calls), calls
+        assert any(cmd[:2] == ["sudo", "systemctl"] and "start" in cmd for cmd in calls), calls
+
+    def test_public_helper_exposes_the_interface_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The web layer asks about clients, not about the unit."""
+        monkeypatch.setattr(
+            nm, "_observed_ap_state", lambda interface="wlan0": (True, "Metixel-Setup-0523FA")
+        )
+
+        assert nm.ap_interface_state() == (True, "Metixel-Setup-0523FA")
