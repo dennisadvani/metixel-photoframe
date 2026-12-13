@@ -24,6 +24,7 @@ const {
     ensureHttpsDisabled,
     waitForHealth,
     waitForPipelineIdle,
+    waitForSyncIdle,
     BASE,
 } = require("./ssh-utils");
 
@@ -77,12 +78,20 @@ module.exports = async function globalSetup() {
     // re-scans and re-optimises the library.  Starting the suite against that backlog is how
     // the media block ends up judging a frame that is still building itself: fixtures listed
     // late, tiles without thumbnails, a filtered list smaller than the set a test seeded.
-    const settled = await waitForPipelineIdle();
+    // 5: settle the frame.  Steps 1-3 restart the backend, and a restarted backend runs its
+    // startup sync cycle and re-reads the library.  Starting the suite against that backlog is
+    // how the media block ends up judging a frame that is still building itself: fixtures
+    // listed late, tiles with no thumbnail, a filtered list smaller than the set a test seeded.
+    // A sync cycle in flight guarantees the pipeline cannot stay idle, so it is settled first.
+    const synced = await waitForSyncIdle();
+    const settled = synced && (await waitForPipelineIdle());
     if (!settled) {
         console.warn(
-            "[global-setup] WARNING: the media pipeline was still working through media when " +
-                "the suite started. Media tests wait for idle themselves, but expect this run " +
-                "to be slower — and a frame that never settles is a defect worth chasing."
+            "[global-setup] WARNING: the frame was still " +
+                (synced ? "working through media" : "downloading a sync cycle") +
+                " when the suite started. Media tests wait for idle themselves, but expect " +
+                "this run to be slower — and a frame that never settles is a defect worth " +
+                "chasing."
         );
     }
 

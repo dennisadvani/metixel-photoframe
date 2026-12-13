@@ -80,6 +80,30 @@ function getFrameHealth() {
     }
 }
 
+// Poll until no Google Photos cycle is in flight.
+//
+// A cycle in flight guarantees the media pipeline cannot stay idle: every download is queued
+// for the optimiser the moment the watcher sees it.  The functional suites restart the backend
+// and the syncer syncs on startup, so a web suite that starts mid-cycle spends its whole
+// timeout chasing a pipeline that is being fed from behind.
+async function waitForSyncIdle(timeoutMs = 180000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        let syncing = false;
+        try {
+            const d = JSON.parse(
+                ssh("curl -fsS --max-time 5 http://127.0.0.1:8080/api/google-photos/status")
+            );
+            syncing = Boolean(d.syncing);
+        } catch {
+            syncing = false;
+        }
+        if (!syncing) return true;
+        await sleep(5000);
+    }
+    return false;
+}
+
 // Poll the frame until its media pipeline is genuinely idle — nothing queued and no file
 // open — rather than until the progress bar last said "complete".
 //
@@ -241,6 +265,7 @@ module.exports = {
     waitForHealth,
     waitForDirectHealth,
     waitForPipelineIdle,
+    waitForSyncIdle,
     isHealthy,
     isDirectHealthy,
     getFrameSslStatus,
