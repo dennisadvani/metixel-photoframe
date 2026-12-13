@@ -59,6 +59,13 @@ for what used to arrive as tracebacks.  The web suite gets the same journal wind
 uploading and deleting real media through the dashboard is a path the functional suites
 cannot reach.
 
+One line is excluded from the ERROR counter and counted separately as host noise: cage's
+`[ERROR] [libinput] … event processing lagging behind by 21ms` about the cursor-hider's
+virtual mouse while the machine is loaded.  Metixel's own ERROR/Traceback rule stays
+absolute; a compositor scheduling complaint must not be able to mask a real failure *or*
+manufacture one.  If it starts appearing on a quiet frame, the cursor hider's event rate is
+the thing to look at.
+
 ### Implemented
 
 | File | Verifies |
@@ -140,6 +147,15 @@ state the next run reads:
   dropped (`[OPTQ] IMG gone`) rather than marked `failed`: the old behaviour wrote one
   `Failed to process image` traceback per pruned photo, which looked exactly like the media
   pipeline breaking, and left `failed` entries for files that no longer exist.
+* **A sync cycle can start without the test starting it.** The syncer runs a cycle on backend
+  startup and the runner restarts the backend between suites, so a suite that POSTs
+  `/api/google-photos/sync` straight away collides with a cycle it never triggered — and the
+  syncer drops the duplicate.  `GET /api/google-photos/status` reports `syncing`, and
+  `POST …/sync` answers `already_running`, so `_trigger_sync_and_wait()` waits for the
+  in-flight cycle and retries rather than timing out on a request that was refused at once.
+  Teardown cancels and awaits a cycle **before** clearing the sync directory: clearing it
+  mid-download leaves `.gphoto_*.tmp` partials behind, and the leftover report added in the
+  previous commit caught the teardown creating exactly the leftover it then complained about.
 * **Do not hand-clean `media/sync/` between runs.** The suites compare the on-disk set with
   the library the API reports; deleting files out from under the watcher leaves the two
   disagreeing in ways that read as product failures.  Teardown is the suites' job.
