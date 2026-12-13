@@ -28,12 +28,19 @@
 #   --log-dir DIR   where each run's full output is written
 #                   (default: /tmp/metixel-gate-<host>-<timestamp>)
 #   --with-web      run the Playwright suite against the same frame afterwards
+#   --web-only      skip the functional runs and judge only the Playwright suite, with the
+#                   same journal window and the same counters.  Use it when the functional
+#                   gate has already passed on this host and the thing under investigation is
+#                   the dashboard: a full gate is ~45 minutes, most of it functional.
 #   --keep-going    keep running after a failure (diagnostics only — the gate still fails)
 #
 # Any other option is passed through to run_functional_tests.sh (for example
 # --allow-skips, or --wifi-only for a fast network-only pass).
 #
-# Exit status: 0 only if every run passed (and, with --with-web, the web suite passed).
+# Exit status: 0 only if every run passed AND every must-be-zero journal counter was zero
+# (and, with --with-web or --web-only, the same for the web suite's window).  A suite that
+# passes while the frame writes ERROR/Traceback lines into its log has a defect no assertion
+# noticed, and that is what this gate is for.
 
 set -uo pipefail
 
@@ -48,6 +55,7 @@ PI_USER="pi"
 RUNS=3
 LOG_DIR=""
 WITH_WEB=0
+WEB_ONLY=0
 KEEP_GOING=0
 PASSTHROUGH=()
 
@@ -74,6 +82,10 @@ while [[ "${i}" -lt "${#args[@]}" ]]; do
         --with-web)
             WITH_WEB=1
             ;;
+        --web-only)
+            WEB_ONLY=1
+            WITH_WEB=1
+            ;;
         --keep-going)
             KEEP_GOING=1
             ;;
@@ -94,8 +106,13 @@ while [[ "${i}" -lt "${#args[@]}" ]]; do
     i=$((i + 1))
 done
 
-if [[ -z "${PI_HOST}" || ! "${RUNS}" =~ ^[0-9]+$ || "${RUNS}" -lt 1 ]]; then
-    echo "usage: run_functional_gate.sh <pi-host> [<pi-user>] [--runs N] [--with-web]" >&2
+if [[ "${WEB_ONLY}" -eq 1 ]]; then
+    #: Web-only means web-only: the functional runs are what --web-only exists to skip.
+    RUNS=0
+fi
+
+if [[ -z "${PI_HOST}" || ! "${RUNS}" =~ ^[0-9]+$ || ( "${RUNS}" -lt 1 && "${WEB_ONLY}" -ne 1 ) ]]; then
+    echo "usage: run_functional_gate.sh <pi-host> [<pi-user>] [--runs N] [--with-web] [--web-only]" >&2
     exit 1
 fi
 
@@ -151,13 +168,19 @@ INFO_PATTERNS+=(
 #: includes the previous one.  `journalctl | grep -c` exits 1 when the answer is 0, which
 #: IS the answer we want, so the exit status is not useful here.
 journal_count() {
-    local unit="$1" since="$2" pattern="$3" exclude="${4:-}" n drop=""
+    local unit="$1" since="$2" pattern="$3" exclude="${4:-}" kind="${5:-noise}" n drop=""
     if [[ -n "${exclude}" ]]; then
         drop="grep -vE '${exclude}' | "
     fi
     n=$(ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" \
         "sudo journalctl -u ${unit} --since '${since}' --no-pager 2>/dev/null | ${drop}grep -cE '${pattern}'")
     printf '      %-58s %s\n' "${unit} ${pattern}:" "${n:-0}"
+    #: A must-be-zero counter is a verdict, not a reading.  Printing it and moving on is how a
+    #: run gets called clean while the frame wrote an ERROR into its log.
+    if [[ "${kind}" == "noise" && "${n:-0}" -gt 0 ]]; then
+        NOISE_TOTAL=$((NOISE_TOTAL + n))
+        NOISE_HITS+=("${unit}: ${pattern} = ${n}")
+    fi
 }
 
 #: One line of the frame's own view of itself at the end of a run.
@@ -202,6 +225,8 @@ for run in $(seq 1 "${RUNS}"); do
         sed -E 's/^=+ /      /; s/ =+$//'
     grep -E "^      - " "${LOG_DIR}/functional-${run}.log" | sed 's/^/      failed suite:/'
 
+    NOISE_TOTAL=0
+    NOISE_HITS=()
     echo "    journal for this run (noise that must stay at zero):"
     for pat in "${NOISE_PATTERNS[@]}"; do
         excl=""
@@ -213,9 +238,17 @@ for run in $(seq 1 "${RUNS}"); do
     done
     echo "    journal for this run (informational):"
     for pat in "${INFO_PATTERNS[@]}"; do
-        journal_count metixel-backend "${since}" "${pat}"
-        journal_count metixel-cage.service "${since}" "${pat}"
+        journal_count metixel-backend "${since}" "${pat}" "" info
+        journal_count metixel-cage.service "${since}" "${pat}" "" info
     done
+    if [[ "${NOISE_TOTAL}" -gt 0 ]]; then
+        #: Even if pytest was green: the frame wrote something a healthy device must not write.
+        overall=1
+        echo "    RUN ${run} JOURNAL NOISE (${NOISE_TOTAL} line(s)):"
+        for hit in "${NOISE_HITS[@]}"; do
+            echo "      ${hit}"
+        done
+    fi
 
     echo "    frame state at the end of the run:"
     host_state
@@ -248,6 +281,8 @@ if [[ "${WITH_WEB}" -eq 1 && "${overall}" -eq 0 ]]; then
     # The web suite uploads and deletes real media through the dashboard, so the frame's
     # log during it is part of the gate: the 1x1 fixtures and the delete-and-reload cycles
     # are exactly the paths the functional suites cannot reach.
+    NOISE_TOTAL=0
+    NOISE_HITS=()
     echo "    journal for the web run (noise that must stay at zero):"
     for pat in "${NOISE_PATTERNS[@]}"; do
         excl=""
@@ -259,9 +294,18 @@ if [[ "${WITH_WEB}" -eq 1 && "${overall}" -eq 0 ]]; then
     done
     echo "    journal for the web run (informational):"
     for pat in "${INFO_PATTERNS[@]}"; do
-        journal_count metixel-backend "${web_since}" "${pat}"
-        journal_count metixel-cage.service "${web_since}" "${pat}"
+        journal_count metixel-backend "${web_since}" "${pat}" "" info
+        journal_count metixel-cage.service "${web_since}" "${pat}" "" info
     done
+    if [[ "${NOISE_TOTAL}" -gt 0 ]]; then
+        #: The web suite uploaded and deleted real media on a healthy frame.  If the frame wrote
+        #: an ERROR while every assertion passed, the assertion missed the defect.
+        overall=1
+        echo "    WEB RUN JOURNAL NOISE (${NOISE_TOTAL} line(s)):"
+        for hit in "${NOISE_HITS[@]}"; do
+            echo "      ${hit}"
+        done
+    fi
     if [[ "${web_rc}" -ne 0 ]]; then
         overall=1
     fi
@@ -269,8 +313,13 @@ fi
 
 echo ""
 if [[ "${overall}" -eq 0 ]]; then
-    echo "############### GATE PASSED: ${RUNS} consecutive functional run(s) clean"
-    [[ "${WITH_WEB}" -eq 1 ]] && echo "                     web suite clean"
+    if [[ "${WEB_ONLY}" -eq 1 ]]; then
+        echo "############### GATE PASSED: web suite clean, journal clean"
+        echo "                     (functional runs skipped — --web-only)"
+    else
+        echo "############### GATE PASSED: ${RUNS} consecutive functional run(s) clean"
+        [[ "${WITH_WEB}" -eq 1 ]] && echo "                     web suite clean, journal clean"
+    fi
 else
     echo "############### GATE FAILED — logs in ${LOG_DIR}"
 fi

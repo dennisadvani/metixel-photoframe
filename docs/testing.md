@@ -43,14 +43,22 @@ reason unrelated to the code under test.  The gate therefore runs the whole suit
 file) and requires **consecutive** passes:
 
 ```bash
-scripts/run_functional_gate.sh <pi-host> [<pi-user>] [--runs 3] [--with-web]
+scripts/run_functional_gate.sh <pi-host> [<pi-user>] [--runs 3] [--with-web] [--web-only]
 ```
 
+**Iterating on a known-good host: re-run the web suite only.**  A full gate costs roughly 45
+minutes, most of it functional.  Once the functional runs have passed consecutively on a host,
+they are not the thing under investigation — re-running them re-tests code that already
+answered.  `--web-only` judges the Playwright suite with the same journal window and the same
+counters in about a tenth of the time.  Go back to a full `--runs 3` gate when product code
+under `src/metixel/` changes, because that is the half exercising the daemon, the pipeline and
+the display.
+
 Each run gets its own window of the frame's journal — measured on the **frame's** clock —
-and the counters are part of the verdict, not decoration: a run that passes while writing
-tracebacks into a healthy device's log has a defect that no assertion noticed.  That is how
-"the optimisation queue was processing media a sync had just deleted" and "a deleted photo
-blacked the screen at 30 attempts a second" were found.  Noise that must stay at zero:
+and the counters **fail the gate**, not just decorate the report: a run that passes while
+writing tracebacks into a healthy device's log has a defect that no assertion noticed.  That
+is how "the optimisation queue was processing media a sync had just deleted" and "a deleted
+photo blacked the screen at 30 attempts a second" were found.  Noise that must stay at zero:
 `AP died unexpectedly`, `Failed to process image|Failed to scan video|IMG failed|Could not read video`,
 `rendering blank frame`, and any `[ERROR]`/`Traceback` on either unit.  `[OPTQ] IMG gone`,
 `[OPTQ] VID gone`, `Slide is no longer on disk — skipping it`, `too small for the GPU` and
