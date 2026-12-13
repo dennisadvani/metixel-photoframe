@@ -181,3 +181,40 @@ class TestPreloadReportsAGoneFileQuietly:
         assert any(r.exc_info for r in caplog.records), (
             "a genuinely unreadable file must keep its traceback"
         )
+
+    def test_the_preload_worker_reports_it_quietly_too(
+        self, engine: PresentationEngine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The threaded preload worker is the path a live frame actually takes."""
+        item = _image("worker", tmp_path / "worker.jpg")
+        item.original_path.unlink()
+
+        with caplog.at_level(logging.DEBUG, logger=PRELOAD):
+            engine._preload_worker(item)
+
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not [r for r in caplog.records if r.exc_info]
+        assert any("the file is gone" in r.getMessage() for r in caplog.records)
+        assert engine._preload_array is None, (
+            "the pending slot must still be cleared, or the render loop waits forever"
+        )
+
+    def test_the_worker_keeps_its_traceback_for_a_real_fault(
+        self, engine: PresentationEngine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        broken = tmp_path / "broken.jpg"
+        broken.write_bytes(b"not a jpeg at all")
+        item = MediaItem(
+            id="broken",
+            original_path=broken,
+            cached_path=broken,
+            media_type=MediaType.IMAGE,
+            width=1920,
+            height=1080,
+        )
+
+        with caplog.at_level(logging.DEBUG, logger=PRELOAD):
+            engine._preload_worker(item)
+
+        assert any(r.levelno >= logging.ERROR for r in caplog.records)
+        assert engine._preload_array is None

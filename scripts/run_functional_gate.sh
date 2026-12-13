@@ -115,7 +115,7 @@ NOISE_PATTERNS=(
     'Failed to process image|Failed to scan video|IMG failed|Could not read video'
     'Album folder .* is still in place'
     'rendering blank frame'
-    ' [A-Z]+ERROR |Traceback'
+    '\[ERROR\]|Traceback'
 )
 
 #: Informational counters: expected to appear, and worth watching, but not failures.
@@ -143,7 +143,10 @@ journal_count() {
 host_state() {
     ssh "${SSH_OPTS[@]}" "${PI_USER}@${PI_HOST}" "
         for u in metixel-backend metixel-cage.service hostapd dnsmasq; do
-            printf '      %-18s %s\n' \"\$u\" \"\$(systemctl is-active \"\$u\" 2>/dev/null || echo inactive)\";
+            # is-active prints the state AND exits non-zero for an inactive unit: capturing
+            # its output is the answer, and adding \`|| echo inactive\` on top of it prints
+            # the word twice, on two lines.
+            printf '      %-18s %s\n' \"\$u\" \"\$(systemctl is-active \"\$u\" 2>/dev/null)\";
         done
         # iw lives in /usr/sbin, which is not on the ssh or systemd PATH — a bare \`iw\`
         # failing here must never be read as 'there is no AP'.

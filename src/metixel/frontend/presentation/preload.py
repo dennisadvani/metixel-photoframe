@@ -256,6 +256,22 @@ class TexturePreloaderMixin(BaseEngineState):
                 self._preload_array = arr
                 self._preload_cache_key = str(path_to_load)
             logger.debug("Preload ready [%s]", path_to_load)
+        except FileNotFoundError:
+            # The file was deleted after it entered the playlist — the Media page, the
+            # Samba share, a strict album sync pruning an album the frame no longer
+            # mirrors.  The slideshow steps past a slide that is not there (see the
+            # scheduler), so this is news about the queue rather than a fault in the
+            # renderer, and a traceback made a routine deletion look like one.  The pending
+            # slot is still cleared: a render loop that believed a preload was on its way
+            # would hold the current slide forever.
+            logger.info(
+                "Nothing to preload — the file is gone: %s",
+                getattr(item, "cached_path", item.original_path),
+            )
+            if cancel is not None and cancel.is_set():
+                return  # a replacement worker owns the pending slot now
+            with self._preload_lock:
+                self._preload_array = None
         except Exception:
             logger.exception("Preload failed: %s", getattr(item, "cached_path", item.original_path))
             if cancel is not None and cancel.is_set():
