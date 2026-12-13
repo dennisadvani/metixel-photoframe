@@ -597,6 +597,15 @@ alongside its ``(mtime_ns, size)`` fingerprint and a ``failure_reason``.
   unchanged and whose state is terminal (``ready`` / ``failed`` / ``skipped``).
   Ready files are re-gathered once on startup so the tmpfs playlist is rebuilt
   from cache; failed/skipped files are **not** re-attempted while unchanged.
+* **A queued file that vanishes is not a failure** — media is removed from under
+  the queue routinely (a strict Google Photos sync pruning an album it no longer
+  mirrors, the Media page deleting a file, a delete over Samba), and
+  ``remove_items()`` can only un-queue what has not been dispatched yet.  When the
+  queue finds the file already gone it drops the item and clears its journal entry
+  (``[OPTQ] IMG gone`` / ``VID gone``) instead of marking it ``failed``: a
+  ``failed`` entry for a file that no longer exists offers the dashboard a Retry
+  that can never do anything, and the traceback made a healthy frame look faulty in
+  the log for the length of every album switch.
 * **Failed videos never play** — ``TranscodeStatus.FAILED`` is excluded from
   ``MediaItem.is_ready_to_play`` and the queue refuses to add failed videos to
   the playlist (no native-resolution fallback).  A file change or the

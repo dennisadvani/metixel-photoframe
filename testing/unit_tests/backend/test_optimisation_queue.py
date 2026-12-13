@@ -264,3 +264,61 @@ class TestWorkerLoopResilience:
         _write_progress("transcoding", 2, 1, "v.mp4")
         data = json.loads((run_dir / "processing_status.json").read_text())
         assert data["active"] == "transcoding"
+
+
+class TestVanishedFiles:
+    """A queued file that has since been deleted is not a processing failure.
+
+    Media is removed from under the queue routinely: a strict Google Photos sync pruning an
+    album it no longer mirrors, the Media page deleting a file, someone deleting it over
+    Samba.  On a live frame that used to arrive as a burst of
+    ``[ERROR] Failed to process image … FileNotFoundError`` with a traceback per file, plus
+    a ``failed`` entry in the processing journal for a file that does not exist — offering
+    the user a Retry that can never do anything, and making a healthy device look faulty in
+    the log for the length of every sync.
+    """
+
+    def test_a_gone_image_is_never_handed_to_the_processor(
+        self, queue, tmp_path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gone = tmp_path / "album_OLDKEY123" / "gphoto_gone.jpg"
+        item = MediaItem(
+            id="gone", original_path=gone, cached_path=gone, media_type=MediaType.IMAGE
+        )
+
+        queue._process_image_batch([item], 0)
+
+        queue._image_processor.process.assert_not_called()
+        # No journal entry at all: not failed, not pending, nothing to retry.
+        assert queue._state.journal.get(gone) is None
+        assert not [r for r in caplog.records if r.levelname in ("ERROR", "WARNING")]
+
+    def test_an_image_deleted_mid_batch_is_not_marked_failed(
+        self, queue, tmp_path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The delete can land after the queue has already picked the file up."""
+        live = tmp_path / "album_OLDKEY123" / "gphoto_live.jpg"
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b"x")
+
+        def pruned_while_processing(path, source=None):  # noqa: ANN001 - processor stand-in
+            Path(path).unlink()  # a strict album sync pruned it while this batch ran
+            return None
+
+        queue._image_processor.process = mock.Mock(side_effect=pruned_while_processing)
+        item = MediaItem(id="mid", original_path=live, cached_path=live, media_type=MediaType.IMAGE)
+
+        queue._process_image_batch([item], 0)
+
+        assert not any("IMG failed" in r.getMessage() for r in caplog.records)
+        assert queue._state.journal.get(live) is None
+
+    def test_a_gone_video_is_neither_scanned_nor_transcoded(self, queue, tmp_path) -> None:
+        gone = tmp_path / "album_OLDKEY123" / "gphoto_gone.mp4"
+
+        queue._scan_video(_item(gone, "gone-vid"), [], 1)
+        queue._video_processor.scan.assert_not_called()
+        assert queue._state.journal.get(gone) is None
+
+        queue._transcode_video(_scan(gone, "gone-vid", needs_transcode=True), 1)
+        queue._video_processor.transcode.assert_not_called()

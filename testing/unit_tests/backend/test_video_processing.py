@@ -1322,3 +1322,29 @@ class TestThumbnailFixes:
         with real_open(args.cache) as cached:
             assert cached.mode == "RGB"
             assert all(c <= 4 for c in cached.getpixel((0, 0)))
+
+
+class TestVanishedSource:
+    """A queued video that was deleted before its turn is not a broken video.
+
+    A strict album sync, the Media page or the Samba share can remove a file after the
+    folder watcher has already queued it.  Reporting that as ``Failed to scan video`` with
+    a traceback makes a routine deletion look like a fault in the media — and on a real
+    frame it wrote one traceback per pruned photo into the log of a healthy device.
+    """
+
+    def test_scan_of_a_missing_source_is_quiet(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from metixel.backend.processing.video import VideoProcessor
+
+        proc = VideoProcessor(cache_dir=tmp_path / "cache")
+        gone = tmp_path / "album_OLDKEY123" / "gphoto_gone.mp4"
+
+        with caplog.at_level(logging.DEBUG, logger="metixel.backend.processing.video"):
+            assert proc.scan(gone) is None
+
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR], (
+            "a file that is simply gone must not be reported as a processing failure"
+        )
+        assert any("removed before it could be scanned" in r.getMessage() for r in caplog.records)

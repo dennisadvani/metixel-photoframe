@@ -306,6 +306,28 @@ class OptimisationQueue:
             )
         return removed
 
+    def _drop_vanished(self, path: Path, kind: str) -> None:
+        """Forget a queued file that is no longer on disk, without calling it a failure.
+
+        Media is removed from under the queue routinely: a strict Google Photos sync
+        prunes an album it no longer mirrors, the Media page deletes a file, someone
+        deletes it over Samba.  The queue works from the folder watcher's last scan, so
+        it holds items for files that have already gone, and :meth:`remove_items` can
+        only un-queue what has not been dispatched yet — an item already in the worker is
+        beyond it.
+
+        Calling that a processing failure is wrong twice over.  It writes an ERROR (with
+        a traceback) that reads as the frame malfunctioning, and it records the file as
+        failed in the processing journal, where the dashboard offers a Retry that can
+        never succeed because there is nothing left to retry.
+        """
+        logger.info(
+            "[OPTQ] %s gone | %s — removed after it was queued",
+            kind,
+            path.name,
+        )
+        self._state.journal.remove(path)
+
     def get_video_queue_status(self) -> dict[str, str]:
         """Return the current transcoding status of every known video.
 
@@ -721,6 +743,9 @@ class OptimisationQueue:
         batch_real = [self._image_requires_optimisation(item) for item in batch]
         real_done = 0
         for idx, item in enumerate(batch):
+            if not item.original_path.is_file():
+                self._drop_vanished(item.original_path, "IMG")
+                continue
             _img_start = time.monotonic()
             logger.debug(
                 "[OPTQ] IMG opt  | %4dx%-4d | (%d/%d) | %s",
@@ -742,6 +767,9 @@ class OptimisationQueue:
                         _img_elapsed,
                         item.original_path.name,
                     )
+                elif not item.original_path.is_file():
+                    # Deleted while this batch was working on it.
+                    self._drop_vanished(item.original_path, "IMG")
                 else:
                     # ImageProcessor returns None only on failure (corrupt /
                     # worker error / timeout) — cache hits return a MediaItem.
@@ -906,6 +934,9 @@ class OptimisationQueue:
             return
 
         journal = self._state.journal
+        if not item.original_path.is_file():
+            self._drop_vanished(item.original_path, "VID")
+            return
         journal.mark_processing(item.original_path)
 
         current = self._vid_scanned + 1
@@ -928,6 +959,9 @@ class OptimisationQueue:
         try:
             scan = processor.scan(item.original_path, source=item.source)
             if scan is None:
+                if not item.original_path.is_file():
+                    self._drop_vanished(item.original_path, "VID")
+                    return
                 journal.mark_failed(item.original_path, "Could not read video metadata")
                 return
             if scan.errors or not scan.has_frames:
@@ -982,6 +1016,10 @@ class OptimisationQueue:
             return
         journal = self._state.journal
         item_path = scan.source_path
+
+        if not item_path.is_file():
+            self._drop_vanished(item_path, "VID")
+            return
 
         # Guardrail: skip if already transcoding this file
         if processor.is_transcoding(scan.file_hash):

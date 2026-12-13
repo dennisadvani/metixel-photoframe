@@ -832,6 +832,62 @@ class TestStaleAlbumFolders:
         assert result.success is False  # truncation is reported
         assert orphan.is_dir()
 
+    def test_a_folder_emptied_mid_prune_is_still_removed(self, tmp_path: Path, album_stub) -> None:
+        """An entry that appears while the prune runs must not strand the folder.
+
+        The functional suite hit exactly this on a live frame: every photo in the
+        unconfigured album was deleted, the folder was not, and the frame's log said
+        nothing at all — the failed ``rmdir()`` was suppressed.  A leftover ``album_*``
+        folder is what the Media page lists and what the next scan walks, so it reads as
+        an album that still has media.
+        """
+        from metixel.backend.sync.google_photos import SyncResult
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        stale = syncer._sync_dir / "album_OLDKEY123"
+        stale.mkdir(parents=True)
+        # A download temp from a cycle that overlapped the prune.
+        (stale / ".gphoto_late.tmp").write_bytes(b"partial")
+        result = SyncResult()
+
+        syncer._remove_empty_album_dir(stale, result)
+
+        assert not stale.exists()
+        assert result.deleted == 1
+        assert result.errors == []
+
+    def test_a_folder_holding_something_else_is_left_and_reported(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """Never delete a stranger's file — but never hide the leftover either."""
+        from metixel.backend.sync.google_photos import SyncResult
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        stale = syncer._sync_dir / "album_OLDKEY123"
+        stale.mkdir(parents=True)
+        (stale / "holiday.jpg").write_bytes(b"not written by this syncer")
+        result = SyncResult()
+
+        syncer._remove_empty_album_dir(stale, result)
+
+        assert stale.is_dir()
+        assert (stale / "holiday.jpg").is_file()
+        assert result.errors, "a folder the prune could not remove must be reported"
+        assert "album_OLDKEY123" in result.errors[0]
+
+    def test_a_folder_that_is_already_gone_is_not_an_error(
+        self, tmp_path: Path, album_stub
+    ) -> None:
+        """Something else removing the folder first is the outcome we wanted."""
+        from metixel.backend.sync.google_photos import SyncResult
+
+        syncer = _wire(tmp_path, album_stub, [_item("a")])
+        result = SyncResult()
+
+        syncer._remove_empty_album_dir(syncer._sync_dir / "album_OLDKEY123", result)
+
+        assert result.errors == []
+
 
 # ---------------------------------------------------------------------------
 # Multiple albums in one cycle

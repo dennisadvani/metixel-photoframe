@@ -783,8 +783,55 @@ class GooglePhotosSyncer:
                     logger.error("Failed to delete %s: %s", c.name, e)
                     result.errors.append(f"Delete failed for {c.name}: {e}")
             if not self._is_cancel_requested():
-                with contextlib.suppress(OSError):
-                    entry.rmdir()
+                self._remove_empty_album_dir(entry, result)
+
+    def _remove_empty_album_dir(self, entry: Path, result: SyncResult) -> None:
+        """Remove an album folder this syncer has emptied — and say so if it cannot.
+
+        Deleting the photos is only half the job.  The empty ``album_*`` folder is what
+        the Media page lists and what the next cycle's scan walks, so a leftover is
+        indistinguishable from an album that still has media in it.
+
+        The folder is re-listed rather than trusted: an entry can appear while the prune
+        runs (a download's ``.gphoto_*.tmp`` from a cycle that overlapped it, or one a
+        cancelled download abandoned).  Those are files this syncer wrote, so they go too
+        and the removal is tried again.  Anything else in the way is left alone and
+        reported — but a failure to remove is now an outcome the sync actually reports,
+        instead of a suppressed error that leaves a stale folder behind with nothing in the
+        log to explain it.
+        """
+        for attempt in (1, 2):
+            try:
+                entry.rmdir()
+                return
+            except FileNotFoundError:
+                return  # somebody else removed it — that is the outcome we wanted
+            except OSError as e:
+                if attempt == 2:
+                    logger.warning(
+                        "Album folder %s is still in place: %s",
+                        entry.name,
+                        e,
+                    )
+                    result.errors.append(f"Could not remove album folder {entry.name}: {e}")
+                    return
+                try:
+                    stragglers = [
+                        c
+                        for c in entry.iterdir()
+                        if c.name.startswith(_FILENAME_PREFIX)
+                        or c.name.startswith("." + _FILENAME_PREFIX)
+                    ]
+                except OSError:
+                    continue
+                for c in stragglers:
+                    with contextlib.suppress(OSError):
+                        c.unlink()
+                        logger.info(
+                            "Deleted (left behind mid-prune): %s",
+                            c.name,
+                        )
+                        result.deleted += 1
 
     def _finish(self, result: SyncResult, *, cancelled: bool = False) -> SyncResult:
         """Stamp, log and persist a completed cycle."""

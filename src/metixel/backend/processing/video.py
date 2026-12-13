@@ -525,6 +525,12 @@ class VideoProcessor:
                 needs_transcode=needs_transcode,
                 errors=errors,
             )
+        except FileNotFoundError:
+            # The source was deleted after it was queued (a strict album sync, the Media
+            # page, the Samba share).  There was nothing to scan, which is not a fault in
+            # the file or the pipeline.
+            logger.info("Video was removed before it could be scanned: %s", source_path)
+            return None
         except Exception:
             logger.exception("Failed to scan video: %s", source_path)
             return None
