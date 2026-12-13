@@ -501,3 +501,50 @@ def test_source_ca_selection_roundtrip(pre_state: dict) -> None:
     assert (sync_end.get("immich") or {}).get("ssl_ca_cert", "") == immich_before.get(
         "ssl_ca_cert", ""
     )
+
+
+def test_source_ssl_relaxed_roundtrip() -> None:
+    """The per-source TLS "relax" opt-in persists on the device.
+
+    Verifies the config wiring end-to-end on real hardware: flip
+    ``ssl_relaxed`` on for both sources through the API, confirm the saved
+    config carries it, and check the Google test-connection route accepts
+    the flag.  No outbound network is touched (the probe short-circuits on a
+    non-share URL).  Both source sections are restored verbatim afterwards.
+    """
+    # Remember both sections so the suite can restore them exactly.
+    _, sync_before = _api("GET", "/api/config/sync")
+    immich_before = dict(sync_before.get("immich") or {})
+    gphotos_before = dict(sync_before.get("google_photos") or {})
+
+    try:
+        status, _ = _api(
+            "PUT",
+            "/api/config/sync",
+            {"immich": {"ssl_relaxed": True}, "google_photos": {"ssl_relaxed": True}},
+        )
+        assert status == 200
+        _, sync_after = _api("GET", "/api/config/sync")
+        assert (sync_after.get("immich") or {}).get("ssl_relaxed") is True
+        assert (sync_after.get("google_photos") or {}).get("ssl_relaxed") is True
+
+        # The test-connection route accepts the flag (an invalid share URL
+        # makes the probe answer without any network call).
+        status, payload = _api(
+            "POST",
+            "/api/google-photos/test-connection",
+            {"shared_album_url": "not-a-share-link", "ssl_relaxed": True},
+        )
+        assert status == 200, payload
+        assert payload.get("ok") is False  # invalid URL — but the route ran
+    finally:
+        _api("PUT", "/api/config/sync", {"immich": immich_before})
+        _api("PUT", "/api/config/sync", {"google_photos": gphotos_before})
+
+    _, sync_end = _api("GET", "/api/config/sync")
+    assert (sync_end.get("immich") or {}).get("ssl_relaxed", False) == immich_before.get(
+        "ssl_relaxed", False
+    )
+    assert (sync_end.get("google_photos") or {}).get("ssl_relaxed", False) == (
+        gphotos_before.get("ssl_relaxed", False)
+    )
