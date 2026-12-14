@@ -79,6 +79,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ap-start` is called again — and a genuine crash is still reported, which the tests now
   pin from both sides.
 
+- **A freshly imaged frame shipped nginx's placeholder site on port 80.** The image build
+  installs nginx in the chroot, where `nginx-common`'s postinst links its own
+  `sites-enabled/default` placeholder and `deb-systemd-helper enable` creates the unit's wants
+  symlink; the only convergence that follows is the offline one, whose disabled branch removed
+  the Metixel site and symlink-disabled the service but left the placeholder linked. A shipped
+  image therefore carried a live `default_server` on :80 with `web.https_enabled=false`, and
+  whenever nginx was running, a LAN client reached nginx's placeholder instead of the dashboard
+  (measured on the rig frame: `Server: nginx` on `http://<frame>/`, and the dashboard only after
+  nginx was stopped and the placeholder removed).
+
+  Two claims from the first pass at this diagnosis were falsified by replaying the failure on the
+  device, and are recorded here so they are not reintroduced. First, a **disabled** nginx is not
+  resurrected by a package transaction: `apt-get install --reinstall nginx nginx-common nginx-light`
+  answers "nginx.service is a disabled or a static unit not running, not starting it" and leaves the
+  unit disabled and inactive; `deb-systemd-helper`'s `was-enabled` test goes false as soon as the
+  wants symlink recorded in `.dsh-also` is missing, which is exactly the link `systemctl disable`
+  removes; and the placeholder re-link clause is fresh-install only (`[ -z $2 ]`), so a reinstall
+  does not bring it back. Second, enabling did **not** roll back: `nginx -t` succeeds while a foreign
+  nginx holds :80 (it only warns `conflicting server name "_" on 0.0.0.0:80, ignored`), and the
+  enable cycle's real failure was a race in the test — it waited for *nginx to be active*, which the
+  leftover process already satisfied, then read `/api/ssl/status` before the deferred host-state
+  apply had run.
+
+  What nothing healed is the broken state itself: host state converges at install/update and on a
+  web-UI toggle, so a frame already running nginx with `https_enabled=false` stayed broken until
+  someone touched HTTPS. `scripts/nginx_apply.sh` now unlinks the stock site on **every** run,
+  enabled or disabled, offline included (the file in `sites-available` is left alone — only its
+  enablement is Metixel-owned state); the enabled path takes over a nginx that is running *without*
+  the Metixel site instead of reloading over it, so the rendered site is the one that comes up; and
+  the rollback no longer restores the placeholder, re-asserting the 80→8080 redirect instead when it
+  had stopped a foreign nginx. Disabling deliberately leaves dpkg's `deb-systemd-helper` stamps in
+  place: deleting them is what would let a later transaction re-apply the distro preset
+  (`preset: enabled`) and re-arm the service at boot. The header note records the measured behaviour
+  so nobody "fixes" it.
+
+- **A built image shipped no package manifest.** `data/installed_packages.json` is written by
+  `update.sh` step [8/8], but the image builder runs `scripts/ota_install.sh` directly and never
+  runs `update.sh`, so a new frame's first OTA had nothing to compare against: it could not tell
+  which packages Metixel installed, so packages a later release drops were never retired and
+  every package had to be re-verified blind. The recorder is now its own script
+  (`scripts/record_packages.sh`), called by `update.sh` and by pi-gen stage 01 alike, so the two
+  install paths cannot drift; it refuses to overwrite an existing manifest with an empty one
+  (an empty manifest reads as "Metixel installed nothing", which makes the next update purge
+  everything it recorded).
+
 ### Testing
 
 - **The AP suites stopped racing the daemon for one hostapd unit.** They raised the
@@ -173,6 +218,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reaching the broker is retried three times with the reason logged, so a
   momentary LAN/broker hiccup no longer reddens an otherwise green run, while a
   genuinely dead broker still fails loudly.
+- **Scenario A now proves the image ships plain-HTTP host state, before either
+  suite runs.** `test_new_image.py::test_ships_plain_http_host_state` reads the
+  device directly (`systemctl is-active/is-enabled nginx`, which
+  `sites-enabled` entries are linked, the live 80→8080 redirect) and fails with
+  the offending half named. The two Dec-2026 failures it would have caught each
+  cost a full suite downstream: a 65-minute rig run ended in a Playwright global-setup
+  abort and an HTTPS enable cycle that failed its `site_enabled` assertion.
+  `rig.nginx_host_state()` is deliberately not `/api/ssl/status` — that reports
+  what the config asks for, not what is running. When the guard trips on a live
+  nginx, `rig.unit_journal_tail()` appends that unit's journal to the failure:
+  `system.log_level` ships as `NONE`, so `data/logs/*.log` is empty and the
+  journal is the only record of what put nginx on the port.
+- **The HTTPS functional cycle waits for the converged host state.** The enable
+  half of `test_ssl.py::test_https_enable_cycle` waited for `nginx active` and
+  then read `/api/ssl/status`; on a frame that already had nginx running that
+  gate was satisfied before the deferred apply had even started, so it asserted
+  against the pre-apply filesystem. It now waits for nginx active **and**
+  `sites-enabled/metixel` linked, and asserts the stock `default` site is gone —
+  the shipped-image defect that half of the Dec-2026 run was really about.
+- **`ensureHttpsDisabled()` checks both halves of plain HTTP.** It used to return
+  as soon as `https_enabled` read false, so a frame whose nginx had been started
+  underneath the app left every page navigating a placeholder site; it now also
+  requires nginx to be stopped, and re-sends `POST /api/ssl/disable` in that case
+  because that endpoint schedules the same host-state convergence reconcile.sh runs.
+- **`scripts/nginx_apply.sh` and `scripts/record_packages.sh` are unit-tested for
+  real.** New seams (`METIXEL_NGINX_DIR`, `METIXEL_NGINX_BIN`) plus env-driven fake
+  `systemctl is-active` / `nginx -t` let the site/symlink plans, the foreign-nginx
+  takeover, the no-restore rollback and the manifest parsing (pins, comments,
+  extras, the empty-manifest refusal) run end to end without root or a network.
 
 ## [1.3.0]
 

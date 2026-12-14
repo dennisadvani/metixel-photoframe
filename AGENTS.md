@@ -91,7 +91,7 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/ (picked up by Phase 
 15. **Tests mirror the package and use Protocol fakes.** Unit tests live in `testing/unit_tests/backend|frontend|display|shared/`, mirroring `src/metixel/...`. Tests must NOT touch real hardware, the network, or systemd — inject fakes that implement the port Protocols (they are `@runtime_checkable`, so `isinstance(fake, HttpGateway)` works). Hardware-dependent tests use `pytest.importorskip(...)`. Web tests use the shared fixtures in `testing/unit_tests/backend/web/conftest.py` (real `create_app()` + mocked outbound deps).
 
 16. **Host configuration has exactly ONE owner: `scripts/reconcile.sh`.** Anything describing *what a Metixel host should look like* — the data tree, systemd units, I²C/ddcutil, networking, Samba values, boot config — lives there and nowhere else. It is idempotent, runs on **every** update (from the NEW release's copy) **and** on fresh install, and supports `--dry-run`.
-    - **Deliberate sub-owner — nginx/HTTPS host state:** `scripts/nginx_apply.sh` owns the nginx site config, site symlinks, the nginx service, AND the 80→8080 iptables redirect (whose correct state depends on `web.https_enabled`). `reconcile.sh` §11 invokes it on every install/update, and the backend invokes the same script at runtime (via `sudo -n systemd-run`) when the user toggles HTTPS in the web UI. Never duplicate that logic in `reconcile.sh`, the backend, or a unit file — extend the script.
+    - **Deliberate sub-owner — nginx/HTTPS host state:** `scripts/nginx_apply.sh` owns the nginx site config, site symlinks, the nginx service, AND the 80→8080 iptables redirect (whose correct state depends on `web.https_enabled`). `reconcile.sh` §11 invokes it on every install/update, and the backend invokes the same script at runtime (via `sudo -n systemd-run`) when the user toggles HTTPS in the web UI. Never duplicate that logic in `reconcile.sh`, the backend, or a unit file — extend the script. It unlinks nginx's stock `sites-enabled/default` on **every** run, enabled *or* disabled: a fresh install of `nginx-common` links it, and a placeholder `default_server` on :80 serves nginx's page instead of the dashboard and shadows the Metixel proxy block once HTTPS is enabled (nginx accepts that config and only warns `conflicting server name`). Disabling deliberately keeps dpkg's `deb-systemd-helper` stamps — removing them is what would let a later package transaction re-apply the distro preset.
     - **Never duplicate host config in an install script or in a systemd unit.** Duplication is what let a device run NEW code under OLD units, and a unit create a `data/config` directory that does not exist by design.
     - **Only append** to shared user-editable files (`smb.conf`, `/etc/default/hostapd`); never rewrite them wholesale. `hostapd.conf`/`dnsmasq.conf` are written only when absent, so a user's customisations survive.
     - **Dir/ownership rules live here, not in Python.** The app runs as `pi` and cannot `chown` a root-owned dir left by an installer, so `reconcile.sh` (root) owns creation + ownership. `paths.ensure_data_dirs()` was removed for exactly this reason; `__main__.py` keeps only a best-effort `mkdir` for desktop runs.
@@ -115,7 +115,11 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/ (picked up by Phase 
       back (symlink flip + config restore) if the new release doesn't come up.
     - **Package lifecycle:** Metixel-managed packages are tracked in
       `/opt/metixel/data/installed_packages.json`; an update removes obsolete managed packages
-      (apt remove / pip uninstall) — never pre-existing ones.
+      (apt remove / pip uninstall) — never pre-existing ones.  The manifest is written by
+      `scripts/record_packages.sh`, called by `update.sh` step [8/8] **and** by the image
+      builder (`metixel-pi-gen` stage 01, which runs `ota_install.sh` but never `update.sh`) —
+      an image without it gives a fresh frame a blind first OTA.  Record it only AFTER the
+      removal step has read the previous manifest.
     - **Blue/Green layout is a precondition; the migration bridge is retired.** `update.sh`
       creates `releases/<version>` and flips `live` BEFORE invoking `ota_install.sh`, so a fresh
       install and an upgrade run one identical path. `ota_install.sh` now **fails closed** when
@@ -306,6 +310,7 @@ pytest testing/unit_tests/ -q --no-cov
 | `scripts/bootstrap.sh` | The thin, downloadable installer — obtains a checkout and delegates to `update.sh` |
 | `scripts/reconcile.sh` | **Single owner of Metixel-managed host state** — data tree, systemd units, I²C/ddcutil, networking, Samba values, boot config. Idempotent; runs on every update AND on fresh install. Supports `--dry-run`. Never rewrite shared user files wholesale. |
 | `scripts/ota_install.sh` | OTA/system install steps (system packages + `pip install -e .` + `requirements-pip.txt`, strict by default) — run from the NEW release by `update.sh` |
+| `scripts/record_packages.sh` | Writes `data/installed_packages.json` (the Metixel-managed package manifest a later update uses to retire packages) — called by `update.sh` step [8/8] and by `metixel-pi-gen` stage 01 |
 | `src/metixel/shared/paths.py` | Central path resolution: `install_root`/`data_dir`/`releases_dir`/`live_dir`/`resolve_install_path` |
 | `src/metixel/backend/processing/optimisation_queue.py` | 4-phase pipeline orchestrator: classifies, thresholds, optimises, queues |
 | `src/metixel/backend/processing/image.py` | Image resize + thumbnail generation + `needs_optimisation()` threshold check |
