@@ -85,14 +85,21 @@
 # longer empty), which is what made it look like a first-boot-only curiosity.
 # It is not: every real frame's very first boot runs this sweep.
 #
-# Fix: declare the intent where the sweep reads it.  This script writes
+# Fix: declare the intent where the sweep reads it, in
 # /etc/systemd/system-preset/99-metixel.preset — `disable nginx.service` with
 # HTTPS off, `enable nginx.service` with HTTPS on — so a preset application
 # converges nginx to the config instead of to systemd's default.  Verified on
 # the same frame with the file present: `systemctl preset nginx` REMOVED the
-# wants link and left the unit disabled.  The file mirrors the state this run
-# actually converged, so a run that degrades (cert missing → nginx stays off)
-# declares `disable`.
+# wants link and left the unit disabled, and so did `systemctl preset-all`.  The
+# declaration mirrors the state this run actually converged, so a run that
+# degrades (cert missing → nginx stays off) declares `disable`.
+#
+# The file is written by scripts/systemd_preset.sh, not by this script, because
+# it is not nginx's alone: the same sweep re-armed hostapd and dnsmasq, which
+# reconcile.sh §6 disables because the backend starts the AP fallback itself
+# (the rig frame booted with `wlan0: AP-ENABLED` on a frame that had never been
+# asked for a hotspot).  Two owners, one file, per-unit updates only — a writer
+# that rewrote the whole file would erase the other owner's declarations.
 #
 # `systemctl disable` is still needed, and the dpkg stamps still must NOT be
 # deleted.  Both facts were measured on-device:
@@ -283,11 +290,11 @@ NGINX_DEFAULT_LINK="${NGINX_DIR}/sites-enabled/default"
 RULES_V4="${METIXEL_RULES_V4:-/etc/iptables/rules.v4}"
 IPTABLES_RULE="-A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080"
 # Test seam (same pattern): unit tests point the systemd preset directory at a
-# temp dir.  Production never sets it.
-PRESET_DIR="${METIXEL_SYSTEMD_PRESET_DIR:-/etc/systemd/system-preset}"
-# 99- sorts after Debian's 90-systemd.preset, and /etc/systemd/system-preset is
-# the highest-priority preset directory, so nothing overrides this file.
-PRESET_FILE="${PRESET_DIR}/99-metixel.preset"
+# temp dir.  Production never sets it.  The file itself is owned by
+# scripts/systemd_preset.sh (see the header note), which reads the same variable;
+# this script only asks it for one unit.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PRESET_HELPER="${SCRIPT_DIR}/systemd_preset.sh"
 NGINX_BIN=""
 # Test seam: the unit tests point this at a fake `nginx` on a temp PATH so the
 # online nginx -t / start / reload branches are deterministic on machines that
@@ -392,55 +399,6 @@ _site_link_present() {
 # note) and is idempotent: an already-unlinked site reports `=`, which is what
 # makes it safe to call from the offline image build and from every OTA alike.
 # The rollback never restores it: `default` is not part of the Metixel host model.
-# ── Unit preset (the durable half of enable/disable) ─────────────────────────
-# systemd applies unit PRESETS when it populates /etc: on the first boot of an
-# image with an empty machine-id (every freshly written Metixel image), and by
-# any later `systemctl preset-all`.  nginx appears in no distro preset file, so
-# its preset is systemd's default — `enabled` — and that sweep re-creates the
-# wants symlink `systemctl disable` just removed.  This file is the declaration
-# the sweep reads; `enable`/`disable` here mirrors whatever this run converged,
-# so a preset application can only ever agree with config.json.  Written in both
-# online and offline mode (it is a plain file), including --dry-run reporting.
-_apply_preset() {
-    local verb="$1" # enable | disable
-    local want="${verb} nginx.service"
-    local opposite="enable nginx.service"
-    [ "${verb}" = "enable" ] && opposite="disable nginx.service"
-    # Current when the file declares exactly this intent: a stale opposite line
-    # would make systemd take the last match, so a flip rewrites the file.
-    if [ -f "${PRESET_FILE}" ] && grep -qx "${want}" "${PRESET_FILE}" \
-        && ! grep -qx "${opposite}" "${PRESET_FILE}"; then
-        _same "nginx.service preset already declares '${want}'"
-        return 0
-    fi
-    if [ "${DRY_RUN}" = "yes" ]; then
-        printf '      [dry-run] write %s (%s)\n' "${PRESET_FILE}" "${want}"
-        CHANGES=$((CHANGES + 1))
-        return 0
-    fi
-    local _tmp
-    _tmp="$(mktemp)"
-    {
-        printf '%s\n' \
-            "# Metixel Photoframe — nginx.service unit preset." \
-            "# GENERATED FILE — owned by scripts/nginx_apply.sh. Do not edit." \
-            "# systemd populates /etc from presets on the first boot of an image" \
-            "# and on any \`preset-all\`; without this file nginx.service falls back" \
-            "# to systemd's default preset (enabled) and re-arms a service Metixel" \
-            "# disabled.  Flipped with web.https_enabled." \
-            "" \
-            "${want}"
-    } >"${_tmp}"
-    mkdir -p "${PRESET_DIR}" 2>/dev/null || true
-    if install -m 0644 "${_tmp}" "${PRESET_FILE}.metixel-new" \
-        && mv -f "${PRESET_FILE}.metixel-new" "${PRESET_FILE}"; then
-        _plus "wrote ${PRESET_FILE} (${want})"
-    else
-        _fail "could not write ${PRESET_FILE}"
-    fi
-    rm -f "${_tmp}"
-}
-
 _remove_default_site() {
     if [ -L "${NGINX_DEFAULT_LINK}" ] || [ -e "${NGINX_DEFAULT_LINK}" ]; then
         if [ "${DRY_RUN}" = "yes" ]; then
@@ -454,6 +412,37 @@ _remove_default_site() {
     else
         _same "stock default site already absent"
     fi
+}
+
+# ── Unit preset (the durable half of enable/disable) ─────────────────────────
+# systemd applies unit PRESETS when it populates /etc: on the first boot of an
+# image with an empty machine-id (every freshly written Metixel image), and by
+# any later `systemctl preset-all`.  nginx appears in no distro preset file, so
+# its preset is systemd's default — `enabled` — and that sweep re-creates the
+# wants symlink `systemctl disable` just removed.  The declaration is written by
+# scripts/systemd_preset.sh (shared with reconcile.sh §6 — see the header note),
+# per unit, so this run only ever changes nginx's own line.  `enable`/`disable`
+# mirrors whatever this run converged, so a preset application can only ever agree
+# with config.json.  Applied in both online and offline mode (it is a plain file),
+# including --dry-run reporting.
+_apply_preset() {
+    local verb="$1" # enable | disable
+    if [ ! -f "${PRESET_HELPER}" ]; then
+        _fail "${PRESET_HELPER} not shipped by this release — cannot declare the nginx unit preset"
+        return 0
+    fi
+    local _args=() _out _status
+    [ "${DRY_RUN}" = "yes" ] && _args+=("--dry-run")
+    _out="$(bash "${PRESET_HELPER}" ${_args[@]+"${_args[@]}"} "${verb}" nginx.service 2>&1)"
+    _status=$?
+    if [ "${_status}" -ne 0 ]; then
+        _fail "could not declare '${verb} nginx.service': ${_out}"
+        return 0
+    fi
+    case "${_out}" in
+        changed*) _plus "declared '${verb} nginx.service' in the systemd unit preset" ;;
+        *) _same "unit preset already declares '${verb} nginx.service'" ;;
+    esac
 }
 
 # ── iptables: the 80→8080 redirect ──────────────────────────────────────────
@@ -880,7 +869,13 @@ else
 fi
 
 # ── Summary ─────────────────────────────────────────────────────────────────
+# A dry-run still runs the child scripts it delegates to (with --dry-run), so a
+# failure there is a real failure and must not be reported as a clean preview.
 if [ "${DRY_RUN}" = "yes" ]; then
+    if [ "${FAILURES}" -gt 0 ]; then
+        echo "=== nginx_apply.sh dry-run: ${FAILURES} failure(s), ${CHANGES} change(s) planned ==="
+        exit 1
+    fi
     echo "=== nginx_apply.sh dry-run: ${CHANGES} change(s) would be applied ==="
     exit 0
 fi

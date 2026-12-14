@@ -1513,6 +1513,50 @@ def nginx_host_state(pi: SshTarget) -> dict[str, str]:
     return state
 
 
+def ap_host_state(pi: SshTarget) -> dict[str, str]:
+    """Live host state of the captive-portal units: hostapd, dnsmasq, and wlan0.
+
+    ``reconcile.sh`` §6 unmasks and disables both because the backend's
+    ``NetworkMonitor`` starts them itself — only when the frame has lost its
+    network, and only after a grace period.  An auto-starting hostapd is not
+    cosmetic: it takes wlan0 into AP mode inside the boot, on the very interface
+    the frame uses to reach its network, and the hotspot is then visible to every
+    client near the frame.
+
+    It also reports the **unit preset declarations** for both units, because the
+    disable has to survive the first boot of an image with an empty machine-id:
+    systemd populates /etc from unit presets before it queues the boot transaction
+    (``Detected first boot`` → ``Populated /etc with preset unit settings``), these
+    units are named in no distro preset file, and systemd's default preset is
+    ``enabled``.  A rig run measured exactly that — an exported tree with both
+    units disabled booted with ``wlan0: AP-ENABLED``.
+    """
+    script = """\
+set +e
+PRESET=/etc/systemd/system-preset/99-metixel.preset
+for u in hostapd dnsmasq; do
+  echo "${u}_enabled=$(systemctl is-enabled "$u" 2>/dev/null || true)"
+  echo "${u}_active=$(systemctl is-active "$u" 2>/dev/null || true)"
+  if sudo -n grep -qx "disable ${u}.service" "$PRESET" 2>/dev/null; then
+    echo "preset_${u}=disable"
+  elif sudo -n grep -qx "enable ${u}.service" "$PRESET" 2>/dev/null; then
+    echo "preset_${u}=enable"
+  else
+    echo "preset_${u}=absent"
+  fi
+done
+echo "wlan0_type=$(iw dev wlan0 info 2>/dev/null | sed -n 's/^[[:space:]]*type //p')"
+echo "ap_events=$(sudo -n journalctl -b --no-pager 2>/dev/null | grep -c 'AP-ENABLED')"
+"""
+    result = pi.run(script, timeout=60)
+    state: dict[str, str] = {}
+    for line in result.out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            state[key.strip()] = value.strip()
+    return state
+
+
 def unit_journal_tail(pi: SshTarget, unit: str, *, lines: int = 20) -> str:
     """Recent journal lines for one unit; ``""`` when they cannot be read.
 

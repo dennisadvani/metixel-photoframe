@@ -21,6 +21,7 @@ from .rig import (
     PreparedImage,
     RigEnv,
     SshTarget,
+    ap_host_state,
     boot_new_tree,
     collect_findings,
     journal_gate_problems,
@@ -206,10 +207,11 @@ def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) ->
         declaration = state.get("preset_declaration", "unreadable")
         problems.append(
             "nginx.service carries no `disable` unit preset "
-            f"(/etc/systemd/system-preset/99-metixel.preset reads {declaration!r}): systemd populates /etc "
-            "from unit presets on the first boot of an image with an empty machine-id, nginx's preset is "
-            "its default `enabled`, and the sweep re-creates the wants symlink the install removed — so "
-            "this boot passing says nothing about the next fresh boot"
+            f"(/etc/systemd/system-preset/99-metixel.preset reads {declaration!r}): systemd "
+            "populates /etc from unit presets on the first boot of an image with an empty "
+            "machine-id, nginx's preset is its default `enabled`, and the sweep re-creates the "
+            "wants symlink the install removed — so this boot passing says nothing about the "
+            "next fresh boot"
         )
     if problems:
         message = (
@@ -225,6 +227,68 @@ def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) ->
         if trace:
             evidence = "\n".join(f"  {line}" for line in trace.splitlines())
             message += f"\n\nhow nginx.service came to be enabled on this tree:\n{evidence}"
+        pytest.fail(message)
+
+
+def test_ships_no_autostart_access_point(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """hostapd/dnsmasq must not auto-start — and the preset must say why not.
+
+    ``reconcile.sh`` §6 unmasks and disables both units because the backend's
+    ``NetworkMonitor`` starts them itself: only when the frame has lost its network,
+    and only after a grace period.  An auto-starting hostapd is not cosmetic.  The
+    frame joins the user's network on wlan0, and hostapd takes that same interface
+    into AP mode inside the boot — a hotspot nobody asked for, up before the backend
+    has evaluated anything.
+
+    The Dec-2026 rig run caught the durable version of this on an image whose
+    exported tree had both units correctly disabled: systemd's first-boot preset
+    population re-armed them in the same batch that re-armed nginx, and the journal
+    logged ``wlan0: AP-ENABLED``.  The live state alone cannot prove the fix —
+    ``NetworkMonitor`` stops the AP later, so a frame can read clean and still boot
+    the next image into a hotspot — so this asserts the declarations too.
+    """
+    state = ap_host_state(pi)
+    assert state, "could not read the AP host state from the device at all"
+
+    problems: list[str] = []
+    for unit in ("hostapd", "dnsmasq"):
+        enabled = state.get(f"{unit}_enabled", "unknown")
+        if enabled in BOOT_ENABLED_STATES:
+            problems.append(
+                f"{unit} is {enabled!r} — it auto-starts at boot, which reconcile.sh §6 disables "
+                "because NetworkMonitor owns the AP fallback"
+            )
+        declaration = state.get(f"preset_{unit}", "unreadable")
+        if declaration != "disable":
+            problems.append(
+                f"{unit} carries no `disable` unit preset (reads {declaration!r}): the sweep "
+                "systemd runs on the first boot of a fresh image re-arms it, because its "
+                "preset is systemd's default `enabled`"
+            )
+    if state.get("hostapd_active") == "active":
+        problems.append(
+            "hostapd is running this boot.  The AP fallback cannot legitimately be up yet: "
+            "this frame net-booted (its network works) and the fallback waits a grace period "
+            "after a failure — so hostapd was started by the boot, not by the app"
+        )
+    if state.get("wlan0_type") == "AP":
+        problems.append(
+            "wlan0 is in AP mode: hostapd holds the interface the frame joins the user's network on"
+        )
+
+    if problems:
+        message = (
+            f"{scenario['prepared'].image.name} ships an auto-starting captive portal:\n  - "
+            + "\n  - ".join(problems)
+        )
+        journal = unit_journal_tail(pi, "hostapd", lines=12)
+        if journal:
+            message += "\n\nhostapd journal this boot (what put wlan0 in AP mode):\n"
+            message += "\n".join(f"  {line}" for line in journal.splitlines())
+        trace = unit_enable_trace(pi, "hostapd")
+        if trace:
+            message += "\n\nhow hostapd came to be enabled on this tree:\n"
+            message += "\n".join(f"  {line}" for line in trace.splitlines())
         pytest.fail(message)
 
 

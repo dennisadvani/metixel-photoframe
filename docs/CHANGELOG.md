@@ -127,14 +127,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   all, and it is not netboot-specific — every real frame runs this sweep on its very first boot, so
   the shipped plain-HTTP state was only ever correct until that boot. A reboot does not repeat it
   (machine-id is no longer empty), which is what made the state look unexplainable.
-  `scripts/nginx_apply.sh` now declares the intent where the sweep reads it:
-  `/etc/systemd/system-preset/99-metixel.preset`, `disable nginx.service` with HTTPS off and `enable
-  nginx.service` with HTTPS on, rewritten rather than appended when the setting flips, and written in
-  offline mode too because the sweep runs on the device *after* the image is built. Verified on the
-  frame with the file present: `systemctl preset nginx` removes the wants symlink and leaves the unit
-  disabled. The cert-missing degraded path declares `disable`, because that is the state it converges.
-  `unit_enable_trace()` is what named the actor: symlink timestamps (one shared timestamp means one
-  batch), the `comm=` audit field (systemd's own transaction, not a request), and the dpkg stamps.
+  `scripts/systemd_preset.sh` now writes the declaration where the sweep reads it,
+  `/etc/systemd/system-preset/99-metixel.preset`, updated **per unit** because the units have
+  different owners: `nginx_apply.sh` declares `disable nginx.service` with HTTPS off and
+  `enable nginx.service` with HTTPS on (the cert-missing degraded path declares `disable`,
+  because that is the state it actually converges), and `reconcile.sh` §6 declares
+  `disable hostapd.service` + `disable dnsmasq.service`. Both write it under `--offline` too,
+  because the sweep runs on the device *after* the image is built. Verified on the frame: with
+  the file present, `systemctl preset nginx` **and** `systemctl preset-all` remove the wants
+  symlink and leave the unit disabled; without it both re-arm it.
+  `unit_enable_trace()` is what named the actor: symlink timestamps (one shared timestamp means
+  one batch), the `comm=` audit field (systemd's own transaction, not a request), and the dpkg
+  stamps.
+
+- **A fresh frame booted a hotspot nobody asked for.** The same sweep that re-armed nginx
+  re-armed the captive-portal units. `reconcile.sh` §6 unmasks and disables `hostapd` and
+  `dnsmasq` because the backend's `NetworkMonitor` raises the AP fallback itself — only after a
+  grace period, and only once the frame has failed to reach its network — yet the rig frame
+  booted with both `enabled` and the journal logging `Started hostapd.service` /
+  `wlan0: AP-ENABLED` 4 s into the boot. wlan0 is the interface the frame uses to join the
+  user's network, so this was visible from any room the frame sat in: an open hotspot, up
+  before the backend had evaluated anything. Same fix at the same owner (§6 now asks
+  `scripts/systemd_preset.sh` for both declarations), and `test_new_image` now asserts the
+  live state *and* the declarations: a later `NetworkMonitor` stop makes a tree that booted a
+  hotspot read clean, so only the declaration proves the next image.
 
 - **A built image shipped no package manifest.** `data/installed_packages.json` is written by
   `update.sh` step [8/8], but the image builder runs `scripts/ota_install.sh` directly and never

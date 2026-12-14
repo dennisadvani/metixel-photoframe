@@ -108,6 +108,7 @@ def _run_script(
     *,
     extra_args: list[str] | None = None,
     env_extra: dict[str, str] | None = None,
+    script: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["METIXEL_INSTALL_ROOT"] = str(install_root)
@@ -115,7 +116,7 @@ def _run_script(
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        ["bash", str(SCRIPT), *(extra_args or [])],
+        ["bash", str(script or SCRIPT), *(extra_args or [])],
         capture_output=True,
         text=True,
         env=env,
@@ -766,49 +767,14 @@ class TestForeignNginxTakeover:
 # ---------------------------------------------------------------------------
 
 
-#: The preset file the converger owns.  systemd reads presets from
-#: ``/etc/systemd/system-preset/`` when it populates /etc — on the first boot of
-#: an image with an empty machine-id (every freshly written Metixel image) and on
-#: any ``systemctl preset-all``.  nginx is in no distro preset file, so without
-#: this declaration its preset is systemd's default (``enabled``) and that sweep
-#: re-creates the wants symlink ``systemctl disable`` removed.
-PRESET_NAME = "99-metixel.preset"
-
-
-def _preset_helper_text(script_text: str) -> str:
-    """The ``_apply_preset`` function, extracted verbatim from the script.
-
-    The script refuses a real (non-dry-run) run unless it is root, so the file
-    mutations themselves are only assertable by running the helper in a tiny
-    harness with the report helpers it depends on.  That keeps the durable half
-    of the convergence — the part that survives a preset sweep — under test.
-    """
-    match = re.search(r"^_apply_preset\(\) \{.*?^\}", script_text, flags=re.MULTILINE | re.DOTALL)
-    assert match, "nginx_apply.sh must define _apply_preset()"
-    return match.group(0)
-
-
-def _run_preset_helper(tmp_path: Path, *verbs: str) -> tuple[str, Path]:
-    """Run the extracted helper against a temp preset dir; returns (output, file)."""
-    preset_dir = tmp_path / "system-preset"
-    preset_dir.mkdir()
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "set -uo pipefail\n"
-        "CHANGES=0\nFAILURES=0\nDRY_RUN=no\n"
-        "_same() { printf '  = %s\\n' \"$1\"; }\n"
-        "_plus() { printf '  + %s\\n' \"$1\"; CHANGES=$((CHANGES + 1)); }\n"
-        "_fail() { printf '  ! FAILED: %s\\n' \"$1\"; FAILURES=$((FAILURES + 1)); }\n"
-        f"{_preset_helper_text(SCRIPT.read_text(encoding='utf-8'))}\n"
-        f'PRESET_DIR="{preset_dir}"\n'
-        f'PRESET_FILE="{preset_dir}/{PRESET_NAME}"\n'
-        + "".join(f'_apply_preset "{verb}"\n' for verb in verbs)
-        + 'printf "changes=%s failures=%s\\n" "$CHANGES" "$FAILURES"\n',
-        encoding="utf-8",
-    )
-    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    return result.stdout, preset_dir / PRESET_NAME
+#: The durable half of the convergence: a ``disable`` only holds if systemd's preset
+#: application also says ``disable``.  nginx is in no distro preset file, so without a
+#: declaration its preset is systemd's default (``enabled``), and the first boot of an
+#: image with an empty machine-id re-creates the wants symlink ``systemctl disable``
+#: just removed.  The file itself is owned by scripts/systemd_preset.sh (shared with
+#: reconcile.sh §6, which declares hostapd/dnsmasq there); its content is pinned by
+#: ``test_systemd_preset.py``.  What these tests hold the converger to is asking for
+#: the directive its own branch actually converged to, through that single owner.
 
 
 class TestUnitPresetDeclaration:
@@ -873,31 +839,89 @@ class TestUnitPresetDeclaration:
         assert "disable nginx.service" in result.stdout
         assert "enable nginx.service" not in result.stdout
 
-    def test_declaration_file_and_directory(self, tmp_path: Path) -> None:
-        """Written where systemd reads presets, under the Metixel name."""
-        script = SCRIPT.read_text(encoding="utf-8")
-        assert 'PRESET_DIR="${METIXEL_SYSTEMD_PRESET_DIR:-/etc/systemd/system-preset}"' in script
-        assert f'PRESET_FILE="${{PRESET_DIR}}/{PRESET_NAME}"' in script
+    @staticmethod
+    def _release_with_fake_helper(
+        tmp_path: Path, *, reply: str = "changed 1", exit_code: int = 0
+    ) -> tuple[Path, Path]:
+        """A copy of nginx_apply.sh with a stand-in ``systemd_preset.sh`` beside it.
 
-    def test_writes_the_directive_and_is_idempotent(self, tmp_path: Path) -> None:
-        out, preset = _run_preset_helper(tmp_path, "disable", "disable")
-        assert preset.is_file()
-        text = preset.read_text(encoding="utf-8")
-        assert "disable nginx.service" in text
-        assert "enable nginx.service" not in text
-        # A GENERATED FILE marker, so a reader knows not to hand-edit it.
-        assert "GENERATED FILE" in text
-        assert "already declares" in out
-        assert "changes=1 failures=0" in out
+        The converger resolves the helper as ``${SCRIPT_DIR}/systemd_preset.sh``, so
+        running the copy picks up the stand-in, and the stand-in records exactly what
+        was asked — the delegation contract, checked as behaviour rather than as text.
+        """
+        work = tmp_path / "release"
+        work.mkdir()
+        script = work / "nginx_apply.sh"
+        script.write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        calls = work / "preset-calls.log"
+        helper = work / "systemd_preset.sh"
+        helper.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$*" >> "{calls}"\n'
+            f'echo "{reply}"\n'
+            f"exit {exit_code}\n",
+            encoding="utf-8",
+        )
+        helper.chmod(0o755)
+        return script, calls
 
-    def test_flipping_https_replaces_the_directive(self, tmp_path: Path) -> None:
-        """systemd honours the LAST match, so a stale opposite line is a defect."""
-        out, preset = _run_preset_helper(tmp_path, "enable", "disable")
-        text = preset.read_text(encoding="utf-8")
-        assert text.strip().splitlines()[-1] == "disable nginx.service"
-        assert "enable nginx.service" not in text
-        assert "changes=2 failures=0" in out
-        assert "already declares" not in out
+    def test_the_declaration_goes_through_the_single_owner(
+        self, tmp_path: Path, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        """The converger asks the shared owner for the directive it converged to."""
+        script, calls = self._release_with_fake_helper(tmp_path)
+        _write_config(install_root, {"https_enabled": False})
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+            script=script,
+        )
+        assert result.returncode == 0, result.stderr
+        assert calls.read_text(encoding="utf-8").strip() == "--dry-run disable nginx.service"
+        assert "declared 'disable nginx.service'" in result.stdout
+
+    def test_the_enabled_branch_asks_for_enable(
+        self, tmp_path: Path, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        script, calls = self._release_with_fake_helper(tmp_path)
+        _write_config(install_root, {"https_enabled": True})
+        _write_certs(install_root)
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+            script=script,
+        )
+        assert result.returncode == 0, result.stderr
+        assert calls.read_text(encoding="utf-8").strip() == "--dry-run enable nginx.service"
+
+    def test_a_failed_declaration_fails_the_convergence(
+        self, tmp_path: Path, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        """Without the declaration the disable does not survive the next first boot.
+
+        Silently continuing would converge the device for this boot only, and an OTA
+        that cannot write system state should abort before the symlink swap.
+        """
+        script, _calls = self._release_with_fake_helper(
+            tmp_path,
+            reply="ERROR: could not write /etc/systemd/system-preset/99-metixel.preset",
+            exit_code=1,
+        )
+        _write_config(install_root, {"https_enabled": False})
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+            script=script,
+        )
+        assert result.returncode == 1
+        assert "could not declare 'disable nginx.service'" in result.stderr
+        assert "failure" in result.stdout
 
     def test_both_branches_declare_it(self) -> None:
         """Neither branch may regress to `systemctl disable` alone."""
