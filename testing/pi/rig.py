@@ -1460,6 +1460,175 @@ def collect_findings(pi: SshTarget) -> list[str]:
     return findings
 
 
+def nginx_host_state(pi: SshTarget) -> dict[str, str]:
+    """The device's nginx host state exactly as the host has it on disk and in systemd.
+
+    Deliberately read-only and deliberately NOT the app's ``/api/ssl/status``:
+    that reports what the *config* asks for, while ``systemctl`` +
+    ``sites-enabled`` report what is actually running.  They diverge when nginx
+    is up without the Metixel site — which dpkg will not do to a *disabled*
+    unit (``deb-systemd-invoke`` refuses it), but an earlier HTTPS enable, a
+    manual ``systemctl start``, or a frame whose host state was never
+    re-converged all can — and whenever nginx's stock ``sites-enabled/default``
+    placeholder survives, since that block holds :80 as ``default_server`` and
+    shadows the dashboard proxy.
+
+    It also reports the **unit preset declaration** in
+    ``/etc/systemd/system-preset/99-metixel.preset``, because that is what makes
+    the disabled state durable: systemd populates /etc from presets on the first
+    boot of an image with an empty machine-id (``Detected first boot`` →
+    ``Populated /etc with preset unit settings``), and nginx's preset is its
+    default, ``enabled``.  Without the declaration, a frame that was installed
+    correctly re-arms nginx on its very first boot.
+    """
+    result = pi.run(
+        "\n".join(
+            [
+                'echo "active=$(systemctl is-active nginx 2>/dev/null || true)"',
+                'echo "enabled=$(systemctl is-enabled nginx 2>/dev/null || true)"',
+                "[ -e /etc/nginx/sites-enabled/default ] "
+                '&& echo "default_site=linked" || echo "default_site=absent"',
+                "[ -e /etc/nginx/sites-enabled/metixel ] "
+                '&& echo "metixel_site=linked" || echo "metixel_site=absent"',
+                "sudo -n iptables -t nat -C PREROUTING -p tcp --dport 80 "
+                "-j REDIRECT --to-port 8080 2>/dev/null "
+                '&& echo "redirect=present" || echo "redirect=absent"',
+                "PRESET=/etc/systemd/system-preset/99-metixel.preset",
+                'if sudo -n grep -qx "disable nginx.service" "$PRESET" 2>/dev/null; then',
+                '  echo "preset_declaration=disable"',
+                'elif sudo -n grep -qx "enable nginx.service" "$PRESET" 2>/dev/null; then',
+                '  echo "preset_declaration=enable"',
+                "else",
+                '  echo "preset_declaration=absent"',
+                "fi",
+            ]
+        ),
+        timeout=60,
+    )
+    state: dict[str, str] = {}
+    for line in result.out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and value.strip():
+            state[key.strip()] = value.strip()
+    return state
+
+
+def ap_host_state(pi: SshTarget) -> dict[str, str]:
+    """Live host state of the captive-portal units: hostapd, dnsmasq, and wlan0.
+
+    ``reconcile.sh`` §6 unmasks and disables both because the backend's
+    ``NetworkMonitor`` starts them itself — only when the frame has lost its
+    network, and only after a grace period.  An auto-starting hostapd is not
+    cosmetic: it takes wlan0 into AP mode inside the boot, on the very interface
+    the frame uses to reach its network, and the hotspot is then visible to every
+    client near the frame.
+
+    It also reports the **unit preset declarations** for both units, because the
+    disable has to survive the first boot of an image with an empty machine-id:
+    systemd populates /etc from unit presets before it queues the boot transaction
+    (``Detected first boot`` → ``Populated /etc with preset unit settings``), these
+    units are named in no distro preset file, and systemd's default preset is
+    ``enabled``.  A rig run measured exactly that — an exported tree with both
+    units disabled booted with ``wlan0: AP-ENABLED``.
+    """
+    script = """\
+set +e
+PRESET=/etc/systemd/system-preset/99-metixel.preset
+for u in hostapd dnsmasq; do
+  echo "${u}_enabled=$(systemctl is-enabled "$u" 2>/dev/null || true)"
+  echo "${u}_active=$(systemctl is-active "$u" 2>/dev/null || true)"
+  if sudo -n grep -qx "disable ${u}.service" "$PRESET" 2>/dev/null; then
+    echo "preset_${u}=disable"
+  elif sudo -n grep -qx "enable ${u}.service" "$PRESET" 2>/dev/null; then
+    echo "preset_${u}=enable"
+  else
+    echo "preset_${u}=absent"
+  fi
+done
+echo "hostapd_processes=$(pgrep -xc hostapd 2>/dev/null || echo 0)"
+APLOG=$(sudo -n journalctl -b --no-pager 2>/dev/null | grep -c 'wlan0: AP-ENABLED')
+echo "ap_enabled_events=$APLOG"
+"""
+    result = pi.run(script, timeout=60)
+    state: dict[str, str] = {}
+    for line in result.out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            state[key.strip()] = value.strip()
+    return state
+
+
+def unit_journal_tail(pi: SshTarget, unit: str, *, lines: int = 20) -> str:
+    """Recent journal lines for one unit; ``""`` when they cannot be read.
+
+    Evidence helper for host-state failures.  ``data/logs/*.log`` is empty by
+    default (``system.log_level`` ships as ``NONE``), so the journal is the only
+    record of what started, stopped, or converged a service — which is exactly
+    what a host-state assertion needs to explain itself.
+    """
+    result = pi.run(
+        f"sudo -n journalctl -u {unit} -b --no-pager -o short-iso 2>/dev/null "
+        f"| tail -n {lines} || true",
+        timeout=30,
+    )
+    return result.out.strip()
+
+
+#: Unit-file states that mean "systemd will start this unit at boot".
+BOOT_ENABLED_STATES = frozenset({"enabled", "enabled-runtime", "static", "indirect", "linked"})
+
+
+def unit_enable_trace(pi: SshTarget, unit: str, *, newest: int = 12) -> str:
+    """Evidence for HOW *unit* ended up enabled on a freshly booted tree.
+
+    "nginx is enabled" on its own is not actionable, because enablement can land
+    in three different places, and each one has a different owner:
+
+    * the **image build** shipped the wants symlink (the shipped tree is wrong);
+    * an **install/update** enabled it (``reconcile.sh`` / ``nginx_apply.sh``);
+    * a **burst during boot** enabled a batch of units (whatever wrote the links
+      lives outside the release — the netboot kit, an apt transaction's postinst,
+      or a first-boot helper).
+
+    The probes separate them: symlink timestamps say *when* enablement landed and
+    whether neighbours share the same second (a shared timestamp = one actor
+    enabling a batch); the ``unit=<name> comm=`` audit lines say *who* queued the
+    start job (``comm="systemd"`` means the unit was already wanted when systemd
+    built the boot transaction, ``comm="systemctl"`` means somebody asked for it
+    explicitly); dpkg stamps distinguish ``deb-systemd-helper`` (dpkg-driven)
+    from a plain symlink write; and the apt timers' last-trigger time shows
+    whether a first-boot ``apt-daily`` run — the classic way a package re-arms a
+    service the release had disabled — fired on that boot.
+
+    Every probe is best-effort; returns ``""`` when nothing could be read.
+    """
+    script = f"""\
+set +e
+U="{unit}"
+echo "unit-file-state: $(systemctl is-enabled "$U" 2>/dev/null)"
+echo "preset: $(systemctl show "$U" -p UnitFilePreset --value 2>/dev/null)"
+W=/etc/systemd/system/multi-user.target.wants/$U.service
+D=/var/lib/systemd/deb-systemd-helper-enabled
+echo "wants-link: $(stat -c %y "$W" 2>/dev/null || echo absent)"
+echo "dpkg-stamp: $(stat -c %y "$D/$U.service" 2>/dev/null || echo absent)"
+echo "dpkg-also: $(stat -c %y "$D/$U.service.dsh-also" 2>/dev/null || echo absent)"
+echo "dpkg-log-lines: $(sudo -n wc -l < /var/log/dpkg.log 2>/dev/null || echo unreadable)"
+echo "newest-wants-links:"
+sudo -n stat -c '  %y  %n' /etc/systemd/system/*.wants/*.service 2>/dev/null \\
+  | sort | tail -n {newest}
+echo "start-job-author(this boot):"
+sudo -n journalctl -b --no-pager -o short-iso 2>/dev/null \\
+  | grep -oE "unit=$U comm=.[a-z-]+." | sort -u
+echo "enablement-activity(this boot):"
+sudo -n journalctl -b --no-pager -o short-iso 2>/dev/null \\
+  | grep -iE 'Created symlink|preset|deb-systemd' | head -n 8
+echo "apt-timers:"
+systemctl show apt-daily.timer apt-daily-upgrade.timer \\
+  -p LastTriggerUSec -p Persistent --value 2>/dev/null | paste -sd' '"""
+    result = pi.run(script, timeout=90)
+    return result.out.strip()
+
+
 # ---------------------------------------------------------------------------
 # Journal error gate
 # ---------------------------------------------------------------------------

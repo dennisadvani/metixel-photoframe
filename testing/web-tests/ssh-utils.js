@@ -159,17 +159,31 @@ function getFrameSslStatus() {
     return JSON.parse(out);
 }
 
-// Leave the frame serving plain HTTP: if HTTPS is enabled — left over from an
-// interrupted run or manual testing — disable it through the backend's own
-// API (on the direct :8080 origin) and wait until nginx has stopped.  Every
-// page in the suite navigates over plain http://BASE, so an enabled HTTPS
-// makes port 80 308-redirect to a self-signed cert and fails the whole run
-// with ERR_CERT_AUTHORITY_INVALID.  Returns the final status object; the
-// caller decides whether it is clean enough.
+// Leave the frame serving plain HTTP.  Plain HTTP means BOTH halves: the config
+// says https_enabled=false AND nginx is not running.  Checking only the first
+// half is how a Dec-2026 rig run aborted its whole suite on a fresh image: nginx
+// had been started underneath the app (Debian's nginx.postinst starts the
+// service whenever nothing listens on :80), so the frame served nginx's stock
+// placeholder on port 80 while its config still said plain HTTP.
+//
+// POST /api/ssl/disable is used for both halves — it is not merely a config
+// write, it schedules the same host-state convergence scripts/reconcile.sh runs
+// (stop + disable nginx, drop the stock default site, restore the 80→8080
+// redirect), so re-sending it with HTTPS already off is the supported way to
+// re-converge a host state that drifted.  Every page in the suite navigates over
+// plain http://BASE, so an enabled HTTPS makes port 80 308-redirect to a
+// self-signed cert and fails the whole run with ERR_CERT_AUTHORITY_INVALID.
+// Returns the final status object; the caller decides whether it is clean enough.
 async function ensureHttpsDisabled(waitMs = 90000) {
     let status = getFrameSslStatus();
-    if (!status.https_enabled) return status;
-    console.log("[ssh-utils] HTTPS is enabled on the frame — disabling to restore plain HTTP…");
+    if (!status.https_enabled && !(status.nginx && status.nginx.active)) return status;
+    if (status.https_enabled) {
+        console.log("[ssh-utils] HTTPS is enabled on the frame — disabling to restore plain HTTP…");
+    } else {
+        console.log(
+            "[ssh-utils] HTTPS is off but nginx is active — re-applying the frame's host state…"
+        );
+    }
     ssh(
         "curl -fsS --max-time 60 -X POST -H 'Content-Type: application/json' " +
             "-d '{}' http://127.0.0.1:8080/api/ssl/disable"

@@ -16,7 +16,11 @@ HTTPS off.
 
 Verification deliberately uses the real host state — iptables via
 ``sudo -n``, nginx via systemd, the certificate via an actual TLS handshake
-(``ssl`` + ``curl -k``) — not just the API's own reports.
+(``ssl`` + ``curl -k``), and the unit preset declaration in
+``/etc/systemd/system-preset/99-metixel.preset`` — not just the API's own
+reports.  The preset is re-applied during the suite (what a fresh image's first
+boot does) to prove the declaration, not just ``systemctl disable``, is what
+keeps a plain-HTTP frame off port 80.
 """
 
 from __future__ import annotations
@@ -112,6 +116,23 @@ def _redirect_present() -> bool:
 def _nginx_active() -> bool:
     result = _run(["systemctl", "is-active", "nginx"])
     return result.stdout.strip() == "active"
+
+
+#: The unit preset ``scripts/nginx_apply.sh`` owns.  systemd applies presets when
+#: it populates /etc — on the first boot of an image with an empty machine-id, and
+#: on any ``systemctl preset-all`` — and nginx's preset would otherwise be
+#: systemd's default (``enabled``), which re-arms a service the install disabled.
+PRESET_FILE = Path("/etc/systemd/system-preset/99-metixel.preset")
+
+
+def _preset_declaration() -> str | None:
+    """The ``enable``/``disable`` directive the host declares for nginx.service."""
+    if not PRESET_FILE.is_file():
+        return None
+    for line in PRESET_FILE.read_text(encoding="utf-8").splitlines():
+        if line in ("enable nginx.service", "disable nginx.service"):
+            return line
+    return None
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -396,12 +417,34 @@ def test_https_enable_cycle(pre_state: dict) -> None:
     assert status == 200, payload
     assert payload.get("status") == "ok", payload.get("message")
 
-    assert _wait_for(_nginx_active, timeout=20), "nginx did not become active after enable"
+    # The host-state apply is deliberately deferred (the route answers before
+    # /etc and netfilter move — see ``SSLManager._APPLY_START_DELAY_S``), so the
+    # gate has to be the CONVERGED state, not one half of it.  Waiting for
+    # "nginx active" alone is satisfied instantly by a nginx that was already
+    # running when the test started, and the status read that follows then sees
+    # the pre-apply filesystem: `active=true, site_enabled=false` — the false
+    # failure a Dec-2026 rig run spent two suites on.
+    def _https_host_converged() -> bool:
+        return _nginx_active() and Path("/etc/nginx/sites-enabled/metixel").is_symlink()
+
+    assert _wait_for(_https_host_converged, timeout=25), (
+        "nginx did not come up serving the Metixel site after enable"
+    )
     _, status_payload = _api("GET", "/api/ssl/status")
     assert status_payload["https_enabled"] is True
     assert status_payload["nginx"]["active"] is True
     assert status_payload["nginx"]["site_enabled"] is True
     assert Path("/etc/nginx/sites-enabled/metixel").is_symlink()
+    assert not Path("/etc/nginx/sites-enabled/default").exists(), (
+        "nginx's stock default site survived the enable — its default_server block shadows "
+        "the Metixel proxy on :80"
+    )
+    assert _preset_declaration() == "enable nginx.service", (
+        "the enable did not declare its intent in the unit preset: systemd applies presets when it "
+        "populates /etc (first boot of a fresh image, any `preset-all`), and without this line "
+        "nginx's preset is systemd's default `enabled` — which is what re-armed a disabled nginx "
+        "on a Dec-2026 rig run"
+    )
 
     # -- Port 80: nginx proxies to Flask (redirect rule must be GONE) --------
     assert not _redirect_present(), "80→8080 redirect still present while nginx owns :80"
@@ -466,6 +509,37 @@ def test_https_enable_cycle(pre_state: dict) -> None:
     _, status_payload = _api("GET", "/api/ssl/status")
     assert status_payload["https_enabled"] is False
     assert status_payload["nginx"]["active"] is False
+    assert _preset_declaration() == "disable nginx.service", (
+        "the disable left the host declaring `enable` (or nothing): the next preset application "
+        "would start nginx on a frame configured for plain HTTP"
+    )
+
+
+def test_nginx_survives_a_preset_application(pre_state: dict) -> None:
+    """What the first boot of a fresh image does must not re-arm nginx.
+
+    systemd detects an empty ``/etc/machine-id`` (``Detected first boot``) and, before it queues the
+    boot transaction, populates /etc from unit presets — the same per-unit operation as
+    ``systemctl preset nginx``.  A Dec-2026 rig run caught the consequence: an image whose tree
+    shipped nginx correctly disabled booted with it ``enabled`` + ``active``, holding port 80 with
+    nginx's placeholder, because nginx is named in no distro preset file and so takes systemd's
+    default preset (``enabled``).  Re-running the sweep here proves the declaration the converger
+    writes is what the sweep reads.
+    """
+    if pre_state["https_enabled"]:
+        pytest.skip("device has HTTPS enabled — re-arming nginx would be correct for this frame")
+
+    assert _preset_declaration() == "disable nginx.service", (
+        "no preset declaration to apply — the sweep would fall back to systemd's default"
+    )
+    result = _sudo(["systemctl", "preset", "nginx"])
+    assert result.returncode == 0, result.stderr
+    assert _run(["systemctl", "is-enabled", "nginx"]).stdout.strip() == "disabled", (
+        "the preset application enabled nginx.service on a frame configured for plain HTTP"
+    )
+    assert _run(["systemctl", "is-active", "nginx"]).stdout.strip() != "active", (
+        "nginx answered on :80 after a preset application"
+    )
 
 
 def test_source_ca_selection_roundtrip(pre_state: dict) -> None:

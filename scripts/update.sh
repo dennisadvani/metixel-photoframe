@@ -25,7 +25,9 @@
 #   7. Restart + health-check: restart services, poll the health endpoint.
 #                 On failure, flip live back to the previous release, restore
 #                 the config AND the unit files, and restart.
-#   8. Record:    update installed_packages.json to the new manifest set.
+#   8. Record:    update installed_packages.json to the new manifest set
+#                 (via scripts/record_packages.sh — the same script the image
+#                 builder runs, so the two install paths cannot drift).
 #
 # Rollback (crucial): if any step before the symlink swap fails, the staging
 # folder is deleted and the live system remains on the OLD (working) release.
@@ -620,32 +622,11 @@ fi
 
 # ── 8) RECORD installed packages for future removal ─────────────────────────
 echo "[8/8] Recording installed package manifest…"
-python3 - "${PACKAGE_STATE}" "${APPS_SYS}" "${APPS_PIP}" <<'PYEOF'
-import json, os, sys
-
-state_path, req_sys, req_pip = sys.argv[1], sys.argv[2], sys.argv[3]
-
-def names(path):
-    out = []
-    if not path or not os.path.isfile(path):
-        return out
-    for ln in open(path):
-        ln = ln.strip()
-        if not ln or ln.startswith("#"):
-            continue
-        nm = ln.split(";", 1)[0].strip().split("[", 1)[0].strip()
-        for ch in "=<>~! \t":
-            nm = nm.split(ch, 1)[0].strip()
-        if nm:
-            out.append(nm)
-    return out
-
-data = {"apt": names(req_sys), "pip": names(req_pip)}
-os.makedirs(os.path.dirname(state_path), exist_ok=True)
-with open(state_path, "w") as f:
-    json.dump(data, f, indent=2)
-print("  recorded", len(data["apt"]), "apt and", len(data["pip"]), "pip packages")
-PYEOF
+# The recorder lives in its own script so the image builder (which runs
+# ota_install.sh but never update.sh) records the identical manifest and a
+# freshly imaged frame is not blind on its first OTA.  Deliberately AFTER the
+# removal step [3/8], which reads the PREVIOUS manifest.
+bash "${RELEASE_DIR}/scripts/record_packages.sh" "${RELEASE_DIR}"
 
 echo ""
 echo "=== Update complete: ${VERSION} is now live. ==="

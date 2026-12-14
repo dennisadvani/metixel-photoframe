@@ -16,6 +16,12 @@
 #                         happens on an incomplete install.
 #
 # Must be idempotent — it runs on every upgrade.
+#
+# This script installs; it does NOT record what it installed.  The manifest
+# (data/installed_packages.json) is written afterwards by the caller, through
+# scripts/record_packages.sh — step [8/8] of update.sh, and stage 01 of the
+# image builder.  The order matters: update.sh reads the PREVIOUS manifest first
+# to work out which Metixel-managed packages this release no longer needs.
 set -uo pipefail
 
 REPO="${1:-/opt/metixel/live}"

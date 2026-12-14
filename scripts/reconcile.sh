@@ -862,6 +862,17 @@ fi
 #
 # `systemctl unmask`/`disable` are symlink operations and work offline.  The
 # state is persistent, so the target boots with them disabled either way.
+#
+# The symlink alone is NOT enough on a fresh image's FIRST boot.  systemd detects
+# the empty /etc/machine-id every pi-gen image ships ("Detected first boot") and
+# populates /etc from unit presets before it queues the boot transaction; hostapd
+# and dnsmasq are named in no preset file, so systemd's default preset (`enable`)
+# re-creates both wants links in that same boot.  Measured on a rig frame from an
+# image that had passed verify-image.sh: the tree shipped them disabled, and the
+# frame booted with `wlan0: AP-ENABLED` — a hotspot on a frame nobody asked for.
+# The disable is therefore declared through scripts/systemd_preset.sh, the single
+# owner of /etc/systemd/system-preset/99-metixel.preset (nginx.service is the
+# other unit declared there, by scripts/nginx_apply.sh in §11).
 if [ "${DRY_RUN}" = "no" ]; then
     systemctl unmask hostapd dnsmasq >/dev/null 2>&1 || true
     if systemctl is-enabled hostapd >/dev/null 2>&1; then
@@ -873,6 +884,21 @@ if [ "${DRY_RUN}" = "no" ]; then
         systemctl disable dnsmasq >/dev/null 2>&1 && _plus "disabled dnsmasq auto-start"
     else
         _same "dnsmasq auto-start disabled"
+    fi
+fi
+
+if [ ! -f "${REPO}/scripts/systemd_preset.sh" ]; then
+    _warn "scripts/systemd_preset.sh not shipped by this release — cannot declare the AP unit preset"
+else
+    _preset_args=()
+    [ "${DRY_RUN}" = "yes" ] && _preset_args+=("--dry-run")
+    if ! _preset_out="$(bash "${REPO}/scripts/systemd_preset.sh" ${_preset_args[@]+"${_preset_args[@]}"} disable hostapd dnsmasq 2>&1)"; then
+        _fail "could not declare the AP unit preset: ${_preset_out}"
+    else
+        case "${_preset_out}" in
+            changed*) _plus "declared hostapd/dnsmasq auto-start disabled in the systemd unit preset" ;;
+            *) _same "unit preset already declares hostapd/dnsmasq disabled" ;;
+        esac
     fi
 fi
 
