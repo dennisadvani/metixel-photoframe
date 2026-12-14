@@ -1460,6 +1460,59 @@ def collect_findings(pi: SshTarget) -> list[str]:
     return findings
 
 
+def nginx_host_state(pi: SshTarget) -> dict[str, str]:
+    """The device's nginx host state exactly as the host has it on disk and in systemd.
+
+    Deliberately read-only and deliberately NOT the app's ``/api/ssl/status``:
+    that reports what the *config* asks for, while ``systemctl`` +
+    ``sites-enabled`` report what is actually running.  They diverge when nginx
+    is up without the Metixel site — which dpkg will not do to a *disabled*
+    unit (``deb-systemd-invoke`` refuses it), but an earlier HTTPS enable, a
+    manual ``systemctl start``, or a frame whose host state was never
+    re-converged all can — and whenever nginx's stock ``sites-enabled/default``
+    placeholder survives, since that block holds :80 as ``default_server`` and
+    shadows the dashboard proxy.
+    """
+    result = pi.run(
+        "\n".join(
+            [
+                'echo "active=$(systemctl is-active nginx 2>/dev/null || true)"',
+                'echo "enabled=$(systemctl is-enabled nginx 2>/dev/null || true)"',
+                "[ -e /etc/nginx/sites-enabled/default ] "
+                '&& echo "default_site=linked" || echo "default_site=absent"',
+                "[ -e /etc/nginx/sites-enabled/metixel ] "
+                '&& echo "metixel_site=linked" || echo "metixel_site=absent"',
+                "sudo -n iptables -t nat -C PREROUTING -p tcp --dport 80 "
+                "-j REDIRECT --to-port 8080 2>/dev/null "
+                '&& echo "redirect=present" || echo "redirect=absent"',
+            ]
+        ),
+        timeout=60,
+    )
+    state: dict[str, str] = {}
+    for line in result.out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and value.strip():
+            state[key.strip()] = value.strip()
+    return state
+
+
+def unit_journal_tail(pi: SshTarget, unit: str, *, lines: int = 20) -> str:
+    """Recent journal lines for one unit; ``""`` when they cannot be read.
+
+    Evidence helper for host-state failures.  ``data/logs/*.log`` is empty by
+    default (``system.log_level`` ships as ``NONE``), so the journal is the only
+    record of what started, stopped, or converged a service — which is exactly
+    what a host-state assertion needs to explain itself.
+    """
+    result = pi.run(
+        f"sudo -n journalctl -u {unit} -b --no-pager -o short-iso 2>/dev/null "
+        f"| tail -n {lines} || true",
+        timeout=30,
+    )
+    return result.out.strip()
+
+
 # ---------------------------------------------------------------------------
 # Journal error gate
 # ---------------------------------------------------------------------------

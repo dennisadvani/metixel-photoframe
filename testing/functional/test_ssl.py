@@ -396,12 +396,28 @@ def test_https_enable_cycle(pre_state: dict) -> None:
     assert status == 200, payload
     assert payload.get("status") == "ok", payload.get("message")
 
-    assert _wait_for(_nginx_active, timeout=20), "nginx did not become active after enable"
+    # The host-state apply is deliberately deferred (the route answers before
+    # /etc and netfilter move — see ``SSLManager._APPLY_START_DELAY_S``), so the
+    # gate has to be the CONVERGED state, not one half of it.  Waiting for
+    # "nginx active" alone is satisfied instantly by a nginx that was already
+    # running when the test started, and the status read that follows then sees
+    # the pre-apply filesystem: `active=true, site_enabled=false` — the false
+    # failure a Dec-2026 rig run spent two suites on.
+    def _https_host_converged() -> bool:
+        return _nginx_active() and Path("/etc/nginx/sites-enabled/metixel").is_symlink()
+
+    assert _wait_for(_https_host_converged, timeout=25), (
+        "nginx did not come up serving the Metixel site after enable"
+    )
     _, status_payload = _api("GET", "/api/ssl/status")
     assert status_payload["https_enabled"] is True
     assert status_payload["nginx"]["active"] is True
     assert status_payload["nginx"]["site_enabled"] is True
     assert Path("/etc/nginx/sites-enabled/metixel").is_symlink()
+    assert not Path("/etc/nginx/sites-enabled/default").exists(), (
+        "nginx's stock default site survived the enable — its default_server block shadows "
+        "the Metixel proxy on :80"
+    )
 
     # -- Port 80: nginx proxies to Flask (redirect rule must be GONE) --------
     assert not _redirect_present(), "80→8080 redirect still present while nginx owns :80"

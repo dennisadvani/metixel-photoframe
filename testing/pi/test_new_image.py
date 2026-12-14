@@ -23,9 +23,11 @@ from .rig import (
     boot_new_tree,
     collect_findings,
     journal_gate_problems,
+    nginx_host_state,
     prepare_image,
     run_functional_tests,
     run_web_tests,
+    unit_journal_tail,
     verify_stack,
     wait_for_processing_complete,
     wait_for_slideshow_evidence,
@@ -123,6 +125,78 @@ def test_image_health_findings(scenario: dict[str, Any], pi: SshTarget) -> None:
     findings = collect_findings(pi)
     if findings:
         warnings.warn("image health findings:\n  - " + "\n  - ".join(findings), stacklevel=1)
+
+
+def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) -> None:
+    """A fresh image must SHIP plain-HTTP host state, not merely configure it.
+
+    Every web-UI test navigates ``http://<frame>/`` (port 80).  That works only
+    while nginx is off and the 80→8080 redirect is in place — the state a fresh
+    ``config.json`` asks for.  Asking is not the same as having: a fresh install
+    of nginx-common links the package's own ``sites-enabled/default`` placeholder
+    (its postinst does that under ``[ -z $2 ]``), and that block holds :80 as
+    ``default_server``, so whichever nginx is up serves nginx's placeholder
+    instead of the dashboard.  A Dec-2026 rig run shipped an image with nginx
+    disabled but the stock site live; while nginx held the port the web suite
+    aborted in global setup (HTTPS could not be "disabled" — the helper returned
+    early on ``https_enabled=false`` and never re-applied host state) and the
+    HTTPS enable cycle failed its ``site_enabled`` assertion, because it waited
+    for *nginx to be active* — already true of that leftover process — and read
+    the status before the deferred host-state apply had run.  Both cost a full
+    suite each.
+
+    This is the cheap check that catches it in seconds, against the image's own
+    state, before either suite runs.  When it trips, the failing message carries
+    the nginx unit's journal: the file logs are empty by default, so the journal
+    is the only evidence of what put nginx on the port.
+    """
+    state = nginx_host_state(pi)
+    assert state, "could not read the nginx host state from the device at all"
+
+    problems: list[str] = []
+    active = state.get("active", "unknown")
+    if active != "inactive":
+        hint = (
+            " ('unknown'/'not-found' means nginx-light is not installed, which "
+            "requirements-system.txt says it must be)"
+            if active in ("unknown", "not-found")
+            else ""
+        )
+        problems.append(
+            f"nginx.service is {active!r}{hint} while the shipped config asks for plain HTTP — "
+            "port 80 is nginx's, not the dashboard's"
+        )
+    if state.get("enabled") not in ("disabled", "not-found"):
+        problems.append(
+            f"nginx.service is {state.get('enabled', 'unknown')!r} — it will come back at boot"
+        )
+    if state.get("default_site") != "absent":
+        problems.append(
+            "nginx's stock /etc/nginx/sites-enabled/default is still enabled: whichever nginx is "
+            "up serves nginx's placeholder page on :80, and with HTTPS enabled its default_server "
+            "block shadows the Metixel proxy block (nginx accepts that config and only warns "
+            "'conflicting server name')"
+        )
+    if state.get("metixel_site") != "absent":
+        problems.append(
+            "the Metixel nginx site is enabled on a frame whose shipped config has HTTPS off"
+        )
+    if state.get("redirect") != "present":
+        problems.append(
+            "the 80→8080 redirect is not in the live netfilter — port 80 answers nothing, so the "
+            "web-UI suite would time out instead of reporting a host-state defect"
+        )
+    if problems:
+        message = (
+            f"{scenario['prepared'].image.name} ships host state that is not plain HTTP:\n  - "
+            + "\n  - ".join(problems)
+        )
+        if active != "inactive":
+            journal = unit_journal_tail(pi, "nginx")
+            if journal:
+                evidence = "\n".join(f"  {line}" for line in journal.splitlines())
+                message += f"\n\nnginx.service journal this boot (what put it on :80):\n{evidence}"
+        pytest.fail(message)
 
 
 # The two external suites run LAST in every scenario module (definition order
