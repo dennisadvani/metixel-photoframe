@@ -31,11 +31,57 @@
 #   web.port                   — Flask backend port the proxy targets (8080)
 #
 #   Enabled:   render /etc/nginx/sites-available/metixel, enable the site,
-#              remove the stock `default` site (it would otherwise intercept
-#              :80 as default_server), enable + start/reload nginx, and
-#              REMOVE the iptables 80→8080 redirect.
-#   Disabled:  remove the site symlink, disable + stop nginx, and ENSURE the
-#              iptables 80→8080 redirect (the pre-HTTPS behaviour).
+#              remove the stock `default` site, stop any nginx that is running
+#              WITHOUT the Metixel site (so the site rendered here is the one
+#              that actually comes up), enable + start/reload nginx, and REMOVE
+#              the iptables 80→8080 redirect.
+#   Disabled:  remove the site symlink, remove the stock `default` site, stop +
+#              disable nginx, and ENSURE the iptables 80→8080 redirect (the
+#              pre-HTTPS behaviour).
+#
+# THE STOCK `default` SITE IS REMOVED ON EVERY RUN
+# ------------------------------------------------
+# nginx ships sites-enabled/default claiming :80 as default_server, and a FRESH
+# install of the package links it — nginx-common's postinst does that under
+# `[ -z $2 ]`, i.e. only when the package was not already installed (an image
+# build, or a device where the package was removed and later reinstalled).
+# A Metixel host therefore has two live failure modes if `default` survives:
+#
+#   1. nginx is running (HTTPS was enabled earlier, someone ran `systemctl
+#      start`) while web.https_enabled is false: nginx holds :80 and LAN
+#      clients get nginx's placeholder page instead of the dashboard.  Measured
+#      on a rig frame in exactly that state: `Server: nginx` on
+#      `http://<frame>/`, and the dashboard only came back after nginx was
+#      stopped and the stock site unlinked.
+#   2. HTTPS is enabled with `default` still linked: nginx ACCEPTS the config
+#      (it warns `conflicting server name "_" on 0.0.0.0:80, ignored`), the
+#      stock default_server block wins :80, and the Metixel proxy block is
+#      shadowed — port 80 serves nginx instead of the dashboard.
+#
+# Both are prevented the same way: this script unlinks `default` on every run,
+# enabled OR disabled.  The package's file in sites-available is left alone —
+# only its enablement is Metixel-owned state.
+#
+# WHY `systemctl disable` IS ENOUGH (do not "fix" the dpkg enable stamp)
+# ---------------------------------------------------------------------
+# Disabling leaves /var/lib/systemd/deb-systemd-helper-enabled/ stamps behind,
+# which looks like leftovers.  It is not a bug, and the behaviour was measured
+# on-device rather than inferred:
+#   * `deb-systemd-helper enable` (the call that would re-create the wants
+#     symlink) only runs when `was-enabled` is true, and `was_enabled` returns
+#     false as soon as any link recorded in the unit's `.dsh-also` state file is
+#     missing — `systemctl disable` removes exactly that link, so a later
+#     configure takes the `update-state` path instead.
+#   * `deb-systemd-invoke start|restart` and `invoke-rc.d` refuse a disabled
+#     unit: "nginx.service is a disabled or a static unit not running, not
+#     starting it."  Two `apt-get install --reinstall nginx[-common]` runs left
+#     the unit disabled, inactive, and did NOT re-link `default`.
+# Deleting the stamps is what would let a future transaction re-apply the distro
+# preset (`preset: enabled`) and re-arm the service at boot.
+# What disable does NOT cover is a nginx that is ALREADY running — that is why
+# the convergence here always ends with nginx stopped AND the stock site
+# unlinked, and why the enabled path takes over a running foreign nginx instead
+# of reloading over it.
 #
 # OFFLINE MODE (--offline)
 # ------------------------
@@ -69,7 +115,7 @@ for arg in "$@"; do
         --dry-run) DRY_RUN="yes" ;;
         --offline) OFFLINE="yes" ;;
         -h|--help)
-            sed -n '2,58p' "$0"
+            sed -n '2,/^# Exit codes:/p' "$0"
             exit 0
             ;;
         *)
@@ -195,15 +241,25 @@ CERT_PATH="${DATA_DIR}/${CERT_REL}"
 KEY_PATH="${DATA_DIR}/${KEY_REL}"
 
 # ── Paths ───────────────────────────────────────────────────────────────────
-NGINX_SITE_AVAIL="/etc/nginx/sites-available/metixel"
-NGINX_SITE_LINK="/etc/nginx/sites-enabled/metixel"
-NGINX_DEFAULT_LINK="/etc/nginx/sites-enabled/default"
+# Test seam (same idea as RULES_V4 below): the unit tests point the whole nginx
+# tree at a temp directory so the site/symlink mutations can be asserted without
+# root and without depending on whether the CI runner happens to ship /etc/nginx.
+# Production never sets it, and the default is the real path.
+NGINX_DIR="${METIXEL_NGINX_DIR:-/etc/nginx}"
+NGINX_SITE_AVAIL="${NGINX_DIR}/sites-available/metixel"
+NGINX_SITE_LINK="${NGINX_DIR}/sites-enabled/metixel"
+NGINX_DEFAULT_LINK="${NGINX_DIR}/sites-enabled/default"
 # Test seam: unit tests point this at a temp file so the offline rules.v4
 # branches can be exercised without root.  Production never sets it.
 RULES_V4="${METIXEL_RULES_V4:-/etc/iptables/rules.v4}"
 IPTABLES_RULE="-A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080"
 NGINX_BIN=""
-if [ -x /usr/sbin/nginx ]; then
+# Test seam: the unit tests point this at a fake `nginx` on a temp PATH so the
+# online nginx -t / start / reload branches are deterministic on machines that
+# happen to ship a real nginx.  Production never sets it.
+if [ -n "${METIXEL_NGINX_BIN:-}" ]; then
+    NGINX_BIN="${METIXEL_NGINX_BIN}"
+elif [ -x /usr/sbin/nginx ]; then
     # /usr/sbin is not on PATH under systemd (see reconcile.sh §6) — probe
     # the canonical location first, then PATH.
     NGINX_BIN="/usr/sbin/nginx"
@@ -287,6 +343,33 @@ _render_site() {
             "    }" \
             "}"
     } > "${out}"
+}
+
+# ── Site enablement helpers ─────────────────────────────────────────────────
+# Whether the Metixel site is currently enabled.  Checked BEFORE this run
+# touches anything, so "nginx is running but not serving us" is distinguishable
+# from "nginx is running our site".
+_site_link_present() {
+    [ -L "${NGINX_SITE_LINK}" ] || [ -e "${NGINX_SITE_LINK}" ]
+}
+
+# Unlink the package-shipped default site.  Runs on BOTH paths (see the header
+# note) and is idempotent: an already-unlinked site reports `=`, which is what
+# makes it safe to call from the offline image build and from every OTA alike.
+# The rollback never restores it: `default` is not part of the Metixel host model.
+_remove_default_site() {
+    if [ -L "${NGINX_DEFAULT_LINK}" ] || [ -e "${NGINX_DEFAULT_LINK}" ]; then
+        if [ "${DRY_RUN}" = "yes" ]; then
+            printf '      [dry-run] rm -f %s (stock default site)\n' "${NGINX_DEFAULT_LINK}"
+            CHANGES=$((CHANGES + 1))
+        elif rm -f "${NGINX_DEFAULT_LINK}"; then
+            _plus "removed stock ${NGINX_DEFAULT_LINK}"
+        else
+            _warn "could not remove ${NGINX_DEFAULT_LINK}"
+        fi
+    else
+        _same "stock default site already absent"
+    fi
 }
 
 # ── iptables: the 80→8080 redirect ──────────────────────────────────────────
@@ -491,7 +574,28 @@ if _is_true "${HTTPS_ENABLED}"; then
         exit 1
     fi
 
-    # 3. Render the site config; install only when it differs.
+    # 3. Adopt any nginx that is running WITHOUT the Metixel site.
+    #    The state is reachable without dpkg (which refuses to start a disabled
+    #    unit): an earlier HTTPS enable that left the service live, a manual
+    #    `systemctl start`, or a frame whose host state was never re-converged.
+    #    Reloading such a nginx keeps its foreign config live on :80; stopping
+    #    it first makes the site rendered below the one that actually comes up.
+    #    A Metixel nginx that already serves our site is reloaded instead
+    #    (step 6), so a settings change never drops in-flight requests.
+    _foreign_nginx="no"
+    if _online && ! _site_link_present && systemctl is-active --quiet nginx; then
+        _foreign_nginx="yes"
+        if [ "${DRY_RUN}" = "yes" ]; then
+            printf '      [dry-run] systemctl stop nginx (running without the Metixel site)\n'
+            CHANGES=$((CHANGES + 1))
+        elif systemctl stop nginx >/dev/null 2>&1; then
+            _plus "stopped nginx — it was running without the Metixel site"
+        else
+            _fail "could not stop the nginx that is running without the Metixel site"
+        fi
+    fi
+
+    # 4. Render the site config; install only when it differs.
     _tmp_site="$(mktemp)"
     _render_site "${_tmp_site}"
     if [ -f "${NGINX_SITE_AVAIL}" ] && cmp -s "${_tmp_site}" "${NGINX_SITE_AVAIL}"; then
@@ -501,7 +605,7 @@ if _is_true "${HTTPS_ENABLED}"; then
             printf '      [dry-run] write %s\n' "${NGINX_SITE_AVAIL}"
             CHANGES=$((CHANGES + 1))
         else
-            mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled 2>/dev/null || true
+            mkdir -p "${NGINX_DIR}/sites-available" "${NGINX_DIR}/sites-enabled" 2>/dev/null || true
             # Keep the previous version so a failed `nginx -t` can roll back.
             [ -f "${NGINX_SITE_AVAIL}" ] && cp -a "${NGINX_SITE_AVAIL}" "${NGINX_SITE_AVAIL}.prev"
             if install -m 0644 "${_tmp_site}" "${NGINX_SITE_AVAIL}.metixel-new" \
@@ -516,13 +620,11 @@ if _is_true "${HTTPS_ENABLED}"; then
     fi
     rm -f "${_tmp_site}"
 
-    # 4. Enable the site + retire the stock default site.  The default site
-    #    claims :80 as default_server; with it present it would intercept
-    #    unmatched Host headers and serve nginx's placeholder page instead
-    #    of the dashboard.  It is package-shipped, not user configuration.
+    # 5. Enable the Metixel site, then retire the stock default site (its
+    #    package-shipped block claims :80 as default_server, so it wins the port
+    #    and shadows the Metixel proxy block — see the header note).
     _link_created="no"
-    _default_removed="no"
-    if [ -L "${NGINX_SITE_LINK}" ] || [ -e "${NGINX_SITE_LINK}" ]; then
+    if _site_link_present; then
         _same "${NGINX_SITE_LINK} present"
     else
         if [ "${DRY_RUN}" = "yes" ]; then
@@ -537,26 +639,13 @@ if _is_true "${HTTPS_ENABLED}"; then
             fi
         fi
     fi
-    if [ -e "${NGINX_DEFAULT_LINK}" ] || [ -L "${NGINX_DEFAULT_LINK}" ]; then
-        if [ "${DRY_RUN}" = "yes" ]; then
-            printf '      [dry-run] rm -f %s (stock default site)\n' "${NGINX_DEFAULT_LINK}"
-            CHANGES=$((CHANGES + 1))
-        else
-            if rm -f "${NGINX_DEFAULT_LINK}"; then
-                _plus "removed stock ${NGINX_DEFAULT_LINK}"
-                _default_removed="yes"
-            else
-                _warn "could not remove ${NGINX_DEFAULT_LINK}"
-            fi
-        fi
-    else
-        _same "stock default site already absent"
-    fi
+    _remove_default_site
 
-    # 5. Validate + (re)start nginx.  Offline there is no running systemd:
+    # 6. Validate + (re)start nginx.  Offline there is no running systemd:
     #    `enable` (symlinks) is the persistent change, start happens at boot.
     #    _nginx_serving tracks whether nginx is actually listening after the
-    #    attempt — step 6 only removes the redirect when it is.
+    #    attempt — step 7 only removes the redirect when it is.  A nginx stopped
+    #    in step 3 is stopped here too, so this is the start path, not a reload.
     _nginx_serving="yes"
     if _online; then
         if [ "${DRY_RUN}" = "yes" ]; then
@@ -572,12 +661,13 @@ if _is_true "${HTTPS_ENABLED}"; then
             if [ -f "${NGINX_SITE_AVAIL}.prev" ]; then
                 mv -f "${NGINX_SITE_AVAIL}.prev" "${NGINX_SITE_AVAIL}"
             fi
-            # Step 4 retired the stock default site; put it back so a
-            # restarted nginx still has a valid :80 server block instead of
-            # coming up with no enabled site at all.
-            if [ "${_default_removed}" = "yes" ] \
-                && [ -f /etc/nginx/sites-available/default ]; then
-                ln -sfn ../sites-available/default "${NGINX_DEFAULT_LINK}"
+            # The stock default site is deliberately NOT restored here.  It is
+            # not part of the Metixel host model (see the header note), and
+            # putting it back is precisely how a rollback leaves a placeholder
+            # server living on :80.  If this run stopped a foreign nginx, the
+            # plain-HTTP path is guaranteed instead.
+            if [ "${_foreign_nginx}" = "yes" ] && _online; then
+                _iptables_ensure online
             fi
             exit 1
         else
@@ -611,7 +701,7 @@ if _is_true "${HTTPS_ENABLED}"; then
         fi
     fi
 
-    # 6. nginx owns port 80 now — the redirect must NOT be present.  Unless
+    # 7. nginx owns port 80 now — the redirect must NOT be present.  Unless
     #    it failed to START: a failed reload still serves (old config), but a
     #    failed start leaves nothing listening, and removing the redirect
     #    then would take the dashboard's only port-80 path with it.  Put it
@@ -670,7 +760,15 @@ else
         _same "nginx not installed — nothing to stop"
     fi
 
-    # 3. Flask is reached directly on :80 again — ensure the redirect.
+    # 3. Remove the stock default site.  It is not only an HTTPS-on concern:
+    #    while it stays enabled, any nginx that is up — from an earlier HTTPS
+    #    enable, or a manual `systemctl start` — serves nginx's placeholder page
+    #    on :80 instead of the dashboard, and a later enable would leave the
+    #    Metixel proxy block shadowed by nginx's default_server block (nginx
+    #    accepts that config and only warns `conflicting server name`).
+    _remove_default_site
+
+    # 4. Flask is reached directly on :80 again — ensure the redirect.
     if _online; then
         _iptables_ensure online
     else

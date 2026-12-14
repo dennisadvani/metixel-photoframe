@@ -16,7 +16,13 @@ on PATH.  Dry-run still exercises the parts that matter most:
   nginx config;
 * the offline ``rules.v4`` branches via the ``METIXEL_RULES_V4`` test seam —
   dry-run must NEVER rewrite the file (the ``reconcile.sh --dry-run`` safety
-  contract), and the insert/remove plans must be reported.
+  contract), and the insert/remove plans must be reported;
+* the stock ``sites-enabled/default`` site via the ``METIXEL_NGINX_DIR`` seam:
+  it must be unlinked on BOTH branches, offline (what a pi-gen image ships)
+  included, and never restored by the ``nginx -t`` rollback;
+* taking over a nginx that is running without the Metixel site (dpkg starts
+  the service on install/upgrade): it is stopped before the site is installed,
+  while a nginx already serving the site is reloaded, not stopped.
 
 Not coverable without root: the real-mode mutations (site file, symlinks,
 rules.v4 edits) and the start-failure redirect gate (a failed ``systemctl
@@ -60,7 +66,9 @@ def fake_bin(tmp_path: Path) -> Path:
 
     ``iptables -C`` (rule check) answers from the ``FAKE_IPTABLES_RULE_PRESENT``
     environment variable, so tests can exercise both the "ensure redirect"
-    and "remove redirect" planning branches.
+    and "remove redirect" planning branches.  ``systemctl is-active`` and
+    ``nginx -t`` answer from ``FAKE_SYSTEMCTL_IS_ACTIVE`` / ``FAKE_NGINX_T_EXIT``
+    for the same reason (a live nginx, a rejected configuration test).
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -71,8 +79,9 @@ def fake_bin(tmp_path: Path) -> Path:
         prog.write_text(
             "#!/bin/sh\n"
             f'echo "{name} $*" >> "{log}"\n'
-            'if [ "$1" = "-t" ]; then exit 0; fi\n'  # nginx -t
-            'if [ "$1" = "is-active" ]; then exit 1; fi\n'  # nothing active
+            'if [ "$1" = "-t" ]; then exit "${FAKE_NGINX_T_EXIT:-0}"; fi\n'  # nginx -t
+            # ``systemctl is-active`` reports inactive unless the test says otherwise.
+            'if [ "$1" = "is-active" ]; then exit "${FAKE_SYSTEMCTL_IS_ACTIVE:-1}"; fi\n'
             "exit 0\n",
             encoding="utf-8",
         )
@@ -116,6 +125,47 @@ def _run_script(
 
 def _write_config(install_root: Path, web: dict) -> None:
     (install_root / "data" / "config.json").write_text(json.dumps({"web": web}), encoding="utf-8")
+
+
+def _write_certs(install_root: Path) -> None:
+    """Minimal cert/key pair so the enabled path gets past the missing-cert guard."""
+    certs = install_root / "data" / "certs"
+    certs.mkdir()
+    (certs / "server.crt").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    (certs / "server.key").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+
+
+@pytest.fixture
+def nginx_tree(tmp_path: Path) -> Path:
+    """A fake ``/etc/nginx`` with the package-shipped default site ENABLED.
+
+    This is the state a fresh ``apt-get install nginx-light`` leaves behind —
+    and therefore the state a pi-gen image ships, because the install runs in
+    the build chroot and only the offline convergence follows it.
+    """
+    root = tmp_path / "nginx"
+    for sub in ("sites-available", "sites-enabled"):
+        (root / sub).mkdir(parents=True)
+    (root / "sites-available" / "default").write_text(
+        "server {\n    listen 80 default_server;\n}\n", encoding="utf-8"
+    )
+    (root / "sites-enabled" / "default").symlink_to(root / "sites-available" / "default")
+    return root
+
+
+def _nginx_env(nginx_tree: Path, fake_bin: Path, **extra: str) -> dict[str, str]:
+    """Point the script's nginx tree and ``nginx`` binary at the fakes.
+
+    Both are test seams (``METIXEL_NGINX_DIR`` / ``METIXEL_NGINX_BIN``) so the
+    assertions hold on CI runners that happen to ship a real nginx, and so the
+    site mutations are planned against paths the test can inspect.
+    """
+    env = {
+        "METIXEL_NGINX_DIR": str(nginx_tree),
+        "METIXEL_NGINX_BIN": str(fake_bin / "nginx"),
+    }
+    env.update(extra)
+    return env
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +567,198 @@ class TestOfflineMode:
         result = _run_script(install_root, fake_bin, extra_args=["--dry-run", "--offline"])
         assert result.returncode == 0, result.stderr
         assert "HTTPS disabled" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# The stock `default` site — removed on BOTH paths
+# ---------------------------------------------------------------------------
+
+
+class TestStockDefaultSite:
+    """``sites-enabled/default`` is nginx's own :80 placeholder.
+
+    It is package-shipped, so it survives every install — including the one a
+    pi-gen image performs in its build chroot, where the only convergence that
+    follows is the offline one.  Left enabled it does two kinds of damage: an
+    nginx that comes up for any reason serves the placeholder instead of the
+    dashboard, and a later HTTPS enable ends up with two ``default_server``
+    blocks on :80.  So both branches must unlink it, online or offline.
+    """
+
+    def test_disabled_path_unlinks_it(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        _write_config(install_root, {"https_enabled": False})
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+        )
+        assert result.returncode == 0, result.stderr
+        assert f"rm -f {nginx_tree}/sites-enabled/default (stock default site)" in result.stdout
+
+    def test_offline_disabled_path_unlinks_it_for_the_image_build(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path, tmp_path: Path
+    ) -> None:
+        """``--offline`` is the pi-gen path; the image must ship WITHOUT the site.
+
+        This is the defect that made a freshly imaged frame carry a live
+        ``default_server`` on :80 with ``web.https_enabled=false``: a fresh
+        install of nginx-common links the stock site, the offline convergence
+        symlink-disabled the service but left the site linked, and any nginx
+        that later came up owned port 80 with nginx's placeholder page.
+        """
+        rules = tmp_path / "rules.v4"
+        rules.write_text(_RULES_WITH_NAT, encoding="utf-8")
+        _write_config(install_root, {"https_enabled": False})
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run", "--offline"],
+            env_extra=_nginx_env(nginx_tree, fake_bin, METIXEL_RULES_V4=str(rules)),
+        )
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        assert f"rm -f {nginx_tree}/sites-enabled/default (stock default site)" in out
+        # …and the plain-HTTP redirect is (re-)asserted alongside it.
+        assert "insert 80 → 8080 redirect" in out
+
+    def test_enabled_path_still_unlinks_it(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        _write_config(
+            install_root,
+            {
+                "https_enabled": True,
+                "ssl_cert_path": "certs/server.crt",
+                "ssl_key_path": "certs/server.key",
+            },
+        )
+        _write_certs(install_root)
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+        )
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        assert f"rm -f {nginx_tree}/sites-enabled/default (stock default site)" in out
+        assert "systemctl enable nginx" in out
+
+    def test_both_branches_share_one_helper_and_no_restore(self, script_text: str) -> None:
+        """One helper, called from both branches, never re-linked on rollback."""
+        assert script_text.count("_remove_default_site") == 3, (
+            "expected the definition plus one call in each branch"
+        )
+        # The old rollback re-linked the stock site to "guarantee a valid :80
+        # block" — that is exactly how a rollback left a placeholder server on
+        # the port the dashboard needs.  Relative-path link is the signature.
+        assert "../sites-available/default" not in script_text
+
+    def test_rollback_after_a_rejected_config_test_leaves_it_gone(self, script_text: str) -> None:
+        at = script_text.find("rolling back")
+        assert at != -1, "the nginx -t rollback branch disappeared"
+        block = script_text[at : script_text.find("exit 1", at)]
+        code = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
+        assert "default" not in code, "the rollback restores the stock default site"
+        # Instead it re-asserts the redirect, so plain HTTP keeps working.
+        assert "_iptables_ensure" in code
+
+
+# ---------------------------------------------------------------------------
+# Taking over a nginx that is running without the Metixel site
+# ---------------------------------------------------------------------------
+
+
+class TestForeignNginxTakeover:
+    """A live nginx without the Metixel site is taken over, not reloaded over.
+
+    The state is reachable — an earlier HTTPS enable that left the service
+    running, a manual ``systemctl start``, or a frame whose host state was never
+    re-converged — and it is broken: nginx's stock block holds :80 as
+    ``default_server``, and linking the Metixel site next to it only warns
+    ``conflicting server name`` while the stock block keeps answering.  Reloading
+    over it therefore never puts the rendered site in charge, which is the
+    ``nginx.active=true, site_enabled=false`` state that broke a rig run.  dpkg
+    is NOT a source of this state (it refuses to start a disabled unit), so the
+    takeover is about a nginx something else already started.
+    """
+
+    def test_stopped_before_the_site_is_installed(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        _write_config(
+            install_root,
+            {
+                "https_enabled": True,
+                "ssl_cert_path": "certs/server.crt",
+                "ssl_key_path": "certs/server.key",
+            },
+        )
+        _write_certs(install_root)
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin, FAKE_SYSTEMCTL_IS_ACTIVE="0"),
+        )
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        stop_at = out.find("systemctl stop nginx (running without the Metixel site)")
+        assert stop_at != -1, "a live nginx not serving the Metixel site was left running"
+        # Stopping must precede both the site write and the enable/start.
+        assert stop_at < out.find("systemctl enable nginx")
+        assert f"rm -f {nginx_tree}/sites-enabled/default (stock default site)" in out
+
+    def test_nginx_already_serving_the_site_is_not_stopped(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        """A settings change on a healthy HTTPS frame must not drop connections."""
+        avail = nginx_tree / "sites-available" / "metixel"
+        avail.write_text("server {\n    listen 443 ssl;\n}\n", encoding="utf-8")
+        (nginx_tree / "sites-enabled" / "metixel").symlink_to(avail)
+        _write_config(
+            install_root,
+            {
+                "https_enabled": True,
+                "ssl_cert_path": "certs/server.crt",
+                "ssl_key_path": "certs/server.key",
+            },
+        )
+        _write_certs(install_root)
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin, FAKE_SYSTEMCTL_IS_ACTIVE="0"),
+        )
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        assert "systemctl stop nginx" not in out
+        assert f"{nginx_tree}/sites-enabled/metixel present" in out
+
+    def test_offline_has_no_running_nginx_to_take_over(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        _write_config(
+            install_root,
+            {
+                "https_enabled": True,
+                "ssl_cert_path": "certs/server.crt",
+                "ssl_key_path": "certs/server.key",
+            },
+        )
+        _write_certs(install_root)
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run", "--offline"],
+            env_extra=_nginx_env(nginx_tree, fake_bin, FAKE_SYSTEMCTL_IS_ACTIVE="0"),
+        )
+        assert result.returncode == 0, result.stderr
+        assert "systemctl stop nginx" not in result.stdout
 
 
 # ---------------------------------------------------------------------------
