@@ -110,9 +110,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the Metixel site instead of reloading over it, so the rendered site is the one that comes up; and
   the rollback no longer restores the placeholder, re-asserting the 80→8080 redirect instead when it
   had stopped a foreign nginx. Disabling deliberately leaves dpkg's `deb-systemd-helper` stamps in
-  place: deleting them is what would let a later transaction re-apply the distro preset
-  (`preset: enabled`) and re-arm the service at boot. The header note records the measured behaviour
-  so nobody "fixes" it.
+  place: deleting them is what would let a later transaction re-apply the distro preset. The header
+  note records the measured behaviour so nobody "fixes" it.
+
+- **`systemctl disable nginx` did not survive the first boot of a fresh image.** The rig guard failed
+  an image that `verify-image.sh` had passed: the exported tree shipped `nginx.service` disabled, with
+  no dpkg stamp and no wants symlink, yet 4 s into the frame's first boot the unit was `enabled` **and**
+  `active`, holding port 80 with nginx's placeholder. The author is systemd itself. An empty
+  `/etc/machine-id` — which every freshly written image has — makes PID 1 announce `Detected first
+  boot`, and before it queues the boot transaction it logs `Populated /etc with preset unit settings`:
+  it applies unit **presets** to `/etc`. nginx is named in no distro preset file, so its preset is
+  systemd's default, `enabled`, and the sweep re-creates the wants symlink the install had just removed
+  — for nginx and every other preset-default unit at once (nginx, hostapd, dnsmasq, rsync,
+  systemd-networkd, rpi-usb-gadget-ics, systemd-pcrlock-*, systemd-confext, stamped inside the same
+  16 ms). Two things the earlier diagnosis had wrong: the re-arm involves no package transaction at
+  all, and it is not netboot-specific — every real frame runs this sweep on its very first boot, so
+  the shipped plain-HTTP state was only ever correct until that boot. A reboot does not repeat it
+  (machine-id is no longer empty), which is what made the state look unexplainable.
+  `scripts/nginx_apply.sh` now declares the intent where the sweep reads it:
+  `/etc/systemd/system-preset/99-metixel.preset`, `disable nginx.service` with HTTPS off and `enable
+  nginx.service` with HTTPS on, rewritten rather than appended when the setting flips, and written in
+  offline mode too because the sweep runs on the device *after* the image is built. Verified on the
+  frame with the file present: `systemctl preset nginx` removes the wants symlink and leaves the unit
+  disabled. The cert-missing degraded path declares `disable`, because that is the state it converges.
+  `unit_enable_trace()` is what named the actor: symlink timestamps (one shared timestamp means one
+  batch), the `comm=` audit field (systemd's own transaction, not a request), and the dpkg stamps.
 
 - **A built image shipped no package manifest.** `data/installed_packages.json` is written by
   `update.sh` step [8/8], but the image builder runs `scripts/ota_install.sh` directly and never

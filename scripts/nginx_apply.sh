@@ -62,26 +62,55 @@
 # enabled OR disabled.  The package's file in sites-available is left alone —
 # only its enablement is Metixel-owned state.
 #
-# WHY `systemctl disable` IS ENOUGH (do not "fix" the dpkg enable stamp)
-# ---------------------------------------------------------------------
-# Disabling leaves /var/lib/systemd/deb-systemd-helper-enabled/ stamps behind,
-# which looks like leftovers.  It is not a bug, and the behaviour was measured
-# on-device rather than inferred:
-#   * `deb-systemd-helper enable` (the call that would re-create the wants
-#     symlink) only runs when `was-enabled` is true, and `was_enabled` returns
-#     false as soon as any link recorded in the unit's `.dsh-also` state file is
-#     missing — `systemctl disable` removes exactly that link, so a later
-#     configure takes the `update-state` path instead.
+# THE UNIT PRESET DECLARATION (why `disable` alone is not enough)
+# ---------------------------------------------------------------
+# A disabled nginx can come back enabled with no package transaction and no
+# operator involved, on the FIRST BOOT of a freshly written image.  systemd
+# detects an empty /etc/machine-id (every pi-gen image ships one) and, before it
+# builds the boot transaction, populates /etc from the unit PRESETS — journal:
+#
+#     systemd[1]: Detected first boot.
+#     systemd[1]: Populated /etc with preset unit settings.
+#
+# Presets say nothing about nginx, so its DEFAULT preset applies, and systemd's
+# default is `enabled` (`systemctl show nginx -p UnitFilePreset` says exactly
+# that).  So the sweep re-creates `multi-user.target.wants/nginx.service` and
+# nginx starts in that same boot, even though the image shipped it disabled.
+# Measured on a rig frame in exactly that state: the exported tree had no nginx
+# wants link and an absent dpkg stamp, yet 4 s into its first boot nginx.service
+# was `enabled` + `active`, with wants links for a batch of preset-default units
+# (nginx, hostapd, dnsmasq, rsync, systemd-networkd, rpi-usb-gadget-ics,
+# systemd-pcrlock-*, systemd-confext) created in the same 16 ms — one sweep, not
+# a series of transactions.  A reboot does NOT reproduce it (machine-id is no
+# longer empty), which is what made it look like a first-boot-only curiosity.
+# It is not: every real frame's very first boot runs this sweep.
+#
+# Fix: declare the intent where the sweep reads it.  This script writes
+# /etc/systemd/system-preset/99-metixel.preset — `disable nginx.service` with
+# HTTPS off, `enable nginx.service` with HTTPS on — so a preset application
+# converges nginx to the config instead of to systemd's default.  Verified on
+# the same frame with the file present: `systemctl preset nginx` REMOVED the
+# wants link and left the unit disabled.  The file mirrors the state this run
+# actually converged, so a run that degrades (cert missing → nginx stays off)
+# declares `disable`.
+#
+# `systemctl disable` is still needed, and the dpkg stamps still must NOT be
+# deleted.  Both facts were measured on-device:
+#   * `deb-systemd-helper enable` (which would re-create the wants symlink) only
+#     runs when `was-enabled` is true, and `was_enabled` returns false as soon as
+#     any link recorded in the unit's `.dsh-also` state file is missing —
+#     `systemctl disable` removes exactly that link, so a later configure takes
+#     the `update-state` path instead.
 #   * `deb-systemd-invoke start|restart` and `invoke-rc.d` refuse a disabled
 #     unit: "nginx.service is a disabled or a static unit not running, not
 #     starting it."  Two `apt-get install --reinstall nginx[-common]` runs left
 #     the unit disabled, inactive, and did NOT re-link `default`.
-# Deleting the stamps is what would let a future transaction re-apply the distro
-# preset (`preset: enabled`) and re-arm the service at boot.
-# What disable does NOT cover is a nginx that is ALREADY running — that is why
-# the convergence here always ends with nginx stopped AND the stock site
-# unlinked, and why the enabled path takes over a running foreign nginx instead
-# of reloading over it.
+# Deleting the stamps is what would let a package transaction re-apply the distro
+# preset.  The preset file is what makes the preset itself say `disable`.
+# What neither covers is a nginx that is ALREADY running — that is why the
+# convergence here always ends with nginx stopped AND the stock site unlinked,
+# and why the enabled path takes over a running foreign nginx instead of
+# reloading over it.
 #
 # OFFLINE MODE (--offline)
 # ------------------------
@@ -253,6 +282,12 @@ NGINX_DEFAULT_LINK="${NGINX_DIR}/sites-enabled/default"
 # branches can be exercised without root.  Production never sets it.
 RULES_V4="${METIXEL_RULES_V4:-/etc/iptables/rules.v4}"
 IPTABLES_RULE="-A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080"
+# Test seam (same pattern): unit tests point the systemd preset directory at a
+# temp dir.  Production never sets it.
+PRESET_DIR="${METIXEL_SYSTEMD_PRESET_DIR:-/etc/systemd/system-preset}"
+# 99- sorts after Debian's 90-systemd.preset, and /etc/systemd/system-preset is
+# the highest-priority preset directory, so nothing overrides this file.
+PRESET_FILE="${PRESET_DIR}/99-metixel.preset"
 NGINX_BIN=""
 # Test seam: the unit tests point this at a fake `nginx` on a temp PATH so the
 # online nginx -t / start / reload branches are deterministic on machines that
@@ -357,6 +392,55 @@ _site_link_present() {
 # note) and is idempotent: an already-unlinked site reports `=`, which is what
 # makes it safe to call from the offline image build and from every OTA alike.
 # The rollback never restores it: `default` is not part of the Metixel host model.
+# ── Unit preset (the durable half of enable/disable) ─────────────────────────
+# systemd applies unit PRESETS when it populates /etc: on the first boot of an
+# image with an empty machine-id (every freshly written Metixel image), and by
+# any later `systemctl preset-all`.  nginx appears in no distro preset file, so
+# its preset is systemd's default — `enabled` — and that sweep re-creates the
+# wants symlink `systemctl disable` just removed.  This file is the declaration
+# the sweep reads; `enable`/`disable` here mirrors whatever this run converged,
+# so a preset application can only ever agree with config.json.  Written in both
+# online and offline mode (it is a plain file), including --dry-run reporting.
+_apply_preset() {
+    local verb="$1" # enable | disable
+    local want="${verb} nginx.service"
+    local opposite="enable nginx.service"
+    [ "${verb}" = "enable" ] && opposite="disable nginx.service"
+    # Current when the file declares exactly this intent: a stale opposite line
+    # would make systemd take the last match, so a flip rewrites the file.
+    if [ -f "${PRESET_FILE}" ] && grep -qx "${want}" "${PRESET_FILE}" \
+        && ! grep -qx "${opposite}" "${PRESET_FILE}"; then
+        _same "nginx.service preset already declares '${want}'"
+        return 0
+    fi
+    if [ "${DRY_RUN}" = "yes" ]; then
+        printf '      [dry-run] write %s (%s)\n' "${PRESET_FILE}" "${want}"
+        CHANGES=$((CHANGES + 1))
+        return 0
+    fi
+    local _tmp
+    _tmp="$(mktemp)"
+    {
+        printf '%s\n' \
+            "# Metixel Photoframe — nginx.service unit preset." \
+            "# GENERATED FILE — owned by scripts/nginx_apply.sh. Do not edit." \
+            "# systemd populates /etc from presets on the first boot of an image" \
+            "# and on any \`preset-all\`; without this file nginx.service falls back" \
+            "# to systemd's default preset (enabled) and re-arms a service Metixel" \
+            "# disabled.  Flipped with web.https_enabled." \
+            "" \
+            "${want}"
+    } >"${_tmp}"
+    mkdir -p "${PRESET_DIR}" 2>/dev/null || true
+    if install -m 0644 "${_tmp}" "${PRESET_FILE}.metixel-new" \
+        && mv -f "${PRESET_FILE}.metixel-new" "${PRESET_FILE}"; then
+        _plus "wrote ${PRESET_FILE} (${want})"
+    else
+        _fail "could not write ${PRESET_FILE}"
+    fi
+    rm -f "${_tmp}"
+}
+
 _remove_default_site() {
     if [ -L "${NGINX_DEFAULT_LINK}" ] || [ -e "${NGINX_DEFAULT_LINK}" ]; then
         if [ "${DRY_RUN}" = "yes" ]; then
@@ -560,6 +644,10 @@ if _is_true "${HTTPS_ENABLED}"; then
         else
             _iptables_ensure offline
         fi
+        # What this run actually converged is plain HTTP, so that is what the
+        # preset must declare — a later first-boot sweep then cannot put nginx on
+        # port 80 while the certificate is still missing.
+        _apply_preset disable
         if [ "${FAILURES}" -eq 0 ]; then
             echo "  (warning only — not a failure)"
             exit 0
@@ -640,6 +728,13 @@ if _is_true "${HTTPS_ENABLED}"; then
         fi
     fi
     _remove_default_site
+
+    # 5b. Declare the preset BEFORE enabling the unit, so a preset application
+    #     that this script does not control (systemd's first-boot population, a
+    #     package transaction re-applying presets) can only ever re-affirm what
+    #     config.json asks for.  See the header note: nginx's preset would
+    #     otherwise be systemd's default, `enabled`.
+    _apply_preset enable
 
     # 6. Validate + (re)start nginx.  Offline there is no running systemd:
     #    `enable` (symlinks) is the persistent change, start happens at boot.
@@ -759,6 +854,14 @@ else
     else
         _same "nginx not installed — nothing to stop"
     fi
+
+    # 2b. Declare the preset.  This is the part `systemctl disable` cannot do:
+    #     systemd populates /etc from presets on the first boot of a fresh image
+    #     (empty machine-id), and nginx's preset is its default, `enabled`, which
+    #     re-creates the wants symlink the disable just removed.  Measured on a
+    #     rig frame: the exported tree shipped nginx disabled with no dpkg stamp,
+    #     and 4 s into its first boot the unit was `enabled` + `active`.
+    _apply_preset disable
 
     # 3. Remove the stock default site.  It is not only an HTTPS-on concern:
     #    while it stays enabled, any nginx that is up — from an earlier HTTPS

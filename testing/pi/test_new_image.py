@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from .rig import (
+    BOOT_ENABLED_STATES,
     PreparedImage,
     RigEnv,
     SshTarget,
@@ -27,6 +28,7 @@ from .rig import (
     prepare_image,
     run_functional_tests,
     run_web_tests,
+    unit_enable_trace,
     unit_journal_tail,
     verify_stack,
     wait_for_processing_complete,
@@ -132,23 +134,37 @@ def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) ->
 
     Every web-UI test navigates ``http://<frame>/`` (port 80).  That works only
     while nginx is off and the 80→8080 redirect is in place — the state a fresh
-    ``config.json`` asks for.  Asking is not the same as having: a fresh install
-    of nginx-common links the package's own ``sites-enabled/default`` placeholder
-    (its postinst does that under ``[ -z $2 ]``), and that block holds :80 as
-    ``default_server``, so whichever nginx is up serves nginx's placeholder
-    instead of the dashboard.  A Dec-2026 rig run shipped an image with nginx
-    disabled but the stock site live; while nginx held the port the web suite
-    aborted in global setup (HTTPS could not be "disabled" — the helper returned
-    early on ``https_enabled=false`` and never re-applied host state) and the
-    HTTPS enable cycle failed its ``site_enabled`` assertion, because it waited
-    for *nginx to be active* — already true of that leftover process — and read
-    the status before the deferred host-state apply had run.  Both cost a full
-    suite each.
+    ``config.json`` asks for.  Asking is not the same as having, and a Dec-2026
+    rig run proved how far apart they can be.  Two separate defects were caught
+    here, both real, both product-visible:
 
-    This is the cheap check that catches it in seconds, against the image's own
-    state, before either suite runs.  When it trips, the failing message carries
-    the nginx unit's journal: the file logs are empty by default, so the journal
-    is the only evidence of what put nginx on the port.
+    1. **The stock ``default`` site.** A fresh install of nginx-common links
+       ``sites-enabled/default`` (its postinst does that under ``[ -z $2 ]``, i.e.
+       only when the package was not already installed — an image build), and that
+       block holds :80 as ``default_server``.  While nginx held the port the web
+       suite aborted in global setup (HTTPS could not be "disabled" — the helper
+       returned early on ``https_enabled=false`` and never re-applied host state)
+       and the HTTPS enable cycle failed its ``site_enabled`` assertion, because it
+       waited for *nginx to be active* — already true of that leftover process —
+       and read the status before the deferred host-state apply had run.  Both cost
+       a full suite each.
+    2. **The preset sweep.** systemd detects an empty ``/etc/machine-id``
+       (``Detected first boot``) and populates /etc from unit presets before it
+       queues the boot transaction (``Populated /etc with preset unit settings``).
+       nginx is in no distro preset file, so its preset is systemd's default,
+       ``enabled`` — so the FIRST BOOT of a freshly exported tree re-armed a service
+       the image build had correctly disabled: nginx was ``active`` + ``enabled``,
+       with wants links for a batch of preset-default units created in the same
+       16 ms.  A reboot did not reproduce it (machine-id is no longer empty), and
+       ``verify-image.sh`` passed the very same image, because the divergence is
+       created during the boot rather than shipped.  The durable fix is the unit
+       preset declaration ``nginx_apply.sh`` writes, so the guard asserts it.
+
+    When it trips, the failing message carries the nginx unit's journal plus
+    :func:`~testing.pi.rig.unit_enable_trace`: symlink timestamps (a shared one
+    across units means one batch actor), the ``comm=`` audit field (systemd's own
+    transaction vs an explicit request), and the dpkg stamps — enough to tell
+    "shipped wrong" from "converged wrong" from "re-armed at boot".
     """
     state = nginx_host_state(pi)
     assert state, "could not read the nginx host state from the device at all"
@@ -166,7 +182,7 @@ def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) ->
             f"nginx.service is {active!r}{hint} while the shipped config asks for plain HTTP — "
             "port 80 is nginx's, not the dashboard's"
         )
-    if state.get("enabled") not in ("disabled", "not-found"):
+    if state.get("enabled") in BOOT_ENABLED_STATES:
         problems.append(
             f"nginx.service is {state.get('enabled', 'unknown')!r} — it will come back at boot"
         )
@@ -186,6 +202,15 @@ def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) ->
             "the 80→8080 redirect is not in the live netfilter — port 80 answers nothing, so the "
             "web-UI suite would time out instead of reporting a host-state defect"
         )
+    if state.get("preset_declaration") != "disable":
+        declaration = state.get("preset_declaration", "unreadable")
+        problems.append(
+            "nginx.service carries no `disable` unit preset "
+            f"(/etc/systemd/system-preset/99-metixel.preset reads {declaration!r}): systemd populates /etc "
+            "from unit presets on the first boot of an image with an empty machine-id, nginx's preset is "
+            "its default `enabled`, and the sweep re-creates the wants symlink the install removed — so "
+            "this boot passing says nothing about the next fresh boot"
+        )
     if problems:
         message = (
             f"{scenario['prepared'].image.name} ships host state that is not plain HTTP:\n  - "
@@ -196,6 +221,10 @@ def test_ships_plain_http_host_state(scenario: dict[str, Any], pi: SshTarget) ->
             if journal:
                 evidence = "\n".join(f"  {line}" for line in journal.splitlines())
                 message += f"\n\nnginx.service journal this boot (what put it on :80):\n{evidence}"
+        trace = unit_enable_trace(pi, "nginx")
+        if trace:
+            evidence = "\n".join(f"  {line}" for line in trace.splitlines())
+            message += f"\n\nhow nginx.service came to be enabled on this tree:\n{evidence}"
         pytest.fail(message)
 
 

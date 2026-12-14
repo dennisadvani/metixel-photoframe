@@ -766,6 +766,146 @@ class TestForeignNginxTakeover:
 # ---------------------------------------------------------------------------
 
 
+#: The preset file the converger owns.  systemd reads presets from
+#: ``/etc/systemd/system-preset/`` when it populates /etc — on the first boot of
+#: an image with an empty machine-id (every freshly written Metixel image) and on
+#: any ``systemctl preset-all``.  nginx is in no distro preset file, so without
+#: this declaration its preset is systemd's default (``enabled``) and that sweep
+#: re-creates the wants symlink ``systemctl disable`` removed.
+PRESET_NAME = "99-metixel.preset"
+
+
+def _preset_helper_text(script_text: str) -> str:
+    """The ``_apply_preset`` function, extracted verbatim from the script.
+
+    The script refuses a real (non-dry-run) run unless it is root, so the file
+    mutations themselves are only assertable by running the helper in a tiny
+    harness with the report helpers it depends on.  That keeps the durable half
+    of the convergence — the part that survives a preset sweep — under test.
+    """
+    match = re.search(r"^_apply_preset\(\) \{.*?^\}", script_text, flags=re.MULTILINE | re.DOTALL)
+    assert match, "nginx_apply.sh must define _apply_preset()"
+    return match.group(0)
+
+
+def _run_preset_helper(tmp_path: Path, *verbs: str) -> tuple[str, Path]:
+    """Run the extracted helper against a temp preset dir; returns (output, file)."""
+    preset_dir = tmp_path / "system-preset"
+    preset_dir.mkdir()
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "set -uo pipefail\n"
+        "CHANGES=0\nFAILURES=0\nDRY_RUN=no\n"
+        "_same() { printf '  = %s\\n' \"$1\"; }\n"
+        "_plus() { printf '  + %s\\n' \"$1\"; CHANGES=$((CHANGES + 1)); }\n"
+        "_fail() { printf '  ! FAILED: %s\\n' \"$1\"; FAILURES=$((FAILURES + 1)); }\n"
+        f"{_preset_helper_text(SCRIPT.read_text(encoding='utf-8'))}\n"
+        f'PRESET_DIR="{preset_dir}"\n'
+        f'PRESET_FILE="{preset_dir}/{PRESET_NAME}"\n'
+        + "".join(f'_apply_preset "{verb}"\n' for verb in verbs)
+        + 'printf "changes=%s failures=%s\\n" "$CHANGES" "$FAILURES"\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return result.stdout, preset_dir / PRESET_NAME
+
+
+class TestUnitPresetDeclaration:
+    """The declaration systemd's preset application reads (``disable``/``enable``)."""
+
+    def test_disabled_run_plans_the_declaration(self, install_root: Path, fake_bin: Path) -> None:
+        """A plain-HTTP device must declare `disable nginx.service`."""
+        _write_config(install_root, {"https_enabled": False})
+        result = _run_script(install_root, fake_bin, extra_args=["--dry-run"])
+        assert result.returncode == 0, result.stderr
+        assert "disable nginx.service" in result.stdout
+
+    def test_offline_disabled_run_plans_it_for_the_image_build(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        """The pi-gen path must ship the declaration, not just apply it later.
+
+        The first-boot preset sweep happens on the DEVICE, after the image is
+        built — so the only way a fresh image survives it is by carrying the file.
+        """
+        _write_config(install_root, {"https_enabled": False})
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run", "--offline"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+        )
+        assert result.returncode == 0, result.stderr
+        assert "disable nginx.service" in result.stdout
+
+    def test_enabled_run_plans_the_opposite_declaration(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        """HTTPS on must declare `enable`, or a preset sweep would undo the toggle."""
+        _write_config(install_root, {"https_enabled": True})
+        _write_certs(install_root)
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+        )
+        assert result.returncode == 0, result.stderr
+        assert "enable nginx.service" in result.stdout
+
+    def test_missing_cert_declares_disable(
+        self, install_root: Path, fake_bin: Path, nginx_tree: Path
+    ) -> None:
+        """HTTPS on without a certificate leaves nginx off, so it must declare that.
+
+        Declaring `enable` here would let a later preset sweep start nginx with no
+        certificate, on the port the redirect is holding for the dashboard.
+        """
+        _write_config(install_root, {"https_enabled": True})
+        result = _run_script(
+            install_root,
+            fake_bin,
+            extra_args=["--dry-run"],
+            env_extra=_nginx_env(nginx_tree, fake_bin),
+        )
+        assert result.returncode == 0, result.stderr
+        assert "disable nginx.service" in result.stdout
+        assert "enable nginx.service" not in result.stdout
+
+    def test_declaration_file_and_directory(self, tmp_path: Path) -> None:
+        """Written where systemd reads presets, under the Metixel name."""
+        script = SCRIPT.read_text(encoding="utf-8")
+        assert 'PRESET_DIR="${METIXEL_SYSTEMD_PRESET_DIR:-/etc/systemd/system-preset}"' in script
+        assert f'PRESET_FILE="${{PRESET_DIR}}/{PRESET_NAME}"' in script
+
+    def test_writes_the_directive_and_is_idempotent(self, tmp_path: Path) -> None:
+        out, preset = _run_preset_helper(tmp_path, "disable", "disable")
+        assert preset.is_file()
+        text = preset.read_text(encoding="utf-8")
+        assert "disable nginx.service" in text
+        assert "enable nginx.service" not in text
+        # A GENERATED FILE marker, so a reader knows not to hand-edit it.
+        assert "GENERATED FILE" in text
+        assert "already declares" in out
+        assert "changes=1 failures=0" in out
+
+    def test_flipping_https_replaces_the_directive(self, tmp_path: Path) -> None:
+        """systemd honours the LAST match, so a stale opposite line is a defect."""
+        out, preset = _run_preset_helper(tmp_path, "enable", "disable")
+        text = preset.read_text(encoding="utf-8")
+        assert text.strip().splitlines()[-1] == "disable nginx.service"
+        assert "enable nginx.service" not in text
+        assert "changes=2 failures=0" in out
+        assert "already declares" not in out
+
+    def test_both_branches_declare_it(self) -> None:
+        """Neither branch may regress to `systemctl disable` alone."""
+        script = SCRIPT.read_text(encoding="utf-8")
+        assert re.search(r"^\s*_apply_preset enable$", script, flags=re.MULTILINE)
+        assert re.search(r"^\s*_apply_preset disable$", script, flags=re.MULTILINE)
+
+
 class TestReconcileIntegration:
     def test_reconcile_has_nginx_section(self) -> None:
         reconcile = (REPO_ROOT / "scripts" / "reconcile.sh").read_text(encoding="utf-8")
