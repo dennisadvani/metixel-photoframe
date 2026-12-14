@@ -164,6 +164,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Testing
 
+- **The first-boot rig guard now asserts every Metixel disable, not just nginx's.**
+  `test_new_image.test_ships_no_autostart_access_point` checks `hostapd`/`dnsmasq` are neither
+  wanted at boot nor declared `enable` in the unit preset, with the live hotspot state
+  (running processes, this boot's `wlan0: AP-ENABLED` events) attached as evidence rather
+  than asserted — `NetworkMonitor` stops the AP later, so only the declarations say what the
+  *next* image will do. `rig.ap_host_state()` reads it, and both AP host-state guards attach
+  `rig.unit_enable_trace()` output, which is what identified systemd's preset sweep as the
+  actor instead of leaving "somehow it was enabled" as the finding.
+- **`test_systemd_preset.py` pins the preset file's integrity.** The per-unit merge is the
+  part two owners can silently corrupt: a flip must replace the directive in place (systemd
+  takes the last match), a duplicate must collapse, another owner's lines must survive
+  verbatim, an unchanged request must not rewrite the file or bump its mtime, and a rejected
+  unit name must not write anything. It also asserts that only `systemd_preset.sh` holds the
+  path outside comments, and that `nginx_apply.sh` *asks* the owner for the directive — driven
+  by running a copy of the converger beside a stand-in helper that records what it was asked.
 - **The AP suites stopped racing the daemon for one hostapd unit.** They raised the
   hotspot by calling `start_ap_mode()` in their own process while the running backend's
   `NetworkController` was doing the same on its own schedule — and that controller polls

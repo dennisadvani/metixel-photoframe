@@ -1545,8 +1545,9 @@ for u in hostapd dnsmasq; do
     echo "preset_${u}=absent"
   fi
 done
-echo "wlan0_type=$(iw dev wlan0 info 2>/dev/null | sed -n 's/^[[:space:]]*type //p')"
-echo "ap_events=$(sudo -n journalctl -b --no-pager 2>/dev/null | grep -c 'AP-ENABLED')"
+echo "hostapd_processes=$(pgrep -xc hostapd 2>/dev/null || echo 0)"
+APLOG=$(sudo -n journalctl -b --no-pager 2>/dev/null | grep -c 'wlan0: AP-ENABLED')
+echo "ap_enabled_events=$APLOG"
 """
     result = pi.run(script, timeout=60)
     state: dict[str, str] = {}
