@@ -41,7 +41,7 @@ DIY hardware shouldn't require a computer science degree. Once installed, Metixe
 ## Features
 
 - **Image playback** supporting JPEG, PNG, WebP, BMP, and GIF — with EXIF auto-rotation and smooth hardware-accelerated crossfades. iPhone HEIC/HEIF photos are automatically converted to JPEG on upload
-- **Video playback** supporting MP4, MOV, M4V, AVI, MKV, WebM, and MPG/MPEG (H.264/AVC, H.265/HEVC, MPEG-4, VP8/VP9, and more via ffmpeg), with automatic transcoding to Pi-friendly H.264 + AAC and HDR → SDR tone-mapping
+- **Video playback** supporting MP4, MOV, M4V, AVI, MKV, WebM, and MPG/MPEG (H.264/AVC, H.265/HEVC, MPEG-4, VP8/VP9, and more via ffmpeg), with automatic transcoding to Pi-friendly H.264 (audio stripped by default, optionally kept) and HDR → SDR tone-mapping
 - **Web UI** on port 80/http — configure everything from a browser or phone, no text file editing required
 - **Web media upload** — upload photos and videos from any phone or browser via the Media Library (opens the phone gallery on iOS/Android; drag & drop on desktop)
 - **Smooth crossfade transitions** with hardware OpenGL ES rendering

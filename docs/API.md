@@ -76,6 +76,10 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
 - `GET /api/time/timezones` — Timezone list
 - `POST /api/time/timezone` — Set system timezone
 - `POST /api/time/ntp` — Configure NTP via systemd-timesyncd
+- `POST /api/time/sync` — Force an immediate NTP synchronisation: restarts
+  `systemd-timesyncd` and waits up to ~8 s for `NTPSynchronized=yes`.
+  Returns `{"status": "ok", "synchronized": bool, ...time fields}` —
+  `synchronized: false` usually means no network or unreachable NTP servers.
 
 ### Input
 - `GET /api/input/keyboard/map` — Keyboard key map
@@ -213,6 +217,25 @@ neither header (curl, tests, the frontend's loopback signal) are allowed.
   browsed directory.  Body: `{"path": "<parent dir>", "name": "<folder name>"}`.
   Names must be plain (no path separators, `..`, or hidden-dot prefix).
   Restricted to the media tree (`<data dir>/media`).
+- `POST /api/browse/check` — Report whether each given folder path exists and
+  could be created.  Body: `{"paths": ["media/my_media/", ...]}` (values
+  exactly as typed in the watch-path boxes; relative paths resolve against
+  the data dir).  Returns `{"results": [{path, resolved, exists, is_dir,
+  creatable}, ...]}` in the same order — the UI uses `creatable` to offer
+  "Create this folder?" on save.
+- `POST /api/browse/mkdir` — Create a (possibly nested) folder inside the
+  persistent data tree.  Body: `{"path": "media/holiday/2026/"}` — missing
+  parents are created too; every created directory gets mode `700`, owner
+  `pi:pi`.  Refused outside `<data dir>` (403).  An existing directory is
+  reported as `created: false`, so the call is idempotent.  Returns
+  `{status, path, created}`.
+- `POST /api/browse/delete` — Recursively delete a folder tree.  Body:
+  `{"path": "<abs or data-dir-relative path>", "force": bool}`.  Restricted
+  to `<data dir>/media` (stricter than creation); `force` is required when
+  the folder holds media, so a non-empty delete is always explicit.  A
+  folder that is a configured watch path has its `sync.local.watch_paths`
+  entry removed; the Immich sync folder (or anything inside it) is refused.
+  Returns `{status, deleted, path, removed_watch_path, media_removed}`.
 
 ### Media
 - `GET /api/media/list` — List media items
@@ -433,10 +456,25 @@ Format: JSON (one message per datagram)
 {"cmd": "prev"}
 {"cmd": "pause"}
 {"cmd": "resume"}
+{"cmd": "toggle_pause"}
 {"cmd": "screen_off"}
 {"cmd": "screen_on"}
 {"cmd": "switch_album", "args": {"album_id": "abc123"}}
+{"cmd": "show_item", "args": {"id": "<media id>", "path": "<original path>"}}
+{"cmd": "show_message", "args": {"title": "...", "body": "...", "severity": "info", "duration": 5.0}}
+{"cmd": "dismiss_message", "args": {"message_id": "..."}}
+{"cmd": "dismiss_all_messages"}
 ```
+
+Notes:
+- `show_item` jumps the slideshow to a library item now (used by
+  `POST /api/media/show`); it is **not** accepted by `/api/control`.
+- `screen_on` / `screen_off` sent via `POST /api/control` go through the
+  daemon's display-power choke-point (so the config flag, frontend, and MQTT
+  state stay in sync) rather than straight to this socket.
+- `show_message` / `dismiss_message` / `dismiss_all_messages` drive the
+  on-screen message overlay; `severity` is `info` by default and `duration`
+  is in seconds (default 5.0).
 
 ## MQTT Topics (Home Assistant)
 
