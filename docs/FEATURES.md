@@ -11,7 +11,8 @@ A comprehensive list of every feature in Metixel Photoframe, organized by subsys
 - **Two-texture ping-pong GPU pipeline** — active slot displayed while inactive slot preloads the next image
 - **Smooth transitions** — crossfade, fade-through-black, or instant cut; configurable duration (default 2500ms)
 - **Configurable fit modes** — contain, cover, fill, with smart-cover for opposite-orientation images
-- **Boot screen** — animated Metixel logo with rotating spinner; smooth 0.8s ease-out fade to first slide
+- **Screen rotation** — 0° / 90° / 180° / 270° for portrait or landscape mounting; videos are filtered out in portrait mode
+- **Boot screen** — animated Metixel logo with rotating spinner and an optimisation progress bar (fed from the queue's processing status); smooth 0.8s ease-out fade to first slide
 - **Display sleep scheduler** — configurable on/off times (e.g. off at 22:00, on at 07:00)
 - **Display power control** — DRM DPMS via sysfs on KMS, or `vcgencmd display_power` on legacy
 - **DDC/CI monitor control** — optional brightness / contrast / input / other VCP controls via `ddcutil`; the web UI probes capabilities and shows only what the attached monitor supports
@@ -42,7 +43,7 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 |---|---|
 | **Formats** | JPEG, PNG, BMP, GIF, WebP |
 | **Auto-resize** | Images exceeding display resolution are resized down during OPTIMISE |
-| **Thumbnails** | 320px thumbnails generated during processing; shown in the web UI media browser |
+| **Thumbnails** | 320px thumbnails generated during the watch phase (Phase 1), regardless of whether the file needs optimisation; shown in the web UI media browser |
 | **EXIF auto-rotation** | Orientation tag respected, image rotated before display |
 | **OOM guard** | Uncached originals > 8 MB are skipped — backend provides a cached (resized) version |
 | **GPU-friendly** | Textures use `GL_RGB565` (2 bytes/pixel) when possible to save VRAM |
@@ -54,7 +55,7 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 | Feature | Detail |
 |---|---|
 | **Playback** | VLC with hardware-accelerated H.264 decode on Pi 2/3 |
-| **Transcoding** | ffmpeg converts non-H.264 or oversized videos during OPTIMISE; CRF-based quality control |
+| **Transcoding** | ffmpeg converts non-H.264 or oversized videos during OPTIMISE; CRF-based quality control; per-Pi profiles (pi2/pi3/pi4/pi5/custom); HDR → SDR tone-mapping on non-HDR profiles; audio stripped by default (optionally kept) |
 | **Pre-extracted frames** | First frame (`.1.frame`) and last frame (`.2.frame`) JPEGs cached during OPTIMISE — frontend never runs ffmpeg |
 | **Non-blocking state machine** | VLC plays on top of the slideshow; frame swaps underneath are invisible |
 | **Last-frame swap** | VLC's window is covered by a cached last-frame JPEG at 50% of video duration for a seamless transition |
@@ -68,8 +69,8 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 |---|---|
 | **Web upload** | Media Library → **Upload Media** (or drag & drop) — any browser on the network; opens the phone gallery on iOS/Android; HEIC/HEIF photos auto-converted to JPEG |
 | **Local folder** | Watch paths configured in the Web UI — new files auto-detected by polling |
-| **Immich** | Configure server URL + API key — selected albums auto-sync on a configurable interval (default 60 min) |
-| **Google Photos** | Paste a shared album's link and the frame mirrors that whole album into `media/sync/google_photos/`, re-reading it on the poll interval (strict sync also removes photos taken out of the album). No Google account access — it reads the album's public share page, which is undocumented and can break |
+| **Immich** | Configure server URL + API key — selected albums auto-sync on a configurable interval (default 60 min); optional strict sync (off by default) makes the local folder mirror the remote album, including deletions |
+| **Google Photos** | Add one or more shared albums — the frame mirrors each whole album into its own subfolder of `media/sync/google_photos/`, re-reading on the poll interval (default 6 h). Strict sync is on by default: photos taken out of an album are removed locally (deletes are skipped after a partial read). No Google account access — it reads the album's public share page, which is undocumented and can break |
 
 ---
 
@@ -84,7 +85,7 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
   certificates** can be trusted per sync source (Immich / Google Photos) to
   reach servers with self-signed or private-CA certificates
 - **Configuration** — all settings exposed with per-section save buttons
-- **Media library** — thumbnail grid browser with video duration badges and transcode status
+- **Media library** — thumbnail grid browser with video duration badges and transcode status; rotate images (lossless EXIF rotation for JPEG, pixel rotation for other formats — swapped into the slideshow immediately), retry failed media, delete media
 - **Media upload** — upload photos/videos from any browser (phone gallery picker on iOS/Android, drag & drop on desktop); files land in `media/my_media/` and reach the slideshow within ~30s
 - **Immich management** — album selection, sync status, manual sync trigger
 - **Google Photos management** — shared-album connection test, sync status, manual sync trigger
@@ -92,6 +93,8 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 - **Network** — Wi-Fi scanning, connection management, AP mode status
 - **Display settings** — resolution info, sleep schedule
 - **Updates** — OTA update check and apply from GitHub releases (stable, beta, dev channels)
+- **Security** — optional dashboard password (salted hash, login lockout after failed attempts, configurable session timeout), device password for Samba sign-in (System → Security and Passwords), on-screen PIN with configurable unlock timeout
+- **Timezone & NTP** — timezone setting and NTP time sync for the frame's clock
 - **Captive portal** — PIN-gated Wi-Fi setup page served when AP fallback is active
 - **Auto-reconnect** — page reloads automatically when the backend restarts
 
@@ -106,7 +109,7 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 | **Config hot-reload** | mtime polling detects file changes; both backend and frontend reload without restart |
 | **Graceful degradation** | Never crash, never show a traceback — log errors and continue with available media |
 | **Quiet boot** | No kernel messages, no login prompt — display goes straight to the boot screen |
-| **Log rotation** | 5 log files, configurable log level applied to both processes |
+| **Log rotation** | Two rotating logs (one per process: `metixel-backend.log` / `metixel-frontend.log`), each 10 MB × 5 backups; level user-controlled (`system.log_level`) |
 | **Samba share** | Production: media folder only (`metixel-media`) |
 
 ---
@@ -116,9 +119,11 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 - **Unix domain socket** (SOCK_DGRAM) for backend → frontend real-time commands
 - **Commands**: next, prev, pause, resume, toggle_pause, switch_album, screen_on/off, show/dismiss message
 - **Frontend → backend** HTTP signal for slideshow-started (defers network checks until slideshow is running)
-- **MQTT client** — Home Assistant integration (publish state, receive next/prev/pause commands)
+- **MQTT client** — Home Assistant integration: publishes state and diagnostic sensors (CPU, memory, disk, temperature), receives next/prev/pause commands, optional Home Assistant MQTT Discovery (auto-adopted device with control buttons and a screen-power switch)
 - **HDMI-CEC** — respond to TV remote play/pause/stop events
 - **IR remote** — configurable via LIRC
+- **Keyboard** — enabled by default; keys assignable to commands via the web UI, with a learn mode that captures the next keypress
+- **Message overlay** — on-screen messages from the web UI or IPC, with persistent messages and a max-visible cap
 
 ---
 
@@ -141,7 +146,6 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 | **CPU memory** | `Texture(free_after_load=True)` releases CPU-side array after GPU upload |
 | **Batch processing** | Process media one file at a time in a subprocess that exits to release memory |
 | **Garbage collection** | `gc.collect()` called after large image processing |
-| **Swap** | 904MB swap file required on all models |
 | **Adaptive yield** | Sleep between image optimisations scales with 1-minute load average (0.05s → 1.0s) |
 
 ---

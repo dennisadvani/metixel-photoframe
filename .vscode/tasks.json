@@ -241,8 +241,9 @@
 			"label": "[Local] Release Finalize (tag main)",
 			"detail": "Tags main with the given version after the release PR has been merged in GitHub.",
 			"type": "shell",
-			"command": "./scripts/release.sh --finalize",
+			"command": "./scripts/release.sh",
 			"args": [
+				"--finalize",
 				"${input:finalizeVersion}"
 			],
 			"options": {
