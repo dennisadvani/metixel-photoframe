@@ -34,4 +34,4 @@ requests>=2.31
 # gracefully, but mypy resolves imports statically — without it mirrored here,
 # the type check fails with import-not-found on the cryptography imports and a
 # cascade of no-any-return where those (now Any) results are returned.
-cryptography>=41.0
+cryptography>=51.0.1

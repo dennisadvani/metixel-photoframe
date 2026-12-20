@@ -21,4 +21,4 @@ cec>=0.2.8
 # (System → Security → HTTPS) and outbound TLS trust (custom CA certs for
 # Immich / Google Photos).  Imported lazily by backend/ssl_manager.py so a
 # missing install degrades gracefully instead of crashing the backend.
-cryptography>=41.0
+cryptography>=51.0.1
