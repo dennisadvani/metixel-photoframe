@@ -25,6 +25,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from metixel.display.backend import DisplayBackend
+from metixel.display.overlay_element import OverlayElement
 from metixel.framing.layout import RenderPlan
 
 logger = logging.getLogger(__name__)
@@ -233,6 +234,36 @@ class TkBackend(DisplayBackend):
             self._rect(rect, plan.matte_colour)
         for rect in plan.moulding:
             self._rect(rect, "#000000")
+
+    def present_overlay(self, elements: list[OverlayElement]) -> None:
+        """Paint overlay elements above the frame.
+
+        Rects and text only — the layers that need them (messages, test
+        patterns) build only those.  An empty list clears the overlay, which
+        is how a dismissed message or a cleared test pattern leaves the
+        screen; the overlay is tagged separately from the ``frame`` tag so
+        ``present()`` repainting the slideshow does not wipe it.
+        """
+        if self._canvas is None:
+            return
+        self._canvas.delete("overlay")
+        for element in elements:
+            x, y, w, h = element.rect
+            if element.kind == "rect" and w > 0 and h > 0:
+                self._canvas.create_rectangle(
+                    x, y, x + w, y + h, fill=element.colour, outline="", tags="overlay"
+                )
+            elif element.kind == "text" and element.text:
+                self._canvas.create_text(
+                    x,
+                    y,
+                    text=element.text,
+                    fill=element.colour,
+                    font=("Helvetica", max(1, int(element.size))),
+                    anchor="nw",
+                    tags="overlay",
+                )
+            # Image elements need a loaded handle; no desktop layer uses them.
 
     def _rect(self, rect: tuple[float, float, float, float], colour: str) -> None:
         """Fill a plan rectangle with a ``#rrggbb`` colour."""

@@ -25,6 +25,8 @@ def send_control():
     """Send a real-time control command to the frontend via IPC.
 
     Accepts JSON: {"cmd": "next|prev|pause|resume|switch_album|screen_off|screen_on"}
+    Test patterns: {"cmd": "show_test_pattern", "args": {"pattern": "black"}}
+    or {"cmd": "clear_test_pattern"}.
     """
     ipc = current_app.config.get("METIXEL_IPC")
     data = get_body()
@@ -45,12 +47,27 @@ def send_control():
         "show_message",
         "dismiss_message",
         "dismiss_all_messages",
+        "show_test_pattern",
+        "clear_test_pattern",
     }
     if cmd not in valid_cmds:
         return jsonify_error(
             f"Unknown command: {cmd}. Valid: {sorted(valid_cmds)}",
             400,
         )
+
+    if cmd == "show_test_pattern":
+        # Validate here, before the message leaves the backend: the frontend
+        # would ignore an unknown pattern anyway, but a 400 names the valid
+        # keys so a bad request is debuggable from the dashboard.
+        from metixel.shared.test_patterns import TEST_PATTERN_NAMES, is_test_pattern
+
+        pattern = (data.get("args") or {}).get("pattern", "")
+        if not is_test_pattern(str(pattern)):
+            return jsonify_error(
+                f"Unknown test pattern: {pattern!r}. Valid: {list(TEST_PATTERN_NAMES)}",
+                400,
+            )
 
     if cmd in ("screen_on", "screen_off"):
         # Screen-power goes through the daemon choke-point so the flag, the

@@ -765,6 +765,96 @@ button:focus-visible {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+   Test Patterns (Playback card)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.test-pattern-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 0.75rem;
+}
+
+.test-pattern-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding: 0.6rem;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.test-pattern-tile:hover {
+    border-color: var(--border-light);
+}
+
+.test-pattern-tile.is-active {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 1px var(--primary);
+    color: var(--text);
+}
+
+.test-pattern-preview {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    overflow: hidden;
+}
+
+.test-pattern-preview--black {
+    background: #000000;
+}
+
+.test-pattern-preview--grey50 {
+    background: #808080;
+}
+
+.test-pattern-preview--white {
+    background: #ffffff;
+}
+
+.test-pattern-preview--grid {
+    background: #000000;
+    background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.9) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.9) 1px, transparent 1px);
+    background-size: 10% 10%;
+}
+
+.test-pattern-preview--colour-bars {
+    background: linear-gradient(
+        to right,
+        #808080 0 14.28%, #ffff00 14.28% 28.57%, #00ffff 28.57% 42.86%,
+        #00ff00 42.86% 57.14%, #ff00ff 57.14% 71.43%, #ff0000 71.43% 85.71%,
+        #0000ff 85.71% 100%
+    );
+}
+
+.test-pattern-preview--grey-ramp {
+    background: linear-gradient(
+        to right,
+        #000000, #1c1c1c, #383838, #555555, #717171, #8e8e8e,
+        #aaaaaa, #c6c6c6, #e3e3e3, #ffffff
+    );
+}
+
+.test-pattern-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+
+.test-pattern-action {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
    Info Grid (Updates card, version rows)
    ═══════════════════════════════════════════════════════════════════════════ */
 

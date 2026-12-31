@@ -15,7 +15,7 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png">
     <link rel="manifest" href="/static/favicon/site.webmanifest">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@400&display=swap">
-    <link rel="stylesheet" href="/static/css/dashboard.css?v=58">
+    <link rel="stylesheet" href="/static/css/dashboard.css?v=59">
 </head>
 <body>
     <!-- Navigation Drawer Backdrop -->
@@ -1048,10 +1048,57 @@
                     <div id="ddc-controls" class="hidden"></div>
                 </div>
 
+ <div id="card-test-patterns" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
+                    <div class="flex items-center gap-2.5">
+                        <span class="w-1 h-[1.1em] bg-primary rounded-sm" aria-hidden="true"></span>
+                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">Test Patterns</h2>
+                        <span class="text-[0.65rem] uppercase tracking-[0.14em] text-text-muted ml-auto">Playback</span>
+                    </div>
+                    <div class="mt-5 border-t border-border/60"></div>
+                    <p class="text-text-muted text-[0.76rem] leading-relaxed mb-4">Show a full-screen pattern on the frame to check brightness, contrast, geometry and colour. The slideshow pauses while a pattern is shown — tap <strong>Resume slideshow</strong> when you&rsquo;re done.</p>
+                    <div class="test-pattern-grid">
+                        <button type="button" class="test-pattern-tile" data-pattern="black" aria-pressed="false">
+                            <span class="test-pattern-preview test-pattern-preview--black" aria-hidden="true"></span>
+                            <span class="test-pattern-label">Black</span>
+                            <span class="test-pattern-action">Show on frame</span>
+                        </button>
+                        <button type="button" class="test-pattern-tile" data-pattern="grey50" aria-pressed="false">
+                            <span class="test-pattern-preview test-pattern-preview--grey50" aria-hidden="true"></span>
+                            <span class="test-pattern-label">50% Grey</span>
+                            <span class="test-pattern-action">Show on frame</span>
+                        </button>
+                        <button type="button" class="test-pattern-tile" data-pattern="white" aria-pressed="false">
+                            <span class="test-pattern-preview test-pattern-preview--white" aria-hidden="true"></span>
+                            <span class="test-pattern-label">White</span>
+                            <span class="test-pattern-action">Show on frame</span>
+                        </button>
+                        <button type="button" class="test-pattern-tile" data-pattern="grid" aria-pressed="false">
+                            <span class="test-pattern-preview test-pattern-preview--grid" aria-hidden="true"></span>
+                            <span class="test-pattern-label">Grid</span>
+                            <span class="test-pattern-action">Show on frame</span>
+                        </button>
+                        <button type="button" class="test-pattern-tile" data-pattern="colour_bars" aria-pressed="false">
+                            <span class="test-pattern-preview test-pattern-preview--colour-bars" aria-hidden="true"></span>
+                            <span class="test-pattern-label">Colour Bars</span>
+                            <span class="test-pattern-action">Show on frame</span>
+                        </button>
+                        <button type="button" class="test-pattern-tile" data-pattern="grey_ramp" aria-pressed="false">
+                            <span class="test-pattern-preview test-pattern-preview--grey-ramp" aria-hidden="true"></span>
+                            <span class="test-pattern-label">Grey Ramp</span>
+                            <span class="test-pattern-action">Show on frame</span>
+                        </button>
+                    </div>
+                    <div class="mt-5 pt-3 border-t border-border/60 flex justify-end">
+                        <button id="btn-clear-test-pattern" class="btn--secondary" type="button" disabled>
+                            <span class="material-symbols-outlined" style="font-size:1em;vertical-align:middle">play_circle</span> Resume slideshow
+                        </button>
+                    </div>
+                </div>
+
  <div id="card-time" class="bg-surface border border-border rounded-card p-6 mb-4 shadow transition-colors hover:border-border-light">
                     <div class="flex items-center gap-2.5">
                         <span class="w-1 h-[1.1em] bg-primary rounded-sm" aria-hidden="true"></span>
-                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">Time</h2>
+                        <h2 class="text-[0.95rem] font-semibold tracking-tight text-white">Time and Display Sleep</h2>
                         <span class="text-[0.65rem] uppercase tracking-[0.14em] text-text-muted ml-auto">Clock</span>
                     </div>
                     <div class="mt-5 border-t border-border/60"></div>
@@ -1991,6 +2038,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=98"></script>
+    <script type="module" src="/static/js/main.js?v=99"></script>
 </body>
 </html>

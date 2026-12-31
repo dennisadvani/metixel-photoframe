@@ -37,6 +37,9 @@ class OverlayLayer(ABC):
     Z_MESSAGES = 0.01  # System pop-up messages
     Z_WIDGETS = 0.02  # Persistent widgets (clock, weather, etc.)
     Z_VIDEO = 0.03  # Video overlay (future)
+    # Test patterns cover the slideshow (and the boot screen), but sit behind
+    # the curtain (z=-1.0): a restart must still be able to black the panel.
+    Z_TEST_PATTERNS = -0.5
 
     def __init__(self, name: str, z_base: float) -> None:
         self._name = name

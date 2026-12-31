@@ -27,6 +27,8 @@ class ControlMessage:
 
     # "next", "prev", "pause", "resume", "toggle_pause",
     # "switch_album", "screen_off", "screen_on",
+    # "show_test_pattern" (args: {"pattern": <key from shared.test_patterns>}),
+    # "clear_test_pattern",
     # "show_item" (args: {"id": <media id>, "path": <original path>})
     cmd: str
     args: dict[str, Any] = field(default_factory=dict)

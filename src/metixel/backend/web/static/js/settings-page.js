@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Metixel Photoframe Contributors
 
 /**
- * Settings page module. Playback page (slideshow / video / display / time / DDC monitor control) + optimisation page settings, plus timezone/NTP helpers and watch-path helpers shared with the Sources page.
+ * Settings page module. Playback page (slideshow / video / display / time / DDC monitor control / test patterns) + optimisation page settings, plus timezone/NTP helpers and watch-path helpers shared with the Sources page.
  */
 
 import {
@@ -19,6 +19,7 @@ import {
 } from "./core.js";
 
 import { bindDdcControls, loadDdcControls } from "./ddc-controls.js";
+import { bindTestPatterns } from "./test-patterns.js";
 
     function _toggleTranscodeSettings(enabled) {
         var el = document.getElementById("transcode-settings");
@@ -913,6 +914,9 @@ import { bindDdcControls, loadDdcControls } from "./ddc-controls.js";
 
             // Monitor Control (DDC/CI) card — bind once
             bindDdcControls();
+
+            // Test Patterns card — bind once
+            bindTestPatterns();
         }
 
         await loadDdcControls();

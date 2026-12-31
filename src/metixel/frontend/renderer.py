@@ -283,6 +283,14 @@ class FrontendRenderer:
         self._boot_layer = BootLayer()
         self._overlay.add_layer(self._boot_layer)
         self._overlay.add_layer(MessageLayer())
+        # Test patterns (Playback card): full-screen diagnostics, behind the
+        # curtain so a restart can still black the panel.  Kept on self so the
+        # IPC handler can show/clear it and pause the slideshow underneath.
+        from metixel.frontend.overlay.test_pattern_layer import TestPatternLayer
+
+        self._test_pattern_layer = TestPatternLayer()
+        self._overlay.add_layer(self._test_pattern_layer)
+        self._test_pattern_paused_slideshow = False
         # Registered LAST and at a z below the boot screen, so it sits in front of
         # every other layer.  It has to outrank the boot screen in particular:
         # that is what is most likely to be on screen when a restart lands during
@@ -1110,6 +1118,23 @@ class FrontendRenderer:
         elif msg.cmd == "screen_on":
             if self._backend:
                 self._backend.display_power(True)
+        elif msg.cmd == "show_test_pattern":
+            layer = getattr(self, "_test_pattern_layer", None)
+            if layer is not None and layer.show_pattern(str(msg.args.get("pattern", ""))):
+                # Pause the slideshow underneath so a video does not keep
+                # decoding behind a field the user is inspecting.  Remember
+                # that *we* paused it, so clearing the pattern resumes only
+                # a slideshow that was playing when the pattern was shown.
+                if not self._test_pattern_paused_slideshow and not self._presentation.paused:
+                    self._presentation.pause()
+                    self._test_pattern_paused_slideshow = True
+            else:
+                logger.warning("Test pattern request ignored: %r", msg.args.get("pattern"))
+        elif msg.cmd == "clear_test_pattern":
+            layer = getattr(self, "_test_pattern_layer", None)
+            if layer is not None and layer.clear() and self._test_pattern_paused_slideshow:
+                self._test_pattern_paused_slideshow = False
+                self._presentation.resume()
         elif msg.cmd == "switch_album":
             album_id = msg.args.get("album_id", "")
             self._presentation.switch_album(album_id)
