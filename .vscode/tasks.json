@@ -241,8 +241,9 @@
 			"label": "[Local] Release Finalize (tag main)",
 			"detail": "Tags main with the given version after the release PR has been merged in GitHub.",
 			"type": "shell",
-			"command": "./scripts/release.sh --finalize",
+			"command": "./scripts/release.sh",
 			"args": [
+				"--finalize",
 				"${input:finalizeVersion}"
 			],
 			"options": {
@@ -256,7 +257,7 @@
 		},
 		{
 			"label": "[Pi] Sync Code (scp)",
-			"detail": "Rsyncs this whole checkout to the selected Pi (excludes .git/.venv/caches), replaces /opt/metixel/releases/vscode_dev with it, then flips the /opt/metixel/live symlink to vscode_dev. The dev build then appears as a roll-back/roll-forward target in the Metixel UI. Requires passwordless sudo on the Pi.",
+			"detail": "Rsyncs src/metixel/ to the selected Pi (excludes caches), then installs it into /opt/metixel/live/src/metixel via sudo rsync. Requires passwordless sudo on the Pi.",
 			"type": "shell",
 			"command": ".vscode/sync-to-pi.sh ${input:piHost}",
 			"options": {
@@ -274,7 +275,7 @@
 		},
 		{
 			"label": "[Pi] Sync + Restart All (scp)",
-			"detail": "Syncs the checkout to releases/vscode_dev (flipping live to it), then restarts both backend and frontend on the selected Pi.",
+			"detail": "Syncs code, then restarts both backend and frontend on the selected Pi.",
 			"dependsOn": [
 				"[Pi] Sync Code (scp)"
 			],
@@ -302,7 +303,7 @@
 		},
 		{
 			"label": "[Pi] Sync + Restart Backend (scp)",
-			"detail": "Syncs the checkout to releases/vscode_dev (flipping live to it), then restarts only the backend on the selected Pi.",
+			"detail": "Syncs code, then restarts only the backend on the selected Pi.",
 			"dependsOn": [
 				"[Pi] Sync Code (scp)"
 			],
@@ -372,6 +373,51 @@
 			},
 			"group": {
 				"kind": "test"
+			},
+			"presentation": {
+				"reveal": "always",
+				"clear": true
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "[Pi] Run Netboot Rig Suite",
+			"detail": "Runs the full testing/pi suite against the physical netboot rig from this workstation: three scenario tree swaps + real OTA + bootstrap install + smart-plug power cycles (long-running, 1.5-3 h). Prompts for sudo first, then to select the target Pi (piHost picker, passed as --pi-host, overriding PI_HOST in testing/pi/.env), then to select the scenario A (new) and B (old) images from the NAS deploy dir and the scenario C bootstrap channel (dev = dev branch with unreleased fixes, e.g. the Mesa/EGL shim; stable/beta = releases). Any selection can be pre-set instead: --image-new / --image-old / --bootstrap-channel / --ota-target / --pi-host (see testing/pi/run_suite.py --help). Full output is saved to /tmp/metixel-pi-suite.log.",
+			"type": "shell",
+			"command": "sudo -v && ${workspaceFolder}/.venv/bin/python -m testing.pi.run_suite --pi-host ${input:piHost}",
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"group": {
+				"kind": "test"
+			},
+			"presentation": {
+				"reveal": "always",
+				"clear": true
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "[Pi] Netboot Pi With Image",
+			"detail": "Swaps the NAS netboot tree to a chosen pi-gen image and power-cycles the Pi so it netboots from it (TFTP + NFS root) — no SD card touched. Prompts for sudo (loop-mount + root rsync), then to select the target Pi (piHost picker, passed as --pi-host, overriding PI_HOST in testing/pi/.env), then pick an image from the deploy dir or pass one ('new'/'old'/'vanilla'/substring/path). Other rig details live in testing/pi/.env.",
+			"type": "shell",
+			"command": "sudo -v && ${workspaceFolder}/.venv/bin/python -m testing.pi.netboot_image --pi-host ${input:piHost}",
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"presentation": {
+				"reveal": "always",
+				"clear": true
+			},
+			"problemMatcher": []
+		},
+		{
+			"label": "[Pi] Shut Down + Power Off",
+			"detail": "Rig Pi only — the target comes from testing/pi/.env, not the picker. Cleanly shuts the Pi down over SSH (systemd syncs and unmounts the NFS root), waits for it to stop answering, then cuts mains power via the Tasmota smart plug (MAC-verified first) — a halted Pi keeps its power rails live, so the plug is what actually turns it off. Idempotent: an already-off device goes straight to the plug. Power it back up with '[Pi] Netboot Pi With Image' (it power-cycles through the same plug, so it works from a powered-off state).",
+			"type": "shell",
+			"command": "${workspaceFolder}/.venv/bin/python -m testing.pi.power_off",
+			"options": {
+				"cwd": "${workspaceFolder}"
 			},
 			"presentation": {
 				"reveal": "always",

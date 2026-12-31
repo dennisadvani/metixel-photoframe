@@ -66,16 +66,19 @@ libqt6waylandclient6
 #                     through V4L2 stateless (/dev/video19, DMABuf in and out).
 #                     Note a Pi 5 has NO H.264 hardware decoder at all, which is
 #                     why the pipeline re-encodes to a per-board codec profile.
-#   qml6-module-*   - the QML modules Frame.qml imports: qtquick for the items
-#                     themselves, qtquick-shapes for ShapePath (the mat ring).
-#                     qtquick-effects is installed for MultiEffect but is
-#                     deliberately NOT used for blur — production blurs offline in
-#                     ambient_blur.py and blits a pre-blurred JPEG.
+#   qml6-module-*   - the QML modules Frame.qml imports: qtquick (items),
+#                     qtquick-window (QtQuick.Window) and qtmultimedia
+#                     (QtMultimedia / VideoOutput).  qtquick-shapes and
+#                     qtquick-effects are installed for ShapePath / MultiEffect
+#                     but are deliberately NOT used for blur — production blurs
+#                     offline in ambient_blur.py and blits a pre-blurred JPEG.
 #   libqt6quick6 / libqt6multimedia6 - the native libraries behind them.
 python3-pyside6.qtquick
-python3-pyside6.qml
+python3-pyside6.qtqml
 python3-pyside6.qtmultimedia
 qml6-module-qtquick
+qml6-module-qtquick-window
+qml6-module-qtmultimedia
 qml6-module-qtquick-shapes
 qml6-module-qtquick-effects
 libqt6quick6
