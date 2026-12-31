@@ -152,6 +152,34 @@ class TestCapture:
         env["EXTRA"] = "1"
         assert "EXTRA" not in wayland_env()
 
+    def test_wayland_env_honours_inherited_runtime_dir_and_display(self, monkeypatch) -> None:
+        """An inherited XDG_RUNTIME_DIR / WAYLAND_DISPLAY is used as-is."""
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1234")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-7")
+        env = wayland_env()
+        assert env["XDG_RUNTIME_DIR"] == "/run/user/1234"
+        assert env["WAYLAND_DISPLAY"] == "wayland-7"
+
+    def test_wayland_env_discovers_the_socket_present(self, monkeypatch, tmp_path: Path) -> None:
+        """No hardcoded wayland-0: pick the socket cage actually created."""
+        import socket
+
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setattr("metixel.display.hardware._runtime_dir", lambda: str(tmp_path))
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(tmp_path / "wayland-1"))
+            assert wayland_env()["WAYLAND_DISPLAY"] == "wayland-1"
+        finally:
+            sock.close()
+
+    def test_wayland_env_derives_runtime_dir_from_uid(self, monkeypatch) -> None:
+        """Without an inherited runtime dir, derive /run/user/<uid>."""
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.setattr("os.getuid", lambda: 4242)
+        assert wayland_env()["XDG_RUNTIME_DIR"] == "/run/user/4242"
+
     # -- Failure modes: all reported, none raised ---------------------------
 
     def test_nonzero_exit_is_reported(self, grim, tmp_path: Path) -> None:

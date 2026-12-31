@@ -70,18 +70,28 @@ class TestTailFile:
 
 class TestRecentLogs:
     def test_reads_from_ring_buffer(self, client):
+        """Production shape: the buffer is attached to the ROOT logger only.
+
+        ``__main__._setup_logging`` attaches it there alone (attaching it to
+        both root and ``metixel`` double-captures every record via
+        propagation).  A lookup that only inspected the ``metixel`` logger
+        therefore missed the buffer entirely and the Logs card fell back to
+        the on-disk files, which are empty under the default
+        ``log_level: NONE``.
+        """
         from metixel.shared.log_buffer import LogRingBuffer
 
+        root = logging.getLogger()
         logger = logging.getLogger("metixel")
         # The root logger defaults to WARNING, which would drop INFO records
         # before they reach the ring buffer — enable DEBUG for the test.
-        logger.setLevel(logging.DEBUG)
+        root.setLevel(logging.DEBUG)
         buf = LogRingBuffer(capacity=100)
         buf.setLevel(logging.DEBUG)
         # Mirror production (__main__ attaches a formatter) so entries carry
         # a formatted timestamp.
         buf.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-        logger.addHandler(buf)
+        root.addHandler(buf)
         try:
             logger.info("hello from web test")
             resp = client.get("/api/logs/recent")
@@ -90,6 +100,26 @@ class TestRecentLogs:
             assert data["total"] >= 1
             messages = [entry.get("message") for entry in data["logs"]]
             assert "hello from web test" in messages
+        finally:
+            root.removeHandler(buf)
+            root.setLevel(logging.WARNING)
+
+    def test_reads_from_ring_buffer_attached_to_metixel_logger(self, client):
+        """A buffer attached to a named logger is found too (lookup walks all)."""
+        from metixel.shared.log_buffer import LogRingBuffer
+
+        logger = logging.getLogger("metixel")
+        logger.setLevel(logging.DEBUG)
+        buf = LogRingBuffer(capacity=100)
+        buf.setLevel(logging.DEBUG)
+        buf.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logger.addHandler(buf)
+        try:
+            logger.info("metixel-attached hello")
+            resp = client.get("/api/logs/recent")
+            assert resp.status_code == 200
+            messages = [entry.get("message") for entry in json.loads(resp.data)["logs"]]
+            assert "metixel-attached hello" in messages
         finally:
             logger.removeHandler(buf)
             logger.setLevel(logging.NOTSET)

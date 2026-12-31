@@ -30,14 +30,21 @@ _LEGACY_LOG_NAME = "metixel.log"
 
 
 def _read_from_ring_buffer(count: int = 200) -> list[dict]:
-    """Read recent log entries from the in-memory ring buffer."""
-    root = logging.getLogger("metixel")
-    for handler in root.handlers:
-        # Import here to avoid circular import at module level
-        from metixel.shared.log_buffer import LogRingBuffer  # noqa: PLC0415
+    """Read recent log entries from the in-memory ring buffer.
 
-        if isinstance(handler, LogRingBuffer):
-            return handler.get_recent(count)
+    The buffer is attached to the ROOT logger in production
+    (``__main__._setup_logging`` attaches it there only, so a record is not
+    captured twice via propagation), so looking only at the ``metixel``
+    logger's handlers always missed it and the Logs card fell back to the
+    on-disk files — which are empty under the default ``log_level: NONE``,
+    leaving the card permanently blank.  ``logging_setup.ring_buffer()``
+    walks every logger and finds the buffer wherever it is attached.
+    """
+    from metixel.shared import logging_setup  # noqa: PLC0415
+
+    buffer = logging_setup.ring_buffer()
+    if buffer is not None:
+        return buffer.get_recent(count)
     return []
 
 

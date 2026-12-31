@@ -7,6 +7,7 @@
 
 import {
     apiGet,
+    apiLastError,
     apiPost,
     apiPut,
     confirmDialog,
@@ -483,11 +484,12 @@ import { loadHttpsCard } from "./ssl-page.js";
                     if (shot && shot.status === "ok") {
                         showToast("Screenshot saved: " + shot.file, "success", 5000);
                     } else {
-                        // The route's own error text (e.g. "grim is not
-                        // installed on this device") is logged rather than
-                        // returned: the shared API layer discards the body of a
-                        // non-2xx response, so it cannot reach a toast.
-                        showToast("Screenshot failed — see the Logs card below.", "error", 6000);
+                        // The shared API layer returns null on a non-2xx
+                        // response, but it retains the body's ``message``
+                        // (e.g. "grim is not installed on this device") in
+                        // apiLastError() — surface it instead of sending the
+                        // user to a Logs card that may itself be empty.
+                        showToast("Screenshot failed: " + (apiLastError() || "unknown error"), "error", 6000);
                     }
                 } finally {
                     restoreShot();

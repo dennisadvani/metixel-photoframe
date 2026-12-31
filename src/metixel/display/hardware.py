@@ -23,6 +23,7 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from metixel.shared.platform import is_raspberry_pi, read_vcgencmd_mem, read_vcgencmd_mem_str
@@ -32,27 +33,49 @@ logger = logging.getLogger(__name__)
 #: Path to the wlr-randr binary (wlroots/Wayland compositors).
 _WLR_BIN = "/usr/bin/wlr-randr"
 
-#: Minimal environment for wlr-randr subprocesses — avoids DISPLAY=:0
-#: (XWayland) conflicts and missing runtime-dir/HOME vars.
-_WLR_ENV: dict[str, str] = {
-    "WAYLAND_DISPLAY": "wayland-0",
-    "XDG_RUNTIME_DIR": "/run/user/1000",
-    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-    "HOME": os.environ.get("HOME", "/home/pi"),
-}
+
+def _runtime_dir() -> str:
+    """The runtime dir holding cage's Wayland socket.
+
+    Honours an inherited ``XDG_RUNTIME_DIR`` (the cage unit sets one), and
+    otherwise derives it from the *actual* uid.  Hardcoding ``/run/user/1000``
+    assumed ``pi`` is uid 1000; on a frame where the account differs, every
+    Wayland client the backend starts fails with ``failed to create display``
+    while the same command works over SSH, which looks like a broken tool
+    rather than a wrong path.
+    """
+    inherited = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if inherited:
+        return inherited
+    try:
+        uid = os.getuid()
+    except AttributeError:  # non-POSIX (desktop dev)
+        return "/run/user/1000"
+    return f"/run/user/{uid}"
 
 
-#: Merged in when adopting the 2.0.0 renderer: `display/screenshot.py` (the
-#: dashboard's "Take Screenshot" button, which shells out to `grim`) imports
-#: `wayland_env` from this module, and 1.2.6's hardware.py did not define it.
-#:
-#: NOTE: `_WLR_ENV` above is 1.2.6's own — do not add a second copy. A duplicate
-#: is silently valid Python (it just rebinds the name), so only mypy's
-#: ``no-redef`` catches it.
-#:
-#: The rest of 1.2.6's hardware.py is deliberately KEPT rather than replaced: its
-#: DisplayPower connector-selection and latched-wake logic is what
-#: test_display_power.py pins, and pyside6's copy had regressed it.
+def _discover_wayland_display(runtime_dir: str) -> str:
+    """The ``WAYLAND_DISPLAY`` name for the socket actually present.
+
+    An inherited name wins.  Otherwise prefer ``wayland-0`` when its socket
+    exists, then any other ``wayland-*`` socket in the runtime dir (cage
+    picks the next free name if ``wayland-0`` is taken), and fall back to
+    ``wayland-0`` when no socket is present yet so callers still attempt the
+    call and report the compositor's own error.
+    """
+    inherited = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if inherited:
+        return inherited
+    root = Path(runtime_dir)
+    if (root / "wayland-0").is_socket():
+        return "wayland-0"
+    try:
+        candidates = sorted(p.name for p in root.glob("wayland-*") if p.is_socket())
+    except OSError:
+        candidates = []
+    return candidates[0] if candidates else "wayland-0"
+
+
 def wayland_env() -> dict[str, str]:
     """Return the minimal environment for talking to cage's Wayland socket.
 
@@ -60,12 +83,21 @@ def wayland_env() -> dict[str, str]:
     ``wlr-randr`` (display mode and DPMS) and ``grim`` (screenshots).  The
     backend service is not started by the cage unit, so it inherits no
     ``WAYLAND_DISPLAY`` of its own — supplying one explicitly is what lets it
-    reach the socket at ``/run/user/1000/wayland-0`` however it was launched.
+    reach the socket however it was launched.
 
-    A copy is returned, so a caller can add variables without mutating the
-    module default.
+    Discovered at call time, not import time: the backend starts before cage,
+    so the socket may not exist when this module is first imported, and the
+    runtime dir / display name must be resolved against what is on disk now.
+
+    A fresh dict is returned on every call, so a caller can add variables
+    without mutating shared state.
     """
-    return dict(_WLR_ENV)
+    return {
+        "WAYLAND_DISPLAY": _discover_wayland_display(_runtime_dir()),
+        "XDG_RUNTIME_DIR": _runtime_dir(),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/home/pi"),
+    }
 
 
 #: Map a clockwise rotation in degrees to the wlr-randr ``--transform`` value.
@@ -257,7 +289,7 @@ class WlrOutput:
                 [_WLR_BIN, "--json"],
                 capture_output=True,
                 timeout=5,
-                env=_WLR_ENV,
+                env=wayland_env(),
             )
             if result.returncode != 0:
                 logger.warning(
@@ -317,7 +349,7 @@ class WlrOutput:
                 [_WLR_BIN, "--json"],
                 capture_output=True,
                 timeout=5,
-                env=_WLR_ENV,
+                env=wayland_env(),
             )
             if result.returncode != 0:
                 logger.warning(
@@ -383,7 +415,7 @@ class WlrOutput:
                 cmd,
                 capture_output=True,
                 timeout=5,
-                env=_WLR_ENV,
+                env=wayland_env(),
             )
             if result.returncode == 0:
                 logger.info(
@@ -423,7 +455,7 @@ class WlrOutput:
                 cmd,
                 capture_output=True,
                 timeout=5,
-                env=_WLR_ENV,
+                env=wayland_env(),
             )
             if result.returncode == 0:
                 return True
@@ -441,7 +473,7 @@ class WlrOutput:
                         [_WLR_BIN, "--output", new_output, "--on" if on else "--off"],
                         capture_output=True,
                         timeout=5,
-                        env=_WLR_ENV,
+                        env=wayland_env(),
                     )
                     return retry.returncode == 0
             return False
@@ -470,7 +502,7 @@ class WlrOutput:
                 [_WLR_BIN, "--json"],
                 capture_output=True,
                 timeout=5,
-                env=_WLR_ENV,
+                env=wayland_env(),
             )
             if result.returncode != 0:
                 return
@@ -497,7 +529,7 @@ class WlrOutput:
                     [_WLR_BIN, "--output", name, "--off"],
                     capture_output=True,
                     timeout=5,
-                    env=_WLR_ENV,
+                    env=wayland_env(),
                 )
             except Exception:
                 logger.warning("Failed to disable phantom output %s", name, exc_info=True)
