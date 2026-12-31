@@ -1251,6 +1251,9 @@ class QmlBackend(DisplayBackend):
         if rotation % 360 not in (0, 90, 180, 270):
             logger.warning("Ignoring unusable display rotation %r", rotation)
             return
+        # The guard above checks the normalised value, so forward it too —
+        # wlr-randr expects 0/90/180/270, not 450 or -90.
+        rotation %= 360
         try:
             applied = self._wlr().set_mode(rotation=rotation)
         except Exception:  # noqa: BLE001 - startup must not fail on this

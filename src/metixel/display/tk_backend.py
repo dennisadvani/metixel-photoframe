@@ -57,6 +57,10 @@ class TkBackend(DisplayBackend):
         self._photo_cache: dict[tuple[Any, int, int], ImageTk.PhotoImage] = {}
         self._texture_counter: int = 0
         self._frame_delay_ms: int = 33  # ~30 FPS
+        # Initialised here, not only in create(): pending_pause() is read by
+        # the renderer before the backend has created its window, and reading
+        # an unset flag raised AttributeError instead of reporting "no pause".
+        self._pending_pause: bool = False
 
     # -- Properties ----------------------------------------------------------
 
@@ -130,7 +134,6 @@ class TkBackend(DisplayBackend):
         self._root.protocol("WM_DELETE_WINDOW", self._stop)
 
         self._running = True
-        self._pending_pause: bool = False  # Flag set by spacebar
         logger.info("TkBackend created: %dx%d @ %d FPS", self._w, self._h, fps_limit)
 
     def destroy(self) -> None:

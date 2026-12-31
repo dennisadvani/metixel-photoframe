@@ -14,7 +14,7 @@ const INFO_IDS = [
     "info-os-release",
     "info-kernel",
     "info-python",
-    "info-pi3d",
+    "info-qt",
     "info-gpu-mem",
     "info-drm-driver",
     "info-hostname",

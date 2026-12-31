@@ -9,6 +9,7 @@ Critical for memory-constrained Phase 1 hardware (Pi Zero 2 W: 512MB).
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -78,6 +79,27 @@ def _wrap_worker_cmd(worker_cmd: list[str]) -> list[str]:
         ] + worker_cmd
     # cpulimit not available — nice only (scheduling hint, no hard cap)
     return ["nice", "-n", "19"] + worker_cmd
+
+
+def _parse_worker_output(stdout: str) -> dict | None:
+    """Return the worker's JSON result from *stdout*, or ``None``.
+
+    cpulimit prints "Process NNNN detected" before the worker's output and
+    "Exiting..." after it, so the JSON is neither necessarily the first nor
+    the last line.  Take the first line that parses as a JSON object instead
+    of guessing a position: taking the first line failed whenever cpulimit
+    spoke first, and taking the last failed whenever it spoke last.
+    """
+    for line in stdout.splitlines():
+        if not line.strip().startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 # ── ImageProcessor ───────────────────────────────────────────────────────
@@ -173,7 +195,6 @@ class ImageProcessor:
         Returns a MediaItem with paths to the cached version, or None on failure.
         Corrupt/unreadable images are automatically deleted.
         """
-        import json
         import subprocess
         import sys
 
@@ -244,24 +265,33 @@ class ImageProcessor:
                 timeout=120,
             )
 
-            # Parse JSON output from the worker.
-            # cpulimit prints "Process NNNN detected\n" to stdout
-            # BEFORE the worker's output, so we take only the last
-            # non-empty line (the worker's JSON).
-            try:
-                stdout_lines = [line for line in result.stdout.strip().splitlines() if line.strip()]
-                # The worker's JSON is the first line; cpulimit noise
-                # ("Process NNNN detected") comes after it.
-                json_line = stdout_lines[0] if stdout_lines else result.stdout
-                data = json.loads(json_line)
-            except (json.JSONDecodeError, IndexError):
-                logger.error(
-                    "Worker returned invalid JSON for %s (rc=%d, stderr=%r, stdout=%r)",
-                    source_path.name,
-                    result.returncode,
-                    result.stderr[:200] if result.stderr else "",
-                    result.stdout[:200] if result.stdout else "",
-                )
+            # Parse JSON output from the worker (see _parse_worker_output
+            # for why the JSON line cannot be assumed first or last).
+            data = _parse_worker_output(result.stdout)
+            if data is None:
+                # No JSON at all and a clean exit means the *wrapper* died,
+                # not the worker: a backend restart (systemd stops the whole
+                # cgroup) kills cpulimit mid-flight, leaving only its
+                # "Process detected / Exiting..." chatter.  A genuine worker
+                # failure exits 1/2 or prints an error JSON, so this case is
+                # a transient restart race — the file is re-queued on the
+                # next scan — not a defect worth an ERROR.
+                if result.returncode == 0 and not any(
+                    line.strip().startswith("{") for line in result.stdout.splitlines()
+                ):
+                    logger.warning(
+                        "Worker produced no output for %s (rc=0 — likely killed "
+                        "by a restart); will retry on next scan",
+                        source_path.name,
+                    )
+                else:
+                    logger.error(
+                        "Worker returned invalid JSON for %s (rc=%d, stderr=%r, stdout=%r)",
+                        source_path.name,
+                        result.returncode,
+                        result.stderr[:200] if result.stderr else "",
+                        result.stdout[:200] if result.stdout else "",
+                    )
                 return None
 
             status = data.get("status", "error")

@@ -51,15 +51,18 @@ class TestTheCompositorIsAskedToRotate:
 
         assert wlr.calls == [{"rotation": 90}], "the compositor must be told to rotate"
 
-    @pytest.mark.parametrize("rotation", [0, 90, 180, 270, 360])
-    def test_every_supported_value_is_passed_through(self, rotation: int) -> None:
+    @pytest.mark.parametrize(
+        "rotation,expected", [(0, 0), (90, 90), (180, 180), (270, 270), (360, 0)]
+    )
+    def test_every_supported_value_is_passed_through(self, rotation: int, expected: int) -> None:
         backend = QmlBackend()
         wlr = _RecordingWlr()
         backend._wlr_output = wlr
 
         backend._apply_rotation(rotation)
 
-        assert wlr.calls == [{"rotation": rotation}]
+        # Normalised: wlr-randr wants 0/90/180/270, not 360.
+        assert wlr.calls == [{"rotation": expected}]
 
     def test_an_unsupported_angle_is_refused_rather_than_guessed(self) -> None:
         """45° would land on ``--transform normal`` in silence, i.e. no rotation."""

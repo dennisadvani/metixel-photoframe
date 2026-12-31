@@ -349,6 +349,10 @@ preflight_host
 # recorded in FAILED_SUITES instead; the exit status is decided at the end.
 run_suite "Smoke test (running backend/frontend stack)" \
     test_smoke.py || true
+run_suite "QML renderer features (Qt stack, ambient round-trip, test patterns, screenshots)" \
+    test_qml_features.py || true
+run_suite "Display rotation (panel rotation applies after restart)" \
+    test_display_rotation.py || true
 run_suite "Core-experience tests (media scan, slideshow advance, rotate/show-now, config persistence)" \
     test_media.py test_rotate_show.py test_config.py || true
 run_suite "Immich sync test" \

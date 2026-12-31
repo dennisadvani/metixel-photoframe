@@ -157,10 +157,13 @@ def test_ddc_brightness_read_write_roundtrip(ddc_available: dict) -> None:
     original = before["current"]
     maximum = before.get("maximum") or 100
 
+    # Pick a target that differs from the current value so the write is
+    # provable: the preferred test value, or a step away from it if the
+    # monitor already sits there (e.g. left by an earlier run).
     target = min(_BRIGHTNESS_TEST, maximum)
-    assert target != before["current"], (
-        f"brightness already at test value ({target}) — cannot prove a write"
-    )
+    if target == before["current"]:
+        target = before["current"] + 10 if before["current"] < maximum else before["current"] - 10
+    assert target != before["current"]
 
     try:
         written = _api_put(f"/api/ddc/vcp/{VCP_BRIGHTNESS:02X}", {"value": target})
@@ -193,10 +196,13 @@ def test_ddc_contrast_read_write_roundtrip(ddc_available: dict) -> None:
     original = before["current"]
     maximum = before.get("maximum") or 100
 
+    # Pick a target that differs from the current value so the write is
+    # provable: the preferred test value, or a step away from it if the
+    # monitor already sits there (e.g. left by an earlier run).
     target = min(_CONTRAST_TEST, maximum)
-    assert target != before["current"], (
-        f"contrast already at test value ({target}) — cannot prove a write"
-    )
+    if target == before["current"]:
+        target = before["current"] + 10 if before["current"] < maximum else before["current"] - 10
+    assert target != before["current"]
 
     try:
         written = _api_put(f"/api/ddc/vcp/{VCP_CONTRAST:02X}", {"value": target})
