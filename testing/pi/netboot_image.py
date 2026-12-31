@@ -15,15 +15,19 @@ Run as a module from the repository root::
     python -m testing.pi.netboot_image vanilla     # vanilla Trixie image
     python -m testing.pi.netboot_image dce7d7b     # filename substring
     python -m testing.pi.netboot_image --health    # also wait for /api/health
+    python -m testing.pi.netboot_image --pi-host 192.168.222.122 new
+        # target a different Pi than PI_HOST in .env
 
 Needs an active workstation sudo session (``sudo -v``) for loop-mounting and the
-root rsync; rig details and credentials live in ``testing/pi/.env``.  The VS Code
-task ``[Pi] Netboot Pi With Image`` wraps this.
+root rsync; rig details and credentials live in ``testing/pi/.env``.  ``--pi-host``
+overrides ``PI_HOST`` for a single run (the VS Code task ``[Pi] Netboot Pi With
+Image`` passes it from the ``piHost`` picker, as the sync tasks do).
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import sys
 from pathlib import Path
@@ -47,7 +51,13 @@ from .rig import (
 _ENV_PATH = Path(__file__).parent / ".env"
 
 
-def load_env() -> RigEnv:
+def load_env(pi_host: str | None = None) -> RigEnv:
+    """Load ``testing/pi/.env``, optionally overriding ``PI_HOST`` for one run.
+
+    *pi_host* (e.g. from ``--pi-host``) replaces the ``.env`` value and also
+    satisfies the ``PI_HOST`` requirement, so a run can target a Pi that is not
+    the one pinned in the file without editing it.
+    """
     if not _ENV_PATH.is_file():
         raise RigError(f"{_ENV_PATH} not found — copy .env.example to .env and fill it in")
     env = RigEnv.from_mapping(load_env_file(_ENV_PATH))
@@ -60,10 +70,12 @@ def load_env() -> RigEnv:
             ("NAS_SSH_KEY", env.nas_ssh_key),
             ("NAS_EXPORT_PATH", env.nas_export_path),
         )
-        if not value
+        if not value and not (name == "PI_HOST" and pi_host)
     ]
     if missing:
         raise RigError(f"testing/pi/.env is missing required values: {', '.join(missing)}")
+    if pi_host:
+        env = dataclasses.replace(env, pi_host=pi_host.strip())
     return env
 
 
@@ -144,7 +156,7 @@ def _make_target(env: RigEnv, *, which: str, known_hosts: Path) -> SshTarget:
 
 
 def _run(args: argparse.Namespace) -> None:
-    env = load_env()
+    env = load_env(args.pi_host)
     image = resolve_spec(env, args.image) if args.image else pick_image(env)
 
     known_hosts = Path(env.known_hosts or "~/.cache/metixel-rig/known_hosts").expanduser()
@@ -156,7 +168,7 @@ def _run(args: argparse.Namespace) -> None:
         raise RigError(f"workstation public key not found: {pubkey_path}")
     pubkey = pubkey_path.read_text(encoding="utf-8").strip()
 
-    print(f"\n=== Netboot target ===\n  image:   {image}")
+    print(f"\n=== Netboot target ===\n  pi:      {env.pi_host}\n  image:   {image}")
     require_sudo()
 
     nas = _make_target(env, which="nas", known_hosts=known_hosts)
@@ -203,6 +215,12 @@ def main(argv: list[str] | None = None) -> int:
         "--health",
         action="store_true",
         help="also wait for the /api/health endpoint after the device boots",
+    )
+    parser.add_argument(
+        "--pi-host",
+        default=None,
+        metavar="HOST",
+        help="Pi to netboot (overrides PI_HOST in testing/pi/.env for this run)",
     )
     args = parser.parse_args(argv)
 

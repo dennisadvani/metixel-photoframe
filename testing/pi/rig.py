@@ -543,6 +543,22 @@ class ImageExtractor:
         self.workdir = workdir or (Path.home() / ".cache" / "metixel-rig" / "extract")
         self.workdir.mkdir(parents=True, exist_ok=True)
 
+    def _detach_stale_loops(self, backing: Path) -> None:
+        """Detach loop devices left attached to *backing* by a killed run.
+
+        ``finally`` cleanup does not run on SIGKILL, so a previous run can
+        leave a loop device attached to the (since deleted) ``disk.img``.
+        Best-effort only: a failure here must not abort the swap.
+        """
+        proc = _sudo(["losetup", "-a"], timeout=60)
+        if proc.returncode != 0:
+            return
+        for line in proc.stdout.splitlines():
+            dev, _, rest = line.partition(":")
+            if str(backing) in rest:
+                with suppress(RigError, subprocess.TimeoutExpired):
+                    _sudo(["losetup", "-d", dev.strip()], timeout=60)
+
     @contextmanager
     def mounted(self, image: Path) -> Iterator[MountedImage]:
         """Decompress + loop-attach an image once; yield for partition mounts."""
@@ -552,6 +568,7 @@ class ImageExtractor:
         try:
             if image.suffix == ".xz":
                 decompressed = self.workdir / "disk.img"
+                self._detach_stale_loops(decompressed)
                 with decompressed.open("wb") as fh:
                     proc = subprocess.run(
                         ["xz", "-dc", str(image)],
@@ -591,10 +608,19 @@ class ImageExtractor:
     def partition_mount(
         self, img: MountedImage, part: RootfsPartition, name: str
     ) -> Iterator[Path]:
-        """Mount one partition of an already-attached image read-only."""
+        """Mount one partition of an already-attached image read-only.
+
+        A killed run (SIGTERM/SIGKILL, e.g. a VS Code task terminal closed
+        mid-swap) can leave the mountpoint mounted from the previous run, and
+        the loop device attached.  Mounting over it stacks a second mount
+        instead of failing, and the stale one then survives every later
+        cleanup — so unmount any pre-existing mount first.
+        """
         part_dev = f"{img.loop_dev}p{part.index + 1}"
         mount = img.workdir / name
         mount.mkdir(parents=True, exist_ok=True)
+        with suppress(RigError, subprocess.TimeoutExpired):
+            _sudo(["umount", str(mount)], timeout=60)
         _sudo_or_raise(["mount", "-o", "ro", part_dev, str(mount)], timeout=60, what="mount")
         try:
             yield mount
@@ -929,6 +955,14 @@ class PreparedImage:
     changes: dict[str, str] = field(default_factory=dict)
 
 
+def _step(label: str, *, elapsed: float | None = None) -> None:
+    """Progress line for a tree-swap step (flushed: the swap is minutes long
+    and the caller previously printed nothing until every step finished, so a
+    healthy run looked stuck)."""
+    suffix = f" ({elapsed:.0f}s)" if elapsed is not None else ""
+    print(f"  {label}{suffix}", flush=True)
+
+
 def prepare_image_path(
     env: RigEnv,
     nas: SshTarget,
@@ -941,15 +975,22 @@ def prepare_image_path(
     extract → boot-sync → rsync → prep."""
     version = version_from_filename(image.name)
     changes: dict[str, str] = {}
+    started = time.monotonic()
+    _step(f"extract: decompressing + loop-mounting {image.name} ...")
     with extractor.mounted(image) as img:
         head = img.source.open("rb").read(512)
         boot_part = parse_mbr_bootfs(head)
         root_part = parse_mbr_rootfs(head)
+        _step("boot-sync: copying boot partition to NAS TFTP dir ...")
         with extractor.partition_mount(img, boot_part, "bootmnt") as boot_mount:
             changes.update(sync_boot_files(boot_mount, env, known_hosts))
+        _step(f"rsync: mirroring rootfs to {env.nas_user}@{env.nas_host}:{env.nas_export_path} ...")
         with extractor.partition_mount(img, root_part, "mnt") as root_mount:
             rsync_tree(root_mount, env, known_hosts)
+        _step("rsync: done", elapsed=time.monotonic() - started)
+    _step("prep: applying rig prep on the NAS ...")
     changes.update(prep_tree_on_nas(nas, env, pubkey))
+    _step("tree swap complete", elapsed=time.monotonic() - started)
     return PreparedImage(image=image, version=version, changes=changes)
 
 

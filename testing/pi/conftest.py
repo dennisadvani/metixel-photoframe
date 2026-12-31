@@ -90,6 +90,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "(overrides BOOTSTRAP_LOCAL)",
     )
     group.addoption(
+        "--pi-host",
+        action="store",
+        default=None,
+        metavar="HOST",
+        help="Pi under test (overrides PI_HOST): an IP address or hostname",
+    )
+    group.addoption(
         "--no-extra-suites",
         action="store_true",
         default=False,
@@ -100,6 +107,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 #: CLI option → RigEnv field it overrides (see :func:`pytest_addoption`).
 _CLI_OVERRIDES: tuple[tuple[str, str], ...] = (
+    ("--pi-host", "pi_host"),
     ("--image-new", "image_new"),
     ("--image-old", "image_old"),
     ("--image-vanilla", "image_vanilla"),
@@ -117,6 +125,8 @@ def rig_env(pytestconfig: pytest.Config) -> RigEnv:
         "testing/pi/.env not found — copy .env.example to .env and fill in the rig details",
     )
     env = RigEnv.from_mapping(load_env_file(env_path))
+    # --pi-host overrides PI_HOST for this run, so it also satisfies the
+    # PI_HOST requirement (same as netboot_image.load_env).
     missing = [
         name
         for name, value in (
@@ -126,7 +136,7 @@ def rig_env(pytestconfig: pytest.Config) -> RigEnv:
             ("NAS_SSH_KEY", env.nas_ssh_key),
             ("NAS_EXPORT_PATH", env.nas_export_path),
         )
-        if not value
+        if not value and not (name == "PI_HOST" and pytestconfig.getoption("--pi-host"))
     ]
     _require(not missing, f"testing/pi/.env is missing required values: {', '.join(missing)}")
     # Per-run branch/image selection overrides the .env values (see

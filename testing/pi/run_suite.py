@@ -17,6 +17,8 @@ unrecognised arguments are passed through to pytest verbatim::
     python -m testing.pi.run_suite                            # prompt for all three
     python -m testing.pi.run_suite --bootstrap-channel dev    # skip the channel prompt
     python -m testing.pi.run_suite --image-old v1.2.6 -- -k ota
+    python -m testing.pi.run_suite --pi-host 192.168.222.122  # target a different Pi
+        # than PI_HOST in .env (the VS Code task passes it from the piHost picker)
 
 Without a TTY the .env values are used instead of prompting (newest/oldest
 deploy image for A/B, ``BOOTSTRAP_CHANNEL`` for C).  ``--dry-run`` prints the
@@ -187,6 +189,13 @@ def main(argv: list[str] | None = None) -> int:
         help="scenario B OTA target: a release tag, a branch (e.g. dev), or a SHA",
     )
     parser.add_argument(
+        "--pi-host",
+        default=None,
+        metavar="HOST",
+        help="Pi under test (overrides PI_HOST in testing/pi/.env for this run; "
+        "forwarded to pytest as --pi-host)",
+    )
+    parser.add_argument(
         "--no-extra-suites",
         action="store_true",
         help="skip the web-UI (Playwright) and on-device functional suites that "
@@ -200,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     args, extra = parser.parse_known_args(argv)
 
     try:
-        env = load_env()
+        env = load_env(args.pi_host)
         interactive = sys.stdin.isatty()
         deploy_count = len(list_deploy_images(env))
         new_image = _select_image(
@@ -244,11 +253,14 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if args.ota_target:
             cmd += ["--ota-target", args.ota_target]
+        if args.pi_host:
+            cmd += ["--pi-host", args.pi_host]
         if args.no_extra_suites:
             cmd += ["--no-extra-suites"]
         cmd += extra
 
         print("=== Rig suite selection ===")
+        print(f"  pi host:           {env.pi_host}")
         print(f"  new image (A):     {new_image}")
         print(f"  old image (B):     {old_image}")
         print(f"  vanilla image (C): {env.image_vanilla or '(unset)'}")
