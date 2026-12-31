@@ -6,8 +6,8 @@ A comprehensive list of every feature in Metixel Photoframe, organized by subsys
 
 ## Display & Rendering
 
-- **Hardware-accelerated OpenGL ES 2.0** rendering via pi3d + Mesa EGL
-- **Automatic native resolution detection** — set `width: 0` in config, pi3d detects the display
+- **Hardware-accelerated OpenGL ES rendering** via PySide6 (Qt Quick/OpenGL widgets) under cage, with Mesa EGL
+- **Automatic native resolution detection** — set `width: 0` in config and the renderer takes the display's native mode
 - **Two-texture ping-pong GPU pipeline** — active slot displayed while inactive slot preloads the next image
 - **Smooth transitions** — crossfade, fade-through-black, or instant cut; configurable duration (default 2500ms)
 - **Configurable fit modes** — contain, cover, fill, with smart-cover for opposite-orientation images
@@ -54,11 +54,11 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 
 | Feature | Detail |
 |---|---|
-| **Playback** | VLC with hardware-accelerated H.264 decode on Pi 2/3 |
-| **Transcoding** | ffmpeg converts non-H.264 or oversized videos during OPTIMISE; CRF-based quality control; per-Pi profiles (pi2/pi3/pi4/pi5/custom); HDR → SDR tone-mapping on non-HDR profiles; audio stripped by default (optionally kept) |
+| **Playback** | Qt Multimedia (`QMediaPlayer` + `VideoOutput`), rendered inside the Qt Quick scene — no subprocess, no separate window |
+| **Hardware decode** | Decoded on the GPU by Qt Multimedia (FFmpeg backend); the OPTIMISE phase re-encodes to a per-board codec profile because a Pi 5 has no H.264 hardware decoder |
+| **Transcoding** | ffmpeg converts non-H.265 or oversized videos during OPTIMISE; CRF-based quality control |
 | **Pre-extracted frames** | First frame (`.1.frame`) and last frame (`.2.frame`) JPEGs cached during OPTIMISE — frontend never runs ffmpeg |
-| **Non-blocking state machine** | VLC plays on top of the slideshow; frame swaps underneath are invisible |
-| **Last-frame swap** | VLC's window is covered by a cached last-frame JPEG at 50% of video duration for a seamless transition |
+| **In-scene compositing** | Video is one layer of the same scene as the slideshow, so overlays and transitions render above it — there is no window to cover |
 | **Guardrails** | Max duration filter, transcoding enabled/disabled toggle, playback enabled/disabled master switch |
 
 ---
@@ -109,7 +109,8 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 | **Config hot-reload** | mtime polling detects file changes; both backend and frontend reload without restart |
 | **Graceful degradation** | Never crash, never show a traceback — log errors and continue with available media |
 | **Quiet boot** | No kernel messages, no login prompt — display goes straight to the boot screen |
-| **Log rotation** | Two rotating logs (one per process: `metixel-backend.log` / `metixel-frontend.log`), each 10 MB × 5 backups; level user-controlled (`system.log_level`) |
+| **Dashboard screenshots** | Capture what the panel is showing to a PNG via `grim` + `wlr-screencopy` (includes video and the applied rotation). Configurable folder (default `media/screenshots/`, inside the media share); manual clearing, never pruned on a timer |
+| **Log rotation** | 5 log files per process, size-bounded; the level set in the web UI applies to the file, and the live log view follows it down to Debug |
 | **Samba share** | Production: media folder only (`metixel-media`) |
 
 ---
@@ -164,7 +165,7 @@ Phase 4: SYNC    → Immich downloads to media/sync/immich/, Google Photos to
 | Tool | Purpose |
 |---|---|
 | **TkBackend** | tkinter-based software renderer for desktop development (no Pi hardware needed) |
-| **Pi3dBackend** | Production backend for Raspberry Pi (Mesa EGL via cage/XWayland) |
+| **QmlBackend** | Production backend for Raspberry Pi (Qt Quick + Qt Multimedia under cage, Wayland-native) |
 | **WaylandBackend** | Future backend for Phase 2 (PyOpenGL + EGL on Wayland/DRM) |
 | **Backend auto-detection** | Factory in `metixel.display` selects the correct backend at runtime |
 | **pytest** | Test suite with coverage reporting |

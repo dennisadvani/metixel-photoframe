@@ -15,7 +15,7 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png">
     <link rel="manifest" href="/static/favicon/site.webmanifest">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@400&display=swap">
-    <link rel="stylesheet" href="/static/css/dashboard.css?v=57">
+    <link rel="stylesheet" href="/static/css/dashboard.css?v=58">
 </head>
 <body>
     <!-- Navigation Drawer Backdrop -->
@@ -798,15 +798,17 @@
                             <select id="cfg-fit" class="select-premium input-premium w-44">
                                 <option value="contain">Contain (letterbox)</option>
                                 <option value="cover">Cover (crop)</option>
-                                <option value="fill">Fill (stretch)</option>
                             </select>
                         </div>
                     </div>
 
                     <div class="mt-5 border-t border-border/60"></div>
 
-                    <!-- Smart Cover -->
-                    <div class="setting-row">
+                    <!-- Smart Cover.  Only meaningful in Cover mode: it decides
+                         which *orientation* is cropped, and in Contain mode
+                         nothing is cropped at all.  Hidden in letterbox mode by
+                         _toggleSmartCoverRow. -->
+                    <div class="setting-row" id="smart-cover-row">
                         <div class="setting-label">
                             <span class="text-[0.85rem] font-medium text-text-secondary">Smart Cover</span>
                             <span class="text-[0.72rem] text-text-muted leading-snug">Use contain for square / opposite-orientation images</span>
@@ -826,6 +828,81 @@
                             <input type="checkbox" id="cfg-shuffle" class="checkbox-premium" checked>
                         </div>
                     </div>
+
+                    <div class="mt-5 border-t border-border/60"></div>
+
+                    <!-- Ambient Fill group.  Hidden entirely in Cover mode: the
+                         artwork is full-bleed there, so there is no letterbox for
+                         the fill to show in and every control here would be over
+                         nothing.  See _toggleAmbientGroup. -->
+                    <div id="ambient-group">
+
+                    <!-- Ambient Fill Mode -->
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Ambient Fill</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Colour shown behind a contained photo (its letterbox bars)</span>
+                        </div>
+                        <div class="setting-control">
+                            <select id="cfg-ambient-strategy" class="select-premium input-premium w-44">
+                                <option value="solid">Solid colour</option>
+                                <option value="bars">Black bars</option>
+                                <option value="blur">Blurred photo</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <!-- Ambient Fill Colour (solid mode only) -->
+                    <div class="setting-row" id="ambient-colour-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Ambient Colour</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Used with the solid fill</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="color" id="cfg-ambient-color" class="swatch-premium" value="#101014">
+                        </div>
+                    </div>
+
+                    <!-- Ambient Blur Amount (blur mode only) -->
+                    <div class="setting-row" id="ambient-blur-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Blur Amount</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">How soft the blurred backdrop is</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="range" id="cfg-ambient-blur" class="range-premium w-40" min="1" max="100" step="1" value="24">
+                            <span class="range-value text-[0.72rem] font-semibold text-primary" id="cfg-ambient-blur-label">24</span>
+                        </div>
+                    </div>
+
+                    <!-- Ambient Blur Style (blur mode only) -->
+                    <div class="setting-row" id="ambient-blur-filter-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Blur Style</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Box uses less CPU; gaussian is smoother</span>
+                        </div>
+                        <div class="setting-control">
+                            <select id="cfg-ambient-blur-filter" class="select-premium input-premium w-44">
+                                <option value="box">Box</option>
+                                <option value="gaussian">Gaussian</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <!-- Backdrop Dimming (blur mode only) -->
+                    <div class="setting-row" id="ambient-darken-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Backdrop Dimming</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Dim the blurred backdrop so the photo stands out</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="range" id="cfg-ambient-darken" class="range-premium w-40" min="0" max="100" step="1" value="35">
+                            <span class="range-value text-[0.72rem] font-semibold text-primary" id="cfg-ambient-darken-label">35%</span>
+                        </div>
+                    </div>
+
+                    </div>
+                    <!-- /ambient-group -->
 
                     <div class="hidden">
                         <span class="form-label">Matte Color</span>
@@ -855,10 +932,6 @@
                         <div class="setting-control">
                             <input type="checkbox" id="cfg-video-enabled" class="checkbox-premium">
                         </div>
-                    </div>
-                    <div id="cfg-video-rotation-warning" class="hidden flex items-center gap-2 mt-1 text-[0.72rem] leading-snug text-text-muted">
-                        <span class="material-symbols-outlined" style="font-size:1em;color:#f0a030;vertical-align:middle">warning</span>
-                        <span>Videos cannot play in portrait mode (90°/270°). Set the rotation to 0° or 180° to enable video playback.</span>
                     </div>
 
                     <div class="setting-row">
@@ -1360,6 +1433,24 @@
                         </div>
                     </div>
                     <p id="sd-card-warning" class="text-[0.76rem] leading-relaxed text-[#f0a030] mt-2"><span class="material-symbols-outlined" style="font-size:1em;vertical-align:middle">warning</span> <strong>SD Card Warning:</strong> Leaving file logging enabled (set to Debug or Info) will write continuously to disk and can significantly increase SD card wear. Use <strong>None</strong> for production unless you need to troubleshoot a specific issue.</p>
+                    <!-- Screenshot — capture what the panel is showing right now. -->
+                    <div class="mt-5 pt-3 border-t border-border/60"></div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Screenshot Dir</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Defaults to <code>media/screenshots/</code>, which sits inside the media share so screenshots can be fetched over Samba. Do not point this at a watch path, or screenshots will join the slideshow.</span>
+                        </div>
+                        <div class="setting-control">
+                            <div class="flex gap-2 items-center">
+                                <input type="text" id="cfg-screenshot-dir" class="input-premium w-56" placeholder="media/screenshots/">
+                                <button class="btn--sm btn--secondary btn-browse" data-target="cfg-screenshot-dir" aria-label="Browse folders"><span class="material-symbols-outlined" style="font-size:1rem;vertical-align:middle">folder_open</span></button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap gap-2 justify-end mt-3">
+                        <button id="btn-clear-screenshots" class="btn--danger">Clear Screenshots</button>
+                        <button id="btn-take-screenshot" class="btn--secondary"><span class="material-symbols-outlined" style="font-size:1em;vertical-align:middle">screenshot_monitor</span> Take Screenshot</button>
+                    </div>
                     <div class="mt-5 pt-3 border-t border-border/60 flex flex-wrap gap-2 justify-end">
                         <button id="btn-restart-services" class="btn--secondary">Restart Services</button>
                         <button id="btn-clear-cache" class="btn--danger">Clear Image Cache</button>
@@ -1383,7 +1474,7 @@
                         <div class="info-row"><span class="info-label">OS</span><span class="info-value" id="info-os-release">--</span></div>
                         <div class="info-row"><span class="info-label">Kernel</span><span class="info-value" id="info-kernel">--</span></div>
                         <div class="info-row"><span class="info-label">Python</span><span class="info-value" id="info-python">--</span></div>
-                        <div class="info-row"><span class="info-label">pi3d</span><span class="info-value" id="info-pi3d">--</span></div>
+                        <div class="info-row"><span class="info-label">Qt</span><span class="info-value" id="info-qt">--</span></div>
                         <div class="info-row"><span class="info-label">GPU Memory</span><span class="info-value" id="info-gpu-mem">--</span></div>
                         <div class="info-row"><span class="info-label">DRM Driver</span><span class="info-value" id="info-drm-driver">--</span></div>
                         <div class="info-row"><span class="info-label">Hostname</span><span class="info-value" id="info-hostname">--</span></div>
