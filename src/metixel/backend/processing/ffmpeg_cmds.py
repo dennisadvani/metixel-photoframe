@@ -57,8 +57,15 @@ logger = logging.getLogger(__name__)
 COLOUR_NORMALISE = "setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709,"
 
 
+#: Version of the poster frame filter.  Bumped whenever :func:`_scale_filter`
+#: changes in a way that re-extracting is worth the cost; frames cached under
+#: an older version are re-extracted even when their dimensions still match
+#: (see :mod:`metixel.backend.processing.frames`).
+POSTER_FILTER_VERSION = 2
+
+
 def _scale_filter(screen_w: int, screen_h: int) -> str:
-    """Aspect-preserving scale + even-dimension pad filter (screen-sized).
+    """Aspect-preserving scale + even-dimension rounding (screen-sized).
 
     Prefixed with :data:`COLOUR_NORMALISE`, which is load-bearing rather than
     cosmetic — see that constant.  The order matters: the re-tag must lead.
@@ -72,13 +79,19 @@ def _scale_filter(screen_w: int, screen_h: int) -> str:
     The fit scale then preserves the *display* aspect, which is the
     aspect the frontend lays the poster out at (the probe reports
     display dimensions — see :func:`metixel.backend.processing.probe.probe_video`).
+
+    The final ``scale`` rounds up to even dimensions by *resampling*,
+    never by ``pad``: ``pad`` fills the odd pixel with black, which baked
+    a 2px black line into every portrait poster's right edge (fit width
+    675 → padded to 676) — invisible while the video played, glaring
+    once the last frame was presented as a still.
     """
     return (
         COLOUR_NORMALISE
         + "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,setsar=1,"
         + f"scale='min({screen_w},iw)':'min({screen_h},ih)'"
         f":force_original_aspect_ratio=decrease,"
-        f"pad='ceil(iw/2)*2:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2'"
+        f"scale='ceil(iw/2)*2':'ceil(ih/2)*2'"
     )
 
 
@@ -94,7 +107,7 @@ def poster_size(
     Mirrors the filter exactly: coded pixels are first converted to
     display pixels by the sample aspect ratio (rounded *down* to even,
     as ``trunc(iw*sar/2)*2`` does), then fitted inside the
-    ``min(screen, display)`` box preserving aspect, then padded *up*
+    ``min(screen, display)`` box preserving aspect, then rounded *up*
     to even.  Used to tell a cached first/last frame that was extracted
     for a different panel size (or before the SAR conversion existed)
     from one that is current, so a stale poster is re-extracted instead

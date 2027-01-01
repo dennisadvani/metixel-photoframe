@@ -14,10 +14,40 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from metixel.backend.processing.ffmpeg_cmds import first_frame_cmd, last_frame_cmd, thumbnail_cmd
+from metixel.backend.processing.ffmpeg_cmds import (
+    POSTER_FILTER_VERSION,
+    first_frame_cmd,
+    last_frame_cmd,
+    thumbnail_cmd,
+)
 from metixel.backend.processing.utils import nice_cmd
 
 logger = logging.getLogger(__name__)
+
+#: Sidecar recording which :data:`POSTER_FILTER_VERSION` a cache directory's
+#: frames were extracted with.  Dimensions alone cannot tell a black-padded
+#: frame from a resampled one — they are identical — so a filter change
+#: needs this marker to re-extract.
+_VERSION_MARKER = ".poster-filter-version"
+
+
+def _filter_version_stale(frame_dir: Path) -> bool:
+    """Whether *frame_dir*'s frames predate the current poster filter."""
+    try:
+        return (frame_dir / _VERSION_MARKER).read_text(encoding="utf-8").strip() != str(
+            POSTER_FILTER_VERSION
+        )
+    except OSError:
+        # No marker: the frames were cached before versioning existed.
+        return True
+
+
+def _mark_filter_version(frame_dir: Path) -> None:
+    """Record that *frame_dir* now holds current-filter frames."""
+    try:
+        (frame_dir / _VERSION_MARKER).write_text(str(POSTER_FILTER_VERSION), encoding="utf-8")
+    except OSError:  # noqa: BLE001 - a missing marker only costs a re-extract
+        logger.debug("Could not write filter-version marker in %s", frame_dir, exc_info=True)
 
 
 def _is_stale(path: Path, expected: tuple[int, int] | None) -> bool:
@@ -63,7 +93,12 @@ def extract_thumbnail(
     A fresh cached thumbnail is left alone; one extracted for a
     different panel size (see :func:`_is_stale`) is re-extracted.
     """
-    if dest.exists() and dest.stat().st_size > 0 and not _is_stale(dest, expected):
+    if (
+        dest.exists()
+        and dest.stat().st_size > 0
+        and not _is_stale(dest, expected)
+        and not (expected is not None and _filter_version_stale(dest.parent))
+    ):
         return
     cmd = nice_cmd(thumbnail_cmd(source, dest, screen_w, screen_h))
     # Single-frame extraction — use nice only (no cpulimit).
@@ -76,6 +111,8 @@ def extract_thumbnail(
         stderr=subprocess.DEVNULL,
         timeout=timeout,
     )
+    if expected is not None:
+        _mark_filter_version(dest.parent)
 
 
 def extract_video_frames(
@@ -106,9 +143,17 @@ def extract_video_frames(
     first_path: Path | None = frame_dir / f"{file_hash}.1.frame.jpg"
     last_path: Path | None = frame_dir / f"{file_hash}.2.frame.jpg"
 
+    # A filter change re-extracts BOTH frames, even when their dimensions
+    # still match: the old filter padded odd fit widths with black, and
+    # only re-cutting removes the line.
+    version_stale = expected is not None and _filter_version_stale(frame_dir)
+
     # ── First frame (t=0, keyframe seek) ──────────────────────────────
     if first_path is not None and (
-        not first_path.exists() or first_path.stat().st_size == 0 or _is_stale(first_path, expected)
+        version_stale
+        or not first_path.exists()
+        or first_path.stat().st_size == 0
+        or _is_stale(first_path, expected)
     ):
         cmd = nice_cmd(first_frame_cmd(source, first_path, screen_w, screen_h))
         try:
@@ -135,7 +180,10 @@ def extract_video_frames(
     # before the real end — causing a visible jitter when VLC exits and
     # the last frame appears underneath.
     if last_path is not None and (
-        not last_path.exists() or last_path.stat().st_size == 0 or _is_stale(last_path, expected)
+        version_stale
+        or not last_path.exists()
+        or last_path.stat().st_size == 0
+        or _is_stale(last_path, expected)
     ):
         cmd = nice_cmd(last_frame_cmd(source, last_path, screen_w, screen_h))
         try:
@@ -152,6 +200,10 @@ def extract_video_frames(
                 last_path.unlink()
             last_path = None
 
+    if version_stale:
+        # Missing files re-extract on the next visit regardless, so marking
+        # here only suppresses the version check for frames just cut.
+        _mark_filter_version(frame_dir)
     return first_path, last_path
 
 

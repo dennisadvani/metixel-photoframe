@@ -307,12 +307,18 @@ class TestFfmpegCmds:
         assert cmd[cmd.index("-sseof") + 1] == "-1"
         assert "-update" in cmd and "1" in cmd
 
-    def test_scale_filter_even_pad(self):
+    def test_scale_filter_rounds_to_even_without_black_pad(self):
+        """Odd fit widths must resample to even, never pad with black.
+
+        ``pad`` filled the odd pixel with black, baking a 2px black line
+        into portrait poster's right edge (fit 675 → padded 676).
+        """
         from metixel.backend.processing.ffmpeg_cmds import _scale_filter
 
         f = _scale_filter(1920, 1080)
         assert "scale='min(1920,iw)':'min(1080,ih)'" in f
-        assert "pad='ceil(iw/2)*2:ceil(ih/2)*2" in f
+        assert "scale='ceil(iw/2)*2':'ceil(ih/2)*2'" in f
+        assert "pad=" not in f
 
     def test_scale_filter_converts_coded_pixels_to_display_pixels(self):
         """SAR≠1 streams must be rescaled by display, not coded, dimensions.
@@ -648,6 +654,33 @@ class TestFrames:
     def test_extract_video_frames_keeps_a_currently_sized_frame(self, monkeypatch, tmp_path):
         from PIL import Image
 
+        from metixel.backend.processing.ffmpeg_cmds import POSTER_FILTER_VERSION
+
+        for name in ("abc123.1.frame.jpg", "abc123.2.frame.jpg"):
+            Image.new("RGB", (676, 1200), (10, 20, 30)).save(tmp_path / name, format="JPEG")
+        (tmp_path / ".poster-filter-version").write_text(str(POSTER_FILTER_VERSION))
+        fake = mock.MagicMock()
+        monkeypatch.setattr("metixel.backend.processing.frames.subprocess.run", fake)
+        first, last = extract_video_frames(
+            Path("in.mp4"),
+            "abc123",
+            tmp_path,
+            1920,
+            1200,
+            timeout_fn=lambda key, default: default,
+            expected=(676, 1200),
+        )
+        assert first is not None and last is not None
+        fake.assert_not_called()
+
+    def test_extract_video_frames_reextracts_pre_version_frames(self, monkeypatch, tmp_path):
+        """Correctly sized but pre-version frames must be re-cut.
+
+        The old filter's black pad produces the same dimensions as the
+        resampled one, so only the version marker can tell them apart.
+        """
+        from PIL import Image
+
         for name in ("abc123.1.frame.jpg", "abc123.2.frame.jpg"):
             Image.new("RGB", (676, 1200), (10, 20, 30)).save(tmp_path / name, format="JPEG")
         fake = mock.MagicMock()
@@ -662,7 +695,8 @@ class TestFrames:
             expected=(676, 1200),
         )
         assert first is not None and last is not None
-        fake.assert_not_called()
+        assert fake.call_count == 2, "pre-version frames must be re-extracted"
+        assert (tmp_path / ".poster-filter-version").read_text().strip() != ""
 
     def test_extract_video_frames_failure_returns_none(self, monkeypatch, tmp_path):
         import subprocess
