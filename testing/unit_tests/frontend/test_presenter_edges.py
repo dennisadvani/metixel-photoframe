@@ -23,6 +23,8 @@ from .test_presenter import FakeBackend, _image_item, _video_item
 def config() -> Config:
     cfg = Config()
     cfg.update("slideshow", {"shuffle": False, "image_duration_seconds": 30})
+    # Holds off: these cases assert immediate playback / instant end.
+    cfg.update("video", {"first_frame_hold_ms": 0, "last_frame_hold_ms": 0})
     return cfg
 
 

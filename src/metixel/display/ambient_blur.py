@@ -82,7 +82,7 @@ def clamp_radius(radius: float) -> float:
 FILTERS: tuple[str, ...] = ("box", "gaussian")
 
 #: Kernel used when the configured value is missing or unrecognised.
-DEFAULT_FILTER = "box"
+DEFAULT_FILTER = "gaussian"
 
 
 def resolve_filter(value: object) -> str:

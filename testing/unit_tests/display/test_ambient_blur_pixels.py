@@ -76,23 +76,23 @@ class TestBlurToFile:
         assert blur_to_file(source, gaussian, 40, 30, 6.0, "gaussian") is True
         assert box.read_bytes() != gaussian.read_bytes()
 
-    def test_default_filter_is_box(self, tmp_path: Path) -> None:
+    def test_default_filter_is_gaussian(self, tmp_path: Path) -> None:
         source = _make_source(tmp_path / "src.png")
         default = tmp_path / "default.jpg"
         explicit = tmp_path / "explicit.jpg"
 
         assert blur_to_file(source, default, 40, 30, 6.0) is True
-        assert blur_to_file(source, explicit, 40, 30, 6.0, "box") is True
+        assert blur_to_file(source, explicit, 40, 30, 6.0, "gaussian") is True
         assert default.read_bytes() == explicit.read_bytes()
 
-    def test_unknown_filter_falls_back_to_box(self, tmp_path: Path) -> None:
+    def test_unknown_filter_falls_back_to_gaussian(self, tmp_path: Path) -> None:
         source = _make_source(tmp_path / "src.png")
         unknown = tmp_path / "unknown.jpg"
-        box = tmp_path / "box.jpg"
+        gaussian = tmp_path / "gaussian.jpg"
 
         assert blur_to_file(source, unknown, 40, 30, 6.0, "median") is True
-        assert blur_to_file(source, box, 40, 30, 6.0, "box") is True
-        assert unknown.read_bytes() == box.read_bytes()
+        assert blur_to_file(source, gaussian, 40, 30, 6.0, "gaussian") is True
+        assert unknown.read_bytes() == gaussian.read_bytes()
 
     def test_missing_source_returns_false_without_raising(self, tmp_path: Path) -> None:
         dest = tmp_path / "backdrop.jpg"

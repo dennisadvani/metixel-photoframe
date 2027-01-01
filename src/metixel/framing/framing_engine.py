@@ -528,7 +528,7 @@ class AmbientFillSpec:
     #: Appended AFTER ``darken`` on purpose.  Every caller constructs this with
     #: keywords, but appending costs nothing and keeps any positional
     #: construction working.
-    blur_filter: AmbientBlurFilter = "box"
+    blur_filter: AmbientBlurFilter = "gaussian"
 
     def __post_init__(self) -> None:
         _require(
@@ -712,7 +712,7 @@ class AmbientFillResult:
     colour: str
     blur_radius: float
     darken: float
-    blur_filter: AmbientBlurFilter = "box"
+    blur_filter: AmbientBlurFilter = "gaussian"
 
 
 @dataclass

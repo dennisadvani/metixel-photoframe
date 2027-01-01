@@ -281,7 +281,7 @@ class Presenter:
             rotation=int(config.display.get("rotation", 0) or 0),
             style=SLIDESHOW_FRAMING_STYLE,
             overflow=None,
-            ambient_strategy=str(config.slideshow.get("ambient_strategy", "solid")),
+            ambient_strategy=str(config.slideshow.get("ambient_strategy", "blur")),
             ambient_colour=_ambient_colour(config),
             ambient_blur_radius=_ambient_blur_radius(config),
             ambient_darken=_ambient_darken(config),
@@ -332,6 +332,10 @@ class Presenter:
         # rather than at the end.
         self._video_last_frame_ready: bool = False
         self._preloaded_last_frame: Any = None
+        # When a video ends and ``last_frame_hold_ms`` is set, the last frame
+        # stays on screen until this monotonic deadline instead of fading
+        # straight out.  ``None`` outside that hold.
+        self._last_frame_hold_until: float | None = None
 
         # -- The transition's two layers, resolved ONCE per transition --
         # Keyed by item id so a change of either layer (or of the item on
@@ -749,7 +753,7 @@ class Presenter:
         # ambient colour look un-configurable, and it would have made the blur
         # slider look dead in the same way.
         ambient_changed = previous_ambient != (
-            config.slideshow.get("ambient_strategy", "solid"),
+            config.slideshow.get("ambient_strategy", "blur"),
             _ambient_colour(config),
             _ambient_blur_radius(config),
             _ambient_darken(config),
@@ -765,7 +769,7 @@ class Presenter:
                 rotation=rotation,
                 style=SLIDESHOW_FRAMING_STYLE,
                 overflow=None,
-                ambient_strategy=str(config.slideshow.get("ambient_strategy", "solid")),
+                ambient_strategy=str(config.slideshow.get("ambient_strategy", "blur")),
                 ambient_colour=_ambient_colour(config),
                 ambient_blur_radius=_ambient_blur_radius(config),
                 ambient_darken=_ambient_darken(config),
@@ -777,7 +781,7 @@ class Presenter:
                 "(ambient=%s/%s blur=%.1f %s darken=%.2f)",
                 rotation,
                 SLIDESHOW_FRAMING_STYLE,
-                config.slideshow.get("ambient_strategy", "solid"),
+                config.slideshow.get("ambient_strategy", "blur"),
                 _ambient_colour(config),
                 _ambient_blur_radius(config),
                 _ambient_blur_filter(config),
@@ -857,6 +861,19 @@ class Presenter:
             # ``_end_video`` so the decode is never on the critical path at the
             # moment the video disappears.
             self._preload_last_frame(current, elapsed)
+
+        # ── Last-frame hold ─────────────────────────────────────────────
+        # The video has ended but the configured hold is still running: keep
+        # the last frame up instead of starting the fade.  Once the deadline
+        # passes, rewind the clock so the ordinary transition branch below
+        # takes over exactly as it does for a photo.
+        if self._last_frame_hold_until is not None:
+            if time.monotonic() < self._last_frame_hold_until:
+                self._present_current()
+                return
+            self._last_frame_hold_until = None
+            self._item_start_time = time.monotonic() - duration
+            elapsed = time.monotonic() - self._item_start_time
 
         # ── Ambient backdrop for the upcoming slide ───────────────────────
         # The blur runs in a throttled subprocess (see ``display.ambient_blur``),
@@ -1146,6 +1163,7 @@ class Presenter:
         self._video_ended_id = None
         self._video_last_frame_ready = False
         self._preloaded_last_frame = None
+        self._last_frame_hold_until = None
 
     def _transition_images(self) -> tuple[Any, Any]:
         """Return ``(outgoing, incoming)`` handles for the fade in progress.
@@ -1508,6 +1526,17 @@ class Presenter:
         """
         if self._video_active or self._paused or item.media_type != MediaType.VIDEO:
             return
+        # A video that has ended stays ended: re-presenting it during the
+        # last-frame hold must not restart playback over the final frame.
+        if item.id == self._video_ended_id:
+            return
+        # Hold the first frame (the poster) for ``first_frame_hold_ms`` before
+        # starting playback.  Checked on every tick, so the delay is measured
+        # from the slide's start rather than from the first tick that noticed.
+        if time.monotonic() - self._item_start_time < self._video_hold_seconds(
+            "first_frame_hold_ms"
+        ):
+            return
         if not self._video_playback_enabled():
             logger.debug("Video playback is disabled — showing the poster for %s", item.id)
             return
@@ -1563,15 +1592,25 @@ class Presenter:
     def _end_video(self, item: MediaItem) -> None:
         """Finish a video's slide: stop the player and mark the item ended.
 
-        The clock is rewound so the item's window is over, which hands the rest
-        of the slide to the ordinary out-transition path — the one a photo uses.
+        With ``last_frame_hold_ms`` set, the last frame stays on screen for
+        that long before the out-transition starts: the clock is *not*
+        rewound, so the ordinary frame path keeps presenting the last frame
+        (already installed under the video by ``_preload_last_frame``), and
+        :meth:`render` releases the hold by rewinding the clock once the
+        deadline passes.  With no hold, the clock is rewound immediately,
+        handing the rest of the slide to the ordinary out-transition path —
+        the one a photo uses.
         """
         self._stop_video()
         if item.media_type == MediaType.VIDEO:
             # Remembered so ``_image_for`` hands the transition the LAST frame
             # rather than the poster.
             self._video_ended_id = item.id
-        self._item_start_time = time.monotonic() - self._item_duration(item)
+        hold_s = self._video_hold_seconds("last_frame_hold_ms")
+        if hold_s > 0:
+            self._last_frame_hold_until = time.monotonic() + hold_s
+        else:
+            self._item_start_time = time.monotonic() - self._item_duration(item)
 
     def _preload_last_frame(self, item: MediaItem, elapsed: float) -> None:
         """Load a playing video's last frame into the artwork layer beneath it.
@@ -1638,6 +1677,17 @@ class Presenter:
         next slide rather than on the next restart.
         """
         return bool(self._config.video.get("playback_enabled", True))
+
+    def _video_hold_seconds(self, key: str) -> float:
+        """A ``video`` hold delay in seconds (``*_hold_ms`` in config).
+
+        Read live, clamped to ``>= 0``: a missing, negative or non-numeric
+        value means no hold, never an error.
+        """
+        try:
+            return max(0.0, float(self._config.video.get(key, 0) or 0) / 1000.0)
+        except (TypeError, ValueError):
+            return 0.0
 
     # -- Helpers -------------------------------------------------------------
 

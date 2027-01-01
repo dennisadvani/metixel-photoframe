@@ -20,11 +20,11 @@ from metixel.shared.config import DEFAULT_CONFIG, Config
 
 #: The declared defaults, and the values the presenter falls back to.
 _KEYS: dict[str, object] = {
-    "ambient_strategy": "solid",
+    "ambient_strategy": "blur",
     "ambient_color": "#101014",
     "ambient_blur_radius": 24,
     "ambient_darken": 0.35,
-    "ambient_blur_filter": "box",
+    "ambient_blur_filter": "gaussian",
 }
 
 

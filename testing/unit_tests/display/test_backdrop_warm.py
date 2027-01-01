@@ -261,7 +261,7 @@ class TestTheSubprocessIsThrottled:
         assert cmd[cmd.index("--width") + 1] == "800"
         assert cmd[cmd.index("--height") + 1] == "600"
         assert cmd[cmd.index("--radius") + 1] == "12.0"
-        assert cmd[cmd.index("--filter") + 1] == "box", "the default kernel is explicit"
+        assert cmd[cmd.index("--filter") + 1] == "gaussian", "the default kernel is explicit"
         assert cmd[cmd.index("--dest") + 1] == str(runner.output_path(request.job_id))
 
     def test_the_kernel_is_forwarded_to_the_worker(

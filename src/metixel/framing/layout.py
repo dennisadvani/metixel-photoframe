@@ -119,7 +119,7 @@ class RenderPlan:
     #: Kernel used to build that backdrop (``box``/``gaussian``).  It is part of
     #: the backdrop's identity, because the pixels are baked into the cached
     #: image: changing the kernel has to rebuild it rather than re-use the old.
-    ambient_blur_filter: str = "box"
+    ambient_blur_filter: str = "gaussian"
 
     @property
     def image_rect(self) -> PxRect:

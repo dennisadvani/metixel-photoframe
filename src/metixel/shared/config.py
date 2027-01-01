@@ -70,7 +70,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # bars.  "solid" is a flat fill of ambient_color; "bars" forces black and
         # leaves the residue showing; "blur" stretches the artwork to fill the
         # screen (aspect ignored) and blurs it, TV-style.
-        "ambient_strategy": "solid",  # solid, bars, blur
+        "ambient_strategy": "blur",  # solid, bars, blur
         "ambient_color": "#101014",  # #rrggbb (an [r, g, b] list is also accepted)
         # Blur mode only, and ignored otherwise.  ``ambient_blur_radius`` is the
         # filter's pixel radius, so a LARGER value is a HEAVIER blur.  (An
@@ -82,13 +82,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # display/ambient_blur.py, which owns the clamping and the filter choice.
         "ambient_blur_radius": 24,
         "ambient_darken": 0.35,
-        # Which kernel builds the blurred backdrop.  "box" is the cheap default;
-        # "gaussian" is smoother at roughly 2.4x the cost for the same radius
+        # Which kernel builds the blurred backdrop.  "gaussian" is the default:
+        # smoother at roughly 2.4x the cost of "box" for the same radius
         # (measured — see display/ambient_blur.py), and is offered for photos
         # whose falloff shows the box kernel's square shoulders.  Either way the
         # work happens in a throttled subprocess, so it never competes with the
         # render loop.  Anything unrecognised falls back to "box".
-        "ambient_blur_filter": "box",  # box, gaussian
+        "ambient_blur_filter": "gaussian",  # box, gaussian
         "matte_color": [0, 0, 0],  # RGB
         "shuffle": True,
     },
@@ -101,6 +101,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "playback_enabled": True,
         "player_backend": "auto",  # auto, vlc
         "max_duration_seconds": 0,  # 0 = unlimited
+        "first_frame_hold_ms": 1000,  # hold the first frame this long before playing
+        "last_frame_hold_ms": 2000,  # hold the last frame this long before fading out
         "transcoding_enabled": True,
         "transcoding_profile": "",  # pi2, pi3, pi4, pi5, custom — empty = auto-detect
         "keep_audio": False,  # True = preserve audio track, False = strip audio
@@ -404,6 +406,8 @@ class Config:
                 "playback_enabled": s.get("video_playback_enabled", True),
                 "player_backend": s.get("video_player_backend", "auto"),
                 "max_duration_seconds": s.get("video_max_duration_seconds", 0),
+                "first_frame_hold_ms": 1000,
+                "last_frame_hold_ms": 2000,
                 "transcoding_enabled": True,
                 "transcoding_profile": "",
                 "keep_audio": False,

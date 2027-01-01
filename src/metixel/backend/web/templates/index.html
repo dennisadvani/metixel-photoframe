@@ -947,6 +947,30 @@
                         </div>
                     </div>
 
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">First Frame Hold</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Hold the first frame before the video starts playing</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="number" id="cfg-video-first-frame-hold" min="0" max="30000" value="1000"
+                                   class="input-premium w-24 text-right">
+                            <span class="text-[0.72rem] text-text-muted">ms</span>
+                        </div>
+                    </div>
+
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Last Frame Hold</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Hold the last frame before fading to the next slide</span>
+                        </div>
+                        <div class="setting-control">
+                            <input type="number" id="cfg-video-last-frame-hold" min="0" max="30000" value="2000"
+                                   class="input-premium w-24 text-right">
+                            <span class="text-[0.72rem] text-text-muted">ms</span>
+                        </div>
+                    </div>
+
                     <select id="cfg-video-player-backend" class="hidden">
                         <option value="auto">Auto (VLC preferred)</option>
                     </select>
@@ -2039,6 +2063,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=102"></script>
+    <script type="module" src="/static/js/main.js?v=103"></script>
 </body>
 </html>

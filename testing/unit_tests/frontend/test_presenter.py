@@ -189,6 +189,9 @@ def _video_item(item_id: str, path: Path, *, duration: float = 10.0) -> MediaIte
 def config() -> Config:
     cfg = Config()
     cfg.update("slideshow", {"shuffle": False, "image_duration_seconds": 30})
+    # Holds off by default in tests: most cases assert immediate playback,
+    # and the hold tests set their own values explicitly.
+    cfg.update("video", {"first_frame_hold_ms": 0, "last_frame_hold_ms": 0})
     return cfg
 
 
@@ -280,6 +283,65 @@ class TestVideoLifecycle:
         presenter.render()
         assert not presenter.video_active
         assert backend.stopped >= 1
+
+    def test_first_frame_hold_delays_playback_until_elapsed(
+        self, config: Config, backend: FakeBackend, tmp_path: Path, monkeypatch
+    ) -> None:
+        """The poster stays up for ``first_frame_hold_ms`` before playing."""
+        import time
+
+        monkeypatch.setenv("METIXEL_RUN_DIR", str(tmp_path / "run"))
+        config.update("video", {"first_frame_hold_ms": 2000})
+        presenter = Presenter(config, backend)  # type: ignore[arg-type]
+        presenter.set_queue([_video_item("v", tmp_path / "v.mp4")])
+
+        assert backend.played == [], "the first frame must be held, not played over"
+        assert not presenter.video_active
+
+        # Simulate the hold expiring (still inside the 10s clip): the next
+        # tick starts playback.
+        presenter._item_start_time = time.monotonic() - 3.0  # noqa: SLF001
+        presenter.render()
+        assert backend.played == [tmp_path / "v.mp4"]
+
+    def test_last_frame_hold_keeps_the_last_frame_before_fading(
+        self, config: Config, backend: FakeBackend, tmp_path: Path, monkeypatch
+    ) -> None:
+        """The last frame is held for ``last_frame_hold_ms`` after the video ends."""
+        import time
+
+        monkeypatch.setenv("METIXEL_RUN_DIR", str(tmp_path / "run"))
+        config.update("video", {"last_frame_hold_ms": 60000})
+        presenter = Presenter(config, backend)  # type: ignore[arg-type]
+        presenter.set_queue(
+            [_video_item("v", tmp_path / "v.mp4"), _image_item("a", tmp_path / "a.jpg")]
+        )
+        backend.finish_video()
+        presenter.render()
+
+        assert not presenter.video_active, "the player stops, the frame stays"
+        assert presenter.current_index == 0, "the slide must not advance during the hold"
+        assert presenter._last_frame_hold_until is not None  # noqa: SLF001
+
+        # Hold expired: the transition takes over and the hold clears.
+        presenter._last_frame_hold_until = time.monotonic() - 1.0  # noqa: SLF001
+        presented_before = len(backend.presented)
+        presenter.render()
+        assert presenter._last_frame_hold_until is None  # noqa: SLF001
+        assert len(backend.presented) > presented_before, "the fade must start"
+
+    def test_video_hold_seconds_clamps_bad_values(self) -> None:
+        # Fresh Config, not the fixture: the defaults are the point here.
+        presenter = Presenter(Config(), FakeBackend())  # type: ignore[arg-type]
+        assert presenter._video_hold_seconds("first_frame_hold_ms") == 1.0  # noqa: SLF001
+        assert presenter._video_hold_seconds("last_frame_hold_ms") == 2.0  # noqa: SLF001
+        config = presenter._config  # noqa: SLF001
+        config.update("video", {"first_frame_hold_ms": 1500})
+        assert presenter._video_hold_seconds("first_frame_hold_ms") == 1.5  # noqa: SLF001
+        config.update("video", {"first_frame_hold_ms": -500})
+        assert presenter._video_hold_seconds("first_frame_hold_ms") == 0.0  # noqa: SLF001
+        config.update("video", {"first_frame_hold_ms": "not-a-number"})
+        assert presenter._video_hold_seconds("first_frame_hold_ms") == 0.0  # noqa: SLF001
 
     def test_next_item_stops_a_playing_video(
         self, presenter: Presenter, backend: FakeBackend, tmp_path: Path

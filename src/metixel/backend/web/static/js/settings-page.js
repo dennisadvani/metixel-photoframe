@@ -541,6 +541,8 @@ import { bindTestPatterns } from "./test-patterns.js";
             v = {
                 playback_enabled: (s.video_playback_enabled !== undefined ? s.video_playback_enabled : true),
                 max_duration_seconds: s.video_max_duration_seconds || 0,
+                first_frame_hold_ms: 1000,
+                last_frame_hold_ms: 2000,
                 transcoding_enabled: true,
                 transcode_max_width: 0,
                 transcode_max_height: 0,
@@ -554,6 +556,8 @@ import { bindTestPatterns } from "./test-patterns.js";
         setChecked("cfg-video-enabled", v.playback_enabled === true);
         setValue("cfg-video-player-backend", v.player_backend || "auto");
         setValue("cfg-video-max-duration", v.max_duration_seconds || 0);
+        setValue("cfg-video-first-frame-hold", v.first_frame_hold_ms || 0);
+        setValue("cfg-video-last-frame-hold", v.last_frame_hold_ms || 0);
         setChecked("cfg-transcode-enabled", v.transcoding_enabled !== false);
         setValue("cfg-transcode-max-width", v.transcode_max_width || 0);
         setValue("cfg-transcode-max-height", v.transcode_max_height || 0);
@@ -797,6 +801,8 @@ import { bindTestPatterns } from "./test-patterns.js";
                     playback_enabled: document.getElementById("cfg-video-enabled").checked,
                     player_backend: document.getElementById("cfg-video-player-backend").value,
                     max_duration_seconds: sanitizeInt(document.getElementById("cfg-video-max-duration").value, 0),
+                    first_frame_hold_ms: sanitizeInt(document.getElementById("cfg-video-first-frame-hold").value, 0),
+                    last_frame_hold_ms: sanitizeInt(document.getElementById("cfg-video-last-frame-hold").value, 0),
                     transcoding_enabled: document.getElementById("cfg-transcode-enabled").checked,
                     transcode_max_width: sanitizeInt(document.getElementById("cfg-transcode-max-width").value, 0),
                     transcode_max_height: sanitizeInt(document.getElementById("cfg-transcode-max-height").value, 0),
