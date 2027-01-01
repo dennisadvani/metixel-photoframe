@@ -15,7 +15,7 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/static/favicon/apple-touch-icon.png">
     <link rel="manifest" href="/static/favicon/site.webmanifest">
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@400&display=swap">
-    <link rel="stylesheet" href="/static/css/dashboard.css?v=59">
+    <link rel="stylesheet" href="/static/css/dashboard.css?v=60">
 </head>
 <body>
     <!-- Navigation Drawer Backdrop -->
@@ -811,7 +811,7 @@
                     <div class="setting-row" id="smart-cover-row">
                         <div class="setting-label">
                             <span class="text-[0.85rem] font-medium text-text-secondary">Smart Cover</span>
-                            <span class="text-[0.72rem] text-text-muted leading-snug">Use contain for square / opposite-orientation images</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Use contain for square or opposite-orientation images to prevent excessive cropping</span>
                         </div>
                         <div class="setting-control">
                             <input type="checkbox" id="cfg-smart-cover" class="checkbox-premium" checked>
@@ -831,10 +831,11 @@
 
                     <div class="mt-5 border-t border-border/60"></div>
 
-                    <!-- Ambient Fill group.  Hidden entirely in Cover mode: the
-                         artwork is full-bleed there, so there is no letterbox for
-                         the fill to show in and every control here would be over
-                         nothing.  See _toggleAmbientGroup. -->
+                    <!-- Ambient Fill group.  Hidden in Cover mode when Smart
+                         Cover is off: the artwork is full-bleed there, so there
+                         is no letterbox for the fill to show in.  With Smart
+                         Cover on, opposite-orientation images are letterboxed,
+                         so the group is shown.  See _toggleAmbientGroup. -->
                     <div id="ambient-group">
 
                     <!-- Ambient Fill Mode -->
@@ -2038,6 +2039,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=100"></script>
+    <script type="module" src="/static/js/main.js?v=102"></script>
 </body>
 </html>

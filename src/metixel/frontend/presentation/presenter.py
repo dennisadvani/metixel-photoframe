@@ -31,14 +31,14 @@ freeze the frame forever.  Two consequences of that decision are load-bearing:
 
 Video
 -----
-A video's slide has three parts, and only the middle one involves mpv:
+A video's slide has three parts, and only the middle one involves the player:
 
 1. **Fade in, paused.**  The item's *poster* — the pre-generated first-frame
    JPEG — is presented as an ordinary image, so the incoming crossfade is the
    same code path a photo uses and a video fades in on a still frame.
 2. **Play.**  Once the item is current, the video is handed to the backend's
-   player and the canvas starts showing it through an unpainted artwork rect
-   (see :mod:`metixel.display.qt_canvas`).  The still blurred ambient surround
+   player and the scene shows it in the artwork rect (a ``VideoOutput`` in
+   ``Frame.qml``, under the frame rings).  The still blurred ambient surround
    was built from the poster, so it does not move while the video plays.
 3. **Fade out, paused.**  At end-of-file — or when the item's window expires —
    the player is STOPPED and the outgoing layer becomes the pre-generated
@@ -930,13 +930,12 @@ class Presenter:
             return False
         if next_plan.ambient_strategy != "blur":
             return True
-        ready = getattr(self._backend, "backdrop_ready", None)
-        if ready is None:
-            return True  # a backend without backdrops cannot be waiting on one
         nxt = self._next_item()
         if nxt is None:
             return False
-        return bool(ready(next_plan, self._backdrop_source(nxt)))
+        # Every backend answers this (the ABC default is True for backends
+        # without a backdrop pipeline), so there is no missing-method case.
+        return bool(self._backend.backdrop_ready(next_plan, self._backdrop_source(nxt)))
 
     # -- Ambient backdrops ---------------------------------------------------
 
@@ -962,10 +961,9 @@ class Presenter:
             return False
         if plan.ambient_strategy != "blur":
             return True
-        ready = getattr(self._backend, "backdrop_ready", None)
-        if ready is None:
-            return True
-        return bool(ready(plan, self._backdrop_source(item)))
+        # The ABC default is True for backends without backdrops, so the
+        # boot screen never waits on something that is not coming.
+        return bool(self._backend.backdrop_ready(plan, self._backdrop_source(item)))
 
     def mark_presentation_started(self) -> None:
         """Note that the boot screen has finished fading out.
@@ -1002,16 +1000,16 @@ class Presenter:
         if self._layout.ambient_strategy != "blur":
             return
 
-        collect = getattr(self._backend, "collect_warm_backdrop", None)
-        warm = getattr(self._backend, "warm_backdrop", None)
-        if collect is None or warm is None or self._in_transition():
+        if self._in_transition():
             return
-        collect()
+        # ABC defaults make these safe on every backend: collect is a no-op
+        # returning False, warm a no-op, and backdrop_ready True.
+        self._backend.collect_warm_backdrop()
 
         item = self.current_item
         plan = self._current_plan()
         if item is not None and plan is not None and not self._backdrop_ready(plan, item):
-            self._request_backdrop(warm, plan, item)
+            self._request_backdrop(plan, item)
             return
 
         if not self._boot_complete:
@@ -1023,9 +1021,9 @@ class Presenter:
             and nxt_plan is not None
             and not self._backdrop_ready(nxt_plan, nxt_item)
         ):
-            self._request_backdrop(warm, nxt_plan, nxt_item)
+            self._request_backdrop(nxt_plan, nxt_item)
 
-    def _request_backdrop(self, warm: Any, plan: RenderPlan, item: MediaItem) -> None:
+    def _request_backdrop(self, plan: RenderPlan, item: MediaItem) -> None:
         """Ask the backend to build *item*'s backdrop, if its pixels are decoded.
 
         The handle is required because the finished backdrop is adopted into the
@@ -1038,14 +1036,11 @@ class Presenter:
         handle = self._cache.get(item.id)
         if handle is None:
             return
-        warm(plan, source, handle)
+        self._backend.warm_backdrop(plan, source, handle)
 
     def _backdrop_ready(self, plan: RenderPlan, item: MediaItem) -> bool:
-        """Whether *plan*'s backdrop is loaded, for a backend that has them."""
-        ready = getattr(self._backend, "backdrop_ready", None)
-        if ready is None:
-            return True
-        return bool(ready(plan, self._backdrop_source(item)))
+        """Whether *plan*'s backdrop is loaded (ABC default: always ready)."""
+        return bool(self._backend.backdrop_ready(plan, self._backdrop_source(item)))
 
     @staticmethod
     def _backdrop_source(item: MediaItem | None) -> Any:
@@ -1402,8 +1397,8 @@ class Presenter:
         if not self._queue:
             return
 
-        # Leaving the item: a playing video must stop here, or the mpv surface
-        # keeps its last frame on screen underneath the next item.  The ended
+        # Leaving the item: a playing video must stop here, or the video
+        # surface keeps its last frame on screen underneath the next item.  The ended
         # marker goes too, so it cannot decide the NEXT item's poster.
         self._stop_video()
         self._forget_video_last_frame()
@@ -1533,7 +1528,7 @@ class Presenter:
     def _stop_video(self) -> None:
         """Stop the player if one is running.  Idempotent.
 
-        Called on every move away from an item, so the mpv surface can never keep
+        Called on every move away from an item, so the video surface can never keep
         its last frame on screen underneath the next one.
         """
         if not self._video_active:

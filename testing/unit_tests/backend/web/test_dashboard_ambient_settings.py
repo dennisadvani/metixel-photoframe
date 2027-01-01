@@ -130,19 +130,39 @@ class TestFitModeOffersOnlyWhatTheEngineCanDraw:
 
         assert values == set(_FIT_MODE_TO_OVERFLOW), values
 
-    def test_the_ambient_group_is_hidden_in_cover_mode(self) -> None:
-        """Cover is full-bleed, so there is no letterbox for a fill to show in.
+    def test_the_ambient_group_follows_fit_and_smart_cover(self) -> None:
+        """Cover is full-bleed, so there is no letterbox for a fill to show in —
+        unless Smart Cover letterboxes opposite-orientation images.
 
-        The group has to be a single container the caller can hide, and it must be
-        hidden on load as well as on change — otherwise opening the page in cover
-        mode still offers controls over nothing.
+        The group has to be a single container the caller can hide, and it must
+        be hidden/shown on load as well as on change — otherwise opening the page
+        in cover mode still offers controls over nothing, or hides controls the
+        downgraded items need.
         """
         html = _html()
         js = _settings_js()
 
         assert 'id="ambient-group"' in html, "the ambient rows need one container"
-        assert '_toggleAmbientGroup(document.getElementById("cfg-fit").value)' in js
+        assert "_toggleAmbientGroup(" in js
         assert 'getElementById("cfg-fit")?.addEventListener' in js
+        assert 'getElementById("cfg-smart-cover")?.addEventListener' in js, (
+            "toggling Smart Cover must re-evaluate the Ambient Fill group"
+        )
+
+    def test_the_ambient_group_is_shown_for_smart_cover_in_cover(self) -> None:
+        """The visibility condition must include the Smart Cover exception."""
+        js = _settings_js()
+        match = re.search(
+            r"function _toggleAmbientGroup\(fitMode, smartCover\)\s*\{(.*?)\n    \}", js, re.DOTALL
+        )
+        assert match is not None, "_toggleAmbientGroup is not defined as expected"
+
+        body = match.group(1)
+        assert 'fitMode === "contain"' in body
+        assert 'fitMode === "cover" && smartCover' in body, (
+            "Smart Cover letterboxes opposite-orientation images in Cover mode, "
+            "so the Ambient Fill group must be shown there too"
+        )
 
     def test_every_ambient_row_is_inside_the_group(self) -> None:
         """A row left outside the container would stay visible in cover mode."""

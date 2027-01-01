@@ -490,9 +490,10 @@ class VideoProcessor:
                 info.get("duration"),
             )
 
-            # Extract thumbnail — always works regardless of transcode setting
-            if not thumb_path.exists():
-                self._extract_thumbnail(source_path, thumb_path)
+            # Extract thumbnail — always works regardless of transcode setting.
+            # extract_thumbnail itself skips a fresh cache entry and
+            # re-extracts one sized for a different panel.
+            self._extract_thumbnail(source_path, thumb_path, info)
 
             # Extract first + last frames for slideshow preload/swap.
             # These are required by the frontend — videos without cached
@@ -500,6 +501,7 @@ class VideoProcessor:
             first_frame, last_frame = self._extract_video_frames(
                 source_path,
                 file_hash,
+                info,
             )
 
             # Full profile check — the same decision the transcode phase uses,
@@ -722,8 +724,13 @@ class VideoProcessor:
             original_path=source,
             cached_path=cached,
             media_type=MediaType.VIDEO,
-            width=info.get("width", 0),
-            height=info.get("height", 0),
+            # Display dimensions, not coded: the plan and the first/last
+            # posters are laid out at the aspect the video *shows* at
+            # (SAR applied), and a coded width would squash a SAR≠1
+            # poster against the video.  Falls back to coded dims for
+            # probes that predate the display fields.
+            width=info.get("display_width") or info.get("width", 0),
+            height=info.get("display_height") or info.get("height", 0),
             duration_seconds=info.get("duration", 0.0),
             thumbnail_path=thumb,
             first_frame_path=first_frame,
@@ -816,14 +823,27 @@ class VideoProcessor:
         """Compute ffmpeg thread limit from the throttle percentage."""
         return compute_thread_limit(self._cpu_throttle_enabled, self._cpu_throttle_pct)
 
-    def _extract_thumbnail(self, source: Path, dest: Path) -> None:
+    def _extract_thumbnail(self, source: Path, dest: Path, info: dict | None = None) -> None:
         """Extract a thumbnail frame at 2 seconds into the video."""
+        expected = None
+        if info:
+            from metixel.backend.processing.ffmpeg_cmds import poster_size
+
+            sar = info.get("sample_aspect_ratio")
+            expected = poster_size(
+                int(info.get("width", 0)),
+                int(info.get("height", 0)),
+                sar if isinstance(sar, tuple) else None,
+                self._screen_w,
+                self._screen_h,
+            )
         extract_thumbnail(
             source,
             dest,
             self._screen_w,
             self._screen_h,
             self._timeout("thumbnail_extract", 300),
+            expected=expected,
         )
 
     def _probe(self, path: Path) -> dict:
@@ -865,8 +885,27 @@ class VideoProcessor:
         self,
         source: Path,
         file_hash: str,
+        info: dict | None = None,
     ) -> tuple[Path | None, Path | None]:
-        """Extract first and last frame JPEGs (see frames.extract_video_frames)."""
+        """Extract first and last frame JPEGs (see frames.extract_video_frames).
+
+        The probe's dimensions tell the extractor what size a current
+        frame must be, so a frame extracted for an earlier panel size
+        (the 1920×1080 fallback used before the frontend reports the
+        real resolution) is re-extracted rather than served forever.
+        """
+        expected = None
+        if info:
+            from metixel.backend.processing.ffmpeg_cmds import poster_size
+
+            sar = info.get("sample_aspect_ratio")
+            expected = poster_size(
+                int(info.get("width", 0)),
+                int(info.get("height", 0)),
+                sar if isinstance(sar, tuple) else None,
+                self._screen_w,
+                self._screen_h,
+            )
         return extract_video_frames(
             source,
             file_hash,
@@ -874,6 +913,7 @@ class VideoProcessor:
             self._screen_w,
             self._screen_h,
             self._timeout,
+            expected=expected,
         )
 
     @staticmethod

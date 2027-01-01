@@ -144,6 +144,51 @@ class TestProbe:
         # bitrate 5,000,000 bps → 5 Mbps
         assert info["bitrate"] == 5
 
+    def test_probe_video_reports_display_dimensions_for_non_square_pixels(self, monkeypatch):
+        """SAR 64:45 on 720×576 is displayed at 16:9, not the coded 1.25:1.
+
+        The plan and the posters must use the display dimensions, or a
+        SAR≠1 poster is squashed against the video it belongs to.
+        """
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(
+                stdout=self._probe_json(width=720, height=576, sample_aspect_ratio="64:45"),
+                returncode=0,
+                stderr="",
+            )
+        )
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
+        info = probe_video(Path("clip.mp4"), timeout=30)
+        assert info["width"] == 720 and info["height"] == 576, "coded dims stay coded"
+        assert info["sample_aspect_ratio"] == (64, 45)
+        assert info["display_width"] == 1024
+        assert info["display_height"] == 576
+
+    def test_probe_video_display_dimensions_match_coded_for_square_pixels(self, monkeypatch):
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(
+                stdout=self._probe_json(sample_aspect_ratio="1:1"),
+                returncode=0,
+                stderr="",
+            )
+        )
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
+        info = probe_video(Path("clip.mp4"), timeout=30)
+        assert (info["display_width"], info["display_height"]) == (1920, 1080)
+
+    def test_probe_video_display_dimensions_match_coded_when_sar_unknown(self, monkeypatch):
+        fake = mock.MagicMock(
+            return_value=SimpleNamespace(
+                stdout=self._probe_json(sample_aspect_ratio="N/A"),
+                returncode=0,
+                stderr="",
+            )
+        )
+        monkeypatch.setattr("metixel.backend.processing.probe.subprocess.run", fake)
+        info = probe_video(Path("clip.mp4"), timeout=30)
+        assert info["sample_aspect_ratio"] is None
+        assert (info["display_width"], info["display_height"]) == (1920, 1080)
+
     def test_probe_video_level_normalised_from_int(self, monkeypatch):
         fake = mock.MagicMock(
             return_value=SimpleNamespace(stdout=self._probe_json(level=40), returncode=0, stderr="")
@@ -268,6 +313,44 @@ class TestFfmpegCmds:
         f = _scale_filter(1920, 1080)
         assert "scale='min(1920,iw)':'min(1080,ih)'" in f
         assert "pad='ceil(iw/2)*2:ceil(ih/2)*2" in f
+
+    def test_scale_filter_converts_coded_pixels_to_display_pixels(self):
+        """SAR≠1 streams must be rescaled by display, not coded, dimensions.
+
+        Without the conversion a 720×576 SAR 64:45 clip extracts at
+        720×576 (1.25:1) while the video plays at 16:9.
+        """
+        from metixel.backend.processing.ffmpeg_cmds import _scale_filter
+
+        f = _scale_filter(1920, 1200)
+        assert "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,setsar=1" in f
+        assert f.index("setsar=1") < f.index("force_original_aspect_ratio")
+
+    @pytest.mark.parametrize(
+        "source_w, source_h, sar, screen_w, screen_h, expected",
+        [
+            (3840, 2160, None, 1920, 1200, (1920, 1080)),
+            (1080, 1920, None, 1920, 1200, (676, 1200)),
+            (1080, 1920, None, 1920, 1080, (608, 1080)),
+            (720, 576, (64, 45), 1920, 1200, (1024, 576)),
+            (1280, 720, None, 1920, 1200, (1280, 720)),
+            (1920, 1080, None, 1920, 1200, (1920, 1080)),
+            (1921, 1081, None, 1920, 1200, (1920, 1080)),
+        ],
+    )
+    def test_poster_size_mirrors_the_scale_filter(
+        self, source_w, source_h, sar, screen_w, screen_h, expected
+    ):
+        """Verified against real ffmpeg: the predicted size is the produced size."""
+        from metixel.backend.processing.ffmpeg_cmds import poster_size
+
+        assert poster_size(source_w, source_h, sar, screen_w, screen_h) == expected
+
+    def test_poster_size_rejects_unusable_dimensions(self):
+        from metixel.backend.processing.ffmpeg_cmds import poster_size
+
+        assert poster_size(0, 1080, None, 1920, 1200) is None
+        assert poster_size(1920, 1080, None, 0, 1200) is None
 
     def test_the_colour_re_tag_leads_every_frame_filter(self):
         """The re-tag must be FIRST in the chain, and it must be present at all.
@@ -534,6 +617,49 @@ class TestFrames:
         monkeypatch.setattr("metixel.backend.processing.frames.subprocess.run", fake)
         first, last = extract_video_frames(
             Path("in.mp4"), "abc123", tmp_path, 1920, 1080, timeout_fn=lambda key, default: default
+        )
+        assert first is not None and last is not None
+        fake.assert_not_called()
+
+    def test_extract_video_frames_reextracts_a_stale_sized_frame(self, monkeypatch, tmp_path):
+        """A frame extracted for the 1920×1080 fallback box must not be
+        served forever on a 1920×1200 panel."""
+        from PIL import Image
+
+        for name, size in (
+            ("abc123.1.frame.jpg", (608, 1080)),
+            ("abc123.2.frame.jpg", (608, 1080)),
+        ):
+            Image.new("RGB", size, (10, 20, 30)).save(tmp_path / name, format="JPEG")
+        fake = mock.MagicMock()
+        monkeypatch.setattr("metixel.backend.processing.frames.subprocess.run", fake)
+        first, last = extract_video_frames(
+            Path("in.mp4"),
+            "abc123",
+            tmp_path,
+            1920,
+            1200,
+            timeout_fn=lambda key, default: default,
+            expected=(676, 1200),
+        )
+        assert first is not None and last is not None
+        assert fake.call_count == 2, "stale frames must be re-extracted"
+
+    def test_extract_video_frames_keeps_a_currently_sized_frame(self, monkeypatch, tmp_path):
+        from PIL import Image
+
+        for name in ("abc123.1.frame.jpg", "abc123.2.frame.jpg"):
+            Image.new("RGB", (676, 1200), (10, 20, 30)).save(tmp_path / name, format="JPEG")
+        fake = mock.MagicMock()
+        monkeypatch.setattr("metixel.backend.processing.frames.subprocess.run", fake)
+        first, last = extract_video_frames(
+            Path("in.mp4"),
+            "abc123",
+            tmp_path,
+            1920,
+            1200,
+            timeout_fn=lambda key, default: default,
+            expected=(676, 1200),
         )
         assert first is not None and last is not None
         fake.assert_not_called()
@@ -1524,3 +1650,44 @@ class TestProbeFailureHonesty:
         assert proc.requires_encode(scan) is True, (
             "a cache the frame cannot read is a cache to re-encode, not an exception"
         )
+
+
+class TestBuildItemUsesDisplayDimensions:
+    """The playlist dims are the *display* dims, so the plan and the
+    posters agree with the video as shown."""
+
+    def test_display_dimensions_win_over_coded(self, tmp_path: Path) -> None:
+        from metixel.backend.processing.video import TranscodeStatus
+
+        proc = VideoProcessor(cache_dir=tmp_path / "cache")
+        item = proc._build_item(
+            tmp_path / "clip.mp4",
+            tmp_path / "clip.mp4",
+            tmp_path / "thumb.jpg",
+            {
+                "width": 720,
+                "height": 576,
+                "display_width": 1024,
+                "display_height": 576,
+                "duration": 1.0,
+            },
+            "local",
+            "HASH",
+            status=TranscodeStatus.NOT_TRANSCODED,
+        )
+        assert (item.width, item.height) == (1024, 576)
+
+    def test_coded_dimensions_are_the_fallback(self, tmp_path: Path) -> None:
+        from metixel.backend.processing.video import TranscodeStatus
+
+        proc = VideoProcessor(cache_dir=tmp_path / "cache")
+        item = proc._build_item(
+            tmp_path / "clip.mp4",
+            tmp_path / "clip.mp4",
+            tmp_path / "thumb.jpg",
+            {"width": 1920, "height": 1080, "duration": 1.0},
+            "local",
+            "HASH",
+            status=TranscodeStatus.NOT_TRANSCODED,
+        )
+        assert (item.width, item.height) == (1920, 1080)

@@ -23,6 +23,7 @@ drop the previous pattern.  ``render()`` returning ``[]`` is the clear.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from metixel.display.backend import DisplayBackend
@@ -51,9 +52,34 @@ _COLOUR_BARS: tuple[str, ...] = (
     "#0000ff",
 )
 
-#: Grid divisions — ten cells across and down, so the lines land on the
-#: tenths a user measures against.
+#: Grid divisions — the target count along the shorter axis, so the lines
+#: land on roughly the tenths a user measures against.
 _GRID_DIVISIONS = 10
+
+#: Cap on divisions per axis: a panel whose GCD is tiny (e.g. 1921×1081)
+#: would otherwise get thousands of lines.
+_MAX_GRID_DIVISIONS = 24
+
+
+def _square_divisions(width: float, height: float) -> tuple[int, int]:
+    """Division counts ``(n_x, n_y)`` that make the grid cells square.
+
+    ``width / n_x == height / n_y`` exactly when the counts are the panel
+    dimensions divided by their GCD — 1920×1200 → 16×10, 1920×1080 →
+    16×9, both 120 px squares.  When the GCD would exceed
+    ``_MAX_GRID_DIVISIONS`` on either axis, fall back to rounding each
+    axis against a target cell of ``min(w, h) / _GRID_DIVISIONS`` — the
+    cells are then square to within half a cell instead of exactly.
+    """
+    w, h = int(width), int(height)
+    if w <= 0 or h <= 0:
+        return (_GRID_DIVISIONS, _GRID_DIVISIONS)
+    g = math.gcd(w, h)
+    n_x, n_y = w // g, h // g
+    if n_x <= _MAX_GRID_DIVISIONS and n_y <= _MAX_GRID_DIVISIONS:
+        return (n_x, n_y)
+    cell = min(w, h) / _GRID_DIVISIONS
+    return (max(1, round(w / cell)), max(1, round(h / cell)))
 
 
 def _grey(value: int) -> str:
@@ -174,17 +200,24 @@ class TestPatternLayer(OverlayLayer):
         ]
 
     def _render_grid(self) -> list[OverlayElement]:
-        """Black field, white lines on the tenths, centre lines doubled.
+        """Black field, white lines, SQUARE cells, centre lines doubled.
+
+        The cells are square so a stretched or sheared panel is obvious at
+        a glance — the whole point of the pattern.  Dividing both axes by
+        the same count would make rectangles on any non-square panel, so
+        the division counts are chosen per axis (see
+        :func:`_square_divisions`).
 
         Lines are thin (2 px on a 1080p panel) so the field stays mostly
         black — the point is geometry, not a white screen with gaps.
         """
         w, h = float(self._screen_w), float(self._screen_h)
+        n_x, n_y = _square_divisions(w, h)
         thickness = max(1.0, round(min(w, h) / 540.0))
         centre = thickness * 2.0
 
-        def line_thickness(index: int) -> float:
-            return centre if index == _GRID_DIVISIONS // 2 else thickness
+        def line_thickness(index: int, divisions: int) -> float:
+            return centre if index == divisions // 2 else thickness
 
         elements = [OverlayElement.rect_element((0.0, 0.0, w, h), "#000000", z=self.next_z())]
         # Border, so the panel edges are part of the grid too.
@@ -204,16 +237,18 @@ class TestPatternLayer(OverlayLayer):
                 (w - thickness, 0.0, thickness, h), "#ffffff", z=self.next_z()
             )
         )
-        for i in range(1, _GRID_DIVISIONS):
-            t = line_thickness(i)
+        for i in range(1, n_x):
+            t = line_thickness(i, n_x)
             elements.append(
                 OverlayElement.rect_element(
-                    (i * w / _GRID_DIVISIONS - t / 2.0, 0.0, t, h), "#ffffff", z=self.next_z()
+                    (i * w / n_x - t / 2.0, 0.0, t, h), "#ffffff", z=self.next_z()
                 )
             )
+        for i in range(1, n_y):
+            t = line_thickness(i, n_y)
             elements.append(
                 OverlayElement.rect_element(
-                    (0.0, i * h / _GRID_DIVISIONS - t / 2.0, w, t), "#ffffff", z=self.next_z()
+                    (0.0, i * h / n_y - t / 2.0, w, t), "#ffffff", z=self.next_z()
                 )
             )
         return elements

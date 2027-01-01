@@ -128,6 +128,17 @@ class FakeBackend:
     def video_finished(self) -> bool:
         return self._video_finished
 
+    # -- Ambient backdrop (ABC defaults) -------------------------------------
+
+    def backdrop_ready(self, plan: object, source: object) -> bool:
+        return True
+
+    def warm_backdrop(self, plan: object, source: object, handle: object = None) -> None:
+        pass
+
+    def collect_warm_backdrop(self) -> bool:
+        return False
+
     # -- Test helpers --------------------------------------------------------
 
     def finish_video(self) -> None:

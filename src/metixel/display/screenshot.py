@@ -8,9 +8,8 @@ Why grim, and why it is driven by the backend
 things live outside Qt's paint system and would be missing from a
 ``QWidget.grab()``:
 
-* the video surface — :class:`~metixel.display.qt_mpv.MpvRenderWidget` is a
-  ``QOpenGLWidget`` rendering into its own framebuffer, which ``grab()`` does
-  not capture;
+* the video surface — the scene's ``VideoOutput`` is composited by the
+  compositor, not by a widget paint event, so a widget grab misses it;
 * the rotation — applied as a compositor output transform
   (``WlrOutput.set_mode`` → ``wlr-randr --transform``), so Qt always paints
   logical, unrotated coordinates.  A widget grab would need rotating afterwards

@@ -39,7 +39,8 @@ class DisplayBackend(ABC):
     """Hardware-agnostic display surface.
 
     Implementations:
-    - :class:`~metixel.display.qt_backend.PySide6Backend` (Raspberry Pi: cage + Qt + mpv)
+    - :class:`~metixel.display.qt_qml_backend.QmlBackend`
+      (Raspberry Pi: cage + Qt Quick + Qt Multimedia)
     - :class:`~metixel.display.tk_backend.TkBackend` (Desktop dev: tkinter)
     - :class:`~metixel.display.wayland_backend.WaylandBackend` (Phase 2: not yet implemented)
     """
@@ -72,8 +73,8 @@ class DisplayBackend(ABC):
         The presentation layer filters video items out of the playlist rather
         than attempting playback once per item per cycle.
 
-        Declared on the ABC, not merely on the implementations: the playlist
-        filter in ``presentation/queue.py`` reads it, so a backend that silently
+        Declared on the ABC, not merely on the implementations: the presenter
+        reads it when deciding whether a video item can be played, so a backend that silently
         omitted it would raise at the first video rather than degrading.
         """
         return True
@@ -263,6 +264,37 @@ class DisplayBackend(ABC):
             self.present(plan, image, alpha)
         else:
             self.present(prev_plan, prev_image, 1.0)
+
+    # -- Ambient backdrop ----------------------------------------------------
+
+    def backdrop_ready(self, plan: RenderPlan, source: Any) -> bool:  # noqa: B027
+        """Whether *plan*'s ambient backdrop for *source* is ready to show.
+
+        Defaults to ``True``: a backend with no backdrop pipeline (the Tk dev
+        backend, the Phase 2 stub) has nothing to wait for, and the presenter
+        must never hold a slide on something that is not coming.  Backends
+        that build backdrops off-screen (QmlBackend, via a throttled
+        subprocess) override this so a transition is held until the blur
+        exists rather than starting against a flat band.
+        """
+        return True
+
+    def warm_backdrop(self, plan: RenderPlan, source: Any, handle: Any = None) -> None:  # noqa: B027
+        """Start building *plan*'s backdrop for *source*, non-blocking.
+
+        Default is a no-op.  The presenter calls this one slide ahead, so the
+        work happens in idle time; backends without a backdrop pipeline
+        simply do nothing.
+        """
+
+    def collect_warm_backdrop(self) -> bool:  # noqa: B027
+        """Adopt a finished backdrop, if one is ready. Returns True on change.
+
+        Default is ``False`` (nothing to adopt).  Backends that warm
+        backdrops in the background override this; the presenter calls it
+        outside transitions, never mid-fade.
+        """
+        return False
 
     # -- Artwork -------------------------------------------------------------
 

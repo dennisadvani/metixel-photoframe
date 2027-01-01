@@ -377,6 +377,32 @@ class QmlBackend(DisplayBackend):
         # hands the retained source back through the SAME decoder, so a recovered
         # image is identical to the one that was evicted.
         self._images = ArtworkStore(decode=self._decode)
+        # Crop cache: (source key, source rect) -> cropped handle.  The crop
+        # is done in Python (see ``_cropped_handle``) because this Qt build
+        # ignores ``Image.sourceClipRect``; a tick re-presenting the same
+        # slide costs one dict lookup instead of a re-crop.
+        #
+        # Bounded like the store it indexes into, and kept in step with it:
+        # a cached URL whose crop was evicted from ``_images`` is a stale
+        # pointer to a blank layer, so a hit is only honoured while the
+        # crop is still in the store.  ``destroy()`` and ``unload_image()``
+        # drop the entries for a key, and the cap evicts the oldest first.
+        # Only the GUI thread touches it (``present`` / ``unload_image``).
+        self._cropped: OrderedDict[tuple[str, tuple[float, float, float, float]], str] = (
+            OrderedDict()
+        )
+        # Crop recovery specs: crop key -> (source key, window).  A crop
+        # stored in ``_images`` has no retained source of its own, so the
+        # store's eviction would leave the scene asking for a key it can
+        # never recover — a blank layer until the source changes (QML does
+        # not re-request an unchanged URL, so the next ``present`` tick
+        # re-cropping is not enough).  Keeping the spec lets the image
+        # provider rebuild the crop from the original on demand, exactly
+        # as the store rebuilds an evicted original from its source.
+        # Dropped with the key in ``unload_image`` / ``destroy``; the cap
+        # eviction of ``_cropped`` keeps the spec, since recovery is the
+        # point of keeping it.
+        self._crop_specs: dict[str, tuple[str, tuple[float, float, float, float]]] = {}
 
         # Video
         self._video: Any = None
@@ -454,8 +480,24 @@ class QmlBackend(DisplayBackend):
         from PySide6.QtQml import QQmlApplicationEngine
         from PySide6.QtQuick import QQuickWindow
 
-        self._width = int(width) or 1920
-        self._height = int(height) or 1200
+        # Auto size (0) means "the panel's current mode", not a fixed
+        # guess: hard-coding 1920x1200 (the Metixel panel) squashes every
+        # image vertically on a 1080p panel, because the scene is laid out
+        # for a taller canvas than the compositor actually has.  Explicit
+        # width/height from the config win; detection fills only the axes
+        # the user left auto, and falls back to the Metixel panel size
+        # when detection fails (never abort startup over this).
+        self._width = int(width) or 0
+        self._height = int(height) or 0
+        if not self._width or not self._height:
+            detected = self._detect_output_size()
+            if detected is not None:
+                if not self._width:
+                    self._width = detected[0]
+                if not self._height:
+                    self._height = detected[1]
+        self._width = self._width or 1920
+        self._height = self._height or 1200
         self._fps_limit = fps_limit
 
         if QGuiApplication.instance() is None:
@@ -495,8 +537,6 @@ class QmlBackend(DisplayBackend):
 
         root.setProperty("screenW", self._width)
         root.setProperty("screenH", self._height)
-        root.setProperty("artworkSrcW", 0.0)
-        root.setProperty("artworkSrcH", 0.0)
         root.setProperty("backColour", self._background_colour())
         root.setProperty("videoVisible", False)
         root.setProperty("overlayElements", [])
@@ -554,6 +594,8 @@ class QmlBackend(DisplayBackend):
         self._timer = None
         self._root = None
         self._engine = None
+        self._cropped.clear()
+        self._crop_specs.clear()
         self._images.clear()
 
     def loop_running(self) -> bool:
@@ -689,7 +731,7 @@ class QmlBackend(DisplayBackend):
             return
 
         self._apply_plan(root, plan)
-        root.setProperty("artworkSource", self._url(image))
+        root.setProperty("artworkSource", self._cropped_handle(image, plan))
         root.setProperty("artworkOpacity", float(alpha))
         root.setProperty("prevArtworkOpacity", 0.0)
         # A single layer means no fade is running, so the tick can go back to the
@@ -729,14 +771,14 @@ class QmlBackend(DisplayBackend):
         # frame geometry is the destination's, and the outgoing artwork is clipped
         # to its own rect below.
         self._apply_plan(root, plan)
-        root.setProperty("artworkSource", self._url(image))
+        root.setProperty("artworkSource", self._cropped_handle(image, plan))
         root.setProperty("artworkOpacity", float(alpha))
 
         if prev_plan is None:
             root.setProperty("prevArtworkOpacity", 0.0)
             root.setProperty("prevBackdropOpacity", 0.0)
         else:
-            root.setProperty("prevArtworkSource", self._url(prev_image))
+            root.setProperty("prevArtworkSource", self._cropped_handle(prev_image, prev_plan))
             # The outgoing GROUP fades with ``prev_alpha`` — the transition
             # engine's own value for the outgoing layer.
             #
@@ -759,7 +801,6 @@ class QmlBackend(DisplayBackend):
             root.setProperty("prevBackdropOpacity", float(prev_alpha))
             root.setProperty("prevArtworkOpacity", float(prev_alpha))
             self._apply_rect(root, "prevArtwork", prev_plan.artwork_dst)
-            self._apply_source_rect(root, "prevArtwork", prev_plan.artwork_src)
 
         # A blend is on screen, so run the tick at the display's refresh rate until
         # it is not — a 30 Hz tick makes a long dissolve step visibly.  See
@@ -798,8 +839,9 @@ class QmlBackend(DisplayBackend):
         else:
             self._apply_rect(root, "ambient", plan.ambient)
 
+        # The source crop is applied in Python (_cropped_handle), not by
+        # QML: this Qt build ignores Image.sourceClipRect.
         self._apply_rect(root, "artwork", plan.artwork_dst)
-        self._apply_source_rect(root, "artwork", plan.artwork_src)
 
         # Rings: disjoint rectangles, drawn in the order the framing spec mandates.
         root.setProperty("whitespaceRects", [_rect(r) for r in plan.whitespace])
@@ -813,18 +855,142 @@ class QmlBackend(DisplayBackend):
         root.setProperty(f"{prefix}W", float(w))
         root.setProperty(f"{prefix}H", float(h))
 
-    def _apply_source_rect(self, root: QQuickWindow, prefix: str, src: Any) -> None:
-        """The source crop for the fit mode, fed to ``Image.sourceClipRect``.
+    def _cropped_handle(self, handle: Any, plan: RenderPlan) -> Any:
+        """Return a handle for *plan*'s source window, cropping in Python.
 
-        Qt crops in the scene graph for free; the raster backend instead pre-scaled
-        every slide to a pixmap and cached it, which cost memory per slide and a
-        rescale on every cache miss.
+        The crop is done here, not in QML: ``Image.sourceClipRect`` is not
+        honoured for ``image://`` provider images — verified offscreen on
+        Qt 6.8.2 (the Pi) and 6.12: the scene rendered the whole image
+        stretched into ``artwork_dst``, clip rect and all, while the same
+        clip on a file source cropped correctly.  So the source window is
+        applied by cropping the decoded ``QImage`` and serving the crop
+        through the same store.  The crop is cached per (key, rect) so a
+        tick re-presenting the same slide costs one dict lookup.  The cache
+        is capped at :data:`MAX_STORED_IMAGES` and invalidated on
+        :meth:`unload_image` / :meth:`destroy`, and a hit is only honoured
+        while the crop is still in the store — a cached URL for an evicted
+        crop would blank the layer.  Any failure falls back to the
+        un-cropped handle — a slightly stretched frame beats a blank one.
+
+        ``plan.artwork_src`` is expressed in the *media's* pixels, not the
+        decoded image's: a video is laid out against the video's dimensions
+        but drawn as its pre-generated first/last-frame poster, which
+        ffmpeg has already shrunk to fit the screen.  Cropping in media
+        pixels therefore overruns the poster, and ``QImage.copy`` pads the
+        overhang black rather than clipping it — the poster in the corner
+        with the rest of the panel black.  :meth:`RenderPlan.source_window`
+        rescales the window into the image being drawn (the identity for a
+        photo, whose cached dimensions are the plan's), and the window is
+        clamped into the image afterwards so a plan that does not state its
+        media size cannot overrun either.
         """
-        x, y, w, h = src
-        root.setProperty(f"{prefix}SrcX", float(x))
-        root.setProperty(f"{prefix}SrcY", float(y))
-        root.setProperty(f"{prefix}SrcW", float(w))
-        root.setProperty(f"{prefix}SrcH", float(h))
+        key = self._key_of(handle)
+        if key is None:
+            return handle
+        image = self._images.serve(key)
+        if image is None:
+            return handle
+        src = plan.source_window(image.width(), image.height())
+        # Clamp into the image: source_window() already does this when the
+        # plan states a source_size, but a plan that does not leaves the
+        # raw window unchanged, and copy() pads overhang black.
+        x = min(max(float(src[0]), 0.0), float(image.width()))
+        y = min(max(float(src[1]), 0.0), float(image.height()))
+        w = min(max(float(src[2]), 0.0), float(image.width()) - x)
+        h = min(max(float(src[3]), 0.0), float(image.height()) - y)
+        if w < 1.0 or h < 1.0:
+            return handle
+        # Full image already: nothing to crop.
+        if x <= 0 and y <= 0 and w >= image.width() and h >= image.height():
+            return handle
+        window = (x, y, w, h)
+        cache_key = (key, window)
+        cached = self._cropped.get(cache_key)
+        if cached is not None:
+            # Only a crop still in the store is a hit.  The store's cap can
+            # evict a crop, and returning its URL then hands the scene a
+            # miss — a blank layer.  ``serve()`` pins the crop so it stays
+            # for the scene's request; a miss here means it was evicted,
+            # so fall through and re-crop from the source image, which
+            # ``serve()`` above has just pinned or recovered.
+            crop_key = self._key_of(cached)
+            if crop_key is not None and self._images.serve(crop_key) is not None:
+                self._cropped.move_to_end(cache_key)
+                return cached
+            self._cropped.pop(cache_key, None)
+        try:
+            cropped = image.copy(int(x), int(y), int(w), int(h))
+        except Exception:  # noqa: BLE001 - fall back to the un-cropped handle
+            logger.debug("Artwork crop failed for %s", key, exc_info=True)
+            return handle
+        if cropped.isNull():
+            return handle
+        crop_key = f"{key}@{int(x)},{int(y)},{int(w)},{int(h)}"
+        self._crop_specs[crop_key] = (key, window)
+        self._images.add(crop_key, cropped)
+        url = f"image://{PROVIDER_ID}/{crop_key}"
+        self._cropped[cache_key] = url
+        while len(self._cropped) > MAX_STORED_IMAGES:
+            _old_key, old_url = self._cropped.popitem(last=False)
+            old_crop = self._key_of(old_url)
+            if old_crop is not None:
+                # The store decides when it can actually go (served window).
+                self._images.release(old_crop)
+        return url
+
+    def _serve_artwork(self, image_id: str) -> Any | None:
+        """Serve *image_id* for the scene, rebuilding an evicted crop.
+
+        The image provider calls this instead of ``_images.serve`` directly:
+        a crop has no retained source in the store, so a plain ``serve``
+        on an evicted crop returns ``None`` and the layer stays blank
+        until its source changes.  With the recovery spec kept in
+        :attr:`_crop_specs`, the crop is re-cut from its original here —
+        ``serve`` on the original recovers the original itself if that
+        was evicted too — and stored again, so the scene gets pixels on
+        the first request after any eviction.
+        """
+        spec = self._crop_specs.get(image_id)
+        if spec is None:
+            return self._images.serve(image_id)
+        image = self._images.serve(image_id)
+        if image is not None:
+            return image
+        source_key, window = spec
+        original = self._images.serve(source_key)
+        if original is None:
+            return None
+        x, y, w, h = window
+        try:
+            cropped = original.copy(int(x), int(y), int(w), int(h))
+        except Exception:  # noqa: BLE001 - a miss is the old behaviour, not a crash
+            logger.debug("Artwork crop recovery failed for %s", image_id, exc_info=True)
+            return None
+        if cropped.isNull():
+            return None
+        self._images.add(image_id, cropped)
+        return cropped
+
+    def _drop_crops_for(self, key: str) -> None:
+        """Drop every cached crop derived from *key*, or *key* itself a crop.
+
+        The source image is released by :meth:`unload_image` separately; here
+        only the derived handles go, so a later present re-crops from the
+        (recoverable) source instead of serving a stale crop URL.  The
+        recovery spec goes too: keeping it would let a stale URL resurrect
+        a crop the presenter has released.
+        """
+        for cache_key, url in list(self._cropped.items()):
+            if cache_key[0] != key and self._key_of(url) != key:
+                continue
+            del self._cropped[cache_key]
+            crop_key = self._key_of(url)
+            if crop_key is not None and crop_key != key:
+                self._crop_specs.pop(crop_key, None)
+                self._images.release(crop_key)
+        if key in self._crop_specs:
+            self._crop_specs.pop(key, None)
+            self._images.release(key)
 
     # -- Artwork -------------------------------------------------------------
 
@@ -897,6 +1063,7 @@ class QmlBackend(DisplayBackend):
         if key is None:
             return
         self._images.release(key)
+        self._drop_crops_for(key)
 
     @staticmethod
     def _key_of(handle: Any) -> str | None:
@@ -926,8 +1093,16 @@ class QmlBackend(DisplayBackend):
         The ONE place a request is built, so the readiness check, the warm request
         and the adoption cannot disagree about what a backdrop is — a disagreement
         there would hold every slide forever. Mirrors ``FrameCanvas.backdrop_request``.
+
+        A plan with no ambient band has nothing to blur: in ``crop`` (cover)
+        the artwork fills the window, so the ambient layer is never visible
+        and building a backdrop for it would only burn CPU and hold
+        transitions on a blur nobody can see.  The strategy alone does not
+        say this — a crop plan still carries ``ambient_strategy == "blur"``
+        from the config, so the gate is the plan's ambient rect, which is
+        the same condition ``_apply_plan`` uses to hide the layer.
         """
-        if plan.ambient_strategy != "blur" or source is None:
+        if plan.ambient is None or plan.ambient_strategy != "blur" or source is None:
             return None
         _, _, width, height = int_rect(plan.screen)
         return BackdropRequest.build(
@@ -1030,6 +1205,19 @@ class QmlBackend(DisplayBackend):
         re-resolves immediately even mid-fade — only the outcome for one backdrop
         is frozen.
         """
+        # No ambient band: the artwork covers the window (``crop``), so the
+        # ambient layer must stay hidden.  ``_apply_plan`` hid it, but this
+        # method used to re-enable it unconditionally — painting a blur
+        # (or a flat fill) under an artwork that was supposed to cover it,
+        # which was exactly what showed through when the artwork layer
+        # went blank.  Clear the pin too, so the next plan with a band
+        # re-resolves instead of inheriting a frozen nothing.
+        if plan.ambient is None:
+            root.setProperty("ambientVisible", False)
+            root.setProperty("ambientSource", self._url(None))
+            self._ambient_pin_job = None
+            self._ambient_pin_path = None
+            return
         # The canvas background follows the INCOMING item, so once the outgoing
         # group's opacity reaches 0 the frame is standing on the new colour rather
         # than the old one.  While the outgoing item is still opaque it covers this
@@ -1061,7 +1249,10 @@ class QmlBackend(DisplayBackend):
     def _apply_prev_backdrop(
         self, root: QQuickWindow, prev_plan: RenderPlan | None, source: Any
     ) -> None:
-        if prev_plan is None:
+        if prev_plan is None or prev_plan.ambient is None:
+            # No ambient band on the outgoing item (``crop``): nothing to
+            # paint behind it, and ``backdrop_request`` builds no blur for
+            # it either.
             root.setProperty("prevAmbientVisible", False)
             return
         # Colour AND geometry both follow the outgoing plan: the group is only
@@ -1230,6 +1421,40 @@ class QmlBackend(DisplayBackend):
         self._root.setProperty("mouldingRects", [])
         self._root.setProperty("overlayElements", [])
 
+    def _detect_output_size(self) -> tuple[int, int] | None:
+        """The panel's current ``(width, height)`` via wlr-randr, or ``None``.
+
+        Used only when the config leaves a dimension auto (0).  Prefers the
+        mode the output is actually running, then the preferred mode, then
+        the first listed.  Never raises — a missing wlr-randr must degrade
+        to the fallback size, not abort startup.
+        """
+        try:
+            modes = self._wlr().list_modes()
+        except Exception:  # noqa: BLE001 - detection is best-effort
+            logger.debug("Output size detection failed", exc_info=True)
+            return None
+
+        def _usable(mode: Any) -> tuple[int, int] | None:
+            if not isinstance(mode, dict):
+                return None
+            w, h = mode.get("width"), mode.get("height")
+            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                return (w, h)
+            return None
+
+        for key in ("current", "preferred"):
+            for mode in modes:
+                if isinstance(mode, dict) and mode.get(key):
+                    size = _usable(mode)
+                    if size is not None:
+                        return size
+        for mode in modes:
+            size = _usable(mode)
+            if size is not None:
+                return size
+        return None
+
     def _wlr(self) -> Any:
         """The shared :class:`WlrOutput` adapter, built once."""
         if self._wlr_output is None:
@@ -1333,10 +1558,11 @@ def _image_provider(backend: QmlBackend) -> Any:
             def requestImage(  # noqa: N802 - Qt naming
                 self, image_id: str, size: Any, requested_size: Any
             ) -> Any:
-                # serve() pins the id as recently requested AND returns the stored
-                # image. That pin is what keeps a layer the scene is still painting
-                # from being evicted underneath it -- see ArtworkStore.
-                image = backend._images.serve(image_id)  # noqa: SLF001 - owner-private
+                # _serve_artwork pins the id as recently requested AND returns
+                # the stored image, rebuilding an evicted crop from its
+                # original rather than returning nothing -- see
+                # ArtworkStore and QmlBackend._serve_artwork.
+                image = backend._serve_artwork(image_id)  # noqa: SLF001 - owner-private
                 if image is None:
                     # A missing key returns a null image, which QML renders as
                     # nothing. That is the correct outcome for an unloaded handle,

@@ -61,24 +61,62 @@ def _orientation_for_rotation(rotation: int) -> str:
 def scale_screen(base: Screen, width_px: int, height_px: int) -> Screen:
     """Return *base* re-expressed at a different pixel resolution.
 
-    The physical millimetres are held constant and only ``width_px`` /
-    ``height_px`` change, which is what keeps mat bands physically identical
-    (in mm) across panels of differing pixel density.  ``to_px()`` divides the
-    millimetre geometry by the *new* pixels-per-mm, so a 2560 x 1600 panel
-    still renders a 40 mm ``gallery`` ring as 40 mm — not as 40 px.
+    When the pixel aspect matches the preset's millimetre aspect (e.g.
+    2560 x 1600 on the 16:10 Metixel panel), the physical millimetres are
+    held constant and only ``width_px`` / ``height_px`` change, which is what
+    keeps mat bands physically identical (in mm) across panels of differing
+    pixel density.  ``to_px()`` divides the millimetre geometry by the *new*
+    pixels-per-mm, so a 2560 x 1600 panel still renders a 40 mm ``gallery``
+    ring as 40 mm — not as 40 px.
+
+    When the pixel aspect differs (a 1920 x 1080 panel on the 16:10
+    preset), holding the millimetres constant would make pixels-per-mm
+    differ per axis, and ``to_px()`` would stretch every artwork
+    horizontally.  The millimetre geometry is therefore rescaled so the mm
+    aspect matches the pixel aspect, preserving the *shorter* side (the
+    reference dimension style fractions resolve against).  The housing is
+    rescaled the same way.
 
     A non-positive pixel dimension means "unknown", and the base preset's own
     pixel dimensions are kept rather than inventing a resolution.
     """
     if width_px <= 0 or height_px <= 0:
         return base
+
+    def _match_aspect(short_mm: float, px_long: float, px_short: float) -> float:
+        """The long side in mm that makes mm aspect == pixel aspect."""
+        return short_mm * (px_long / px_short)
+
+    # Only rescale when the aspect mismatch is material: the preset's mm
+    # dimensions are physical measurements rounded to the nearest mm, so a
+    # sub-1% difference (518x324 mm vs 1920x1200 px) is rounding, not a
+    # different panel.
+    def _aspect_mismatch(mm_w: float, mm_h: float) -> bool:
+        return abs((mm_w / mm_h) / (width_px / height_px) - 1.0) > 0.01
+
+    width_mm, height_mm = base.width_mm, base.height_mm
+    housing_w, housing_h = base.housing_width_mm, base.housing_height_mm
+    rescale = width_mm > 0 and height_mm > 0 and _aspect_mismatch(width_mm, height_mm)
+    if rescale:
+        if width_mm >= height_mm:
+            width_mm = _match_aspect(height_mm, width_px, height_px)
+        else:
+            height_mm = _match_aspect(width_mm, height_px, width_px)
+    # The housing is rescaled only when the active area was: it must stay
+    # at least as wide as the (rescaled) active area, or Screen validation
+    # rejects the geometry.  The bezel's own aspect need not match pixels.
+    if rescale and housing_w and housing_h:
+        if housing_w >= housing_h:
+            housing_w = _match_aspect(housing_h, width_px, height_px)
+        else:
+            housing_h = _match_aspect(housing_w, height_px, width_px)
     return Screen(
-        width_mm=base.width_mm,
-        height_mm=base.height_mm,
+        width_mm=width_mm,
+        height_mm=height_mm,
         width_px=float(width_px),
         height_px=float(height_px),
-        housing_width_mm=base.housing_width_mm,
-        housing_height_mm=base.housing_height_mm,
+        housing_width_mm=housing_w,
+        housing_height_mm=housing_h,
         unit=base.unit,
     )
 

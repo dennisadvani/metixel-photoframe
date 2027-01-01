@@ -132,25 +132,21 @@ Window {
     // first frame arrives.
     property color backColour: "#000000"
 
-    // -- Artwork (RenderPlan.artwork_dst / artwork_src / alpha) ---------------
+    // -- Artwork (RenderPlan.artwork_dst / alpha) -----------------------------
     //
-    // `artworkSrcX/Y/W/H` is `plan.source_window()` — the source crop for
-    // cover/contain fit.  Feeding it to `Image.sourceClipRect` means Qt crops in the
-    // scene graph; the raster canvas instead pre-scaled to a QPixmap and cached
-    // it, which cost memory per slide and a rescale on every cache miss.
-    //
-    // The property is `sourceClipRect` (Qt Quick 6), NOT `sourceRect` — the wrong
-    // name fails at load with "Cannot assign to non-existent property", which is a
-    // scene that will not instantiate at all.
+    // The source crop for cover/contain fit is applied in Python, not here:
+    // `QmlBackend._cropped_handle` crops the decoded QImage to
+    // `plan.source_window()` and serves the crop through the image provider.
+    // `Image.sourceClipRect` is not honoured for `image://` provider images —
+    // the scene renders the whole image stretched into `artwork_dst` — so
+    // feeding the crop to QML would stretch every cover-fit photo.  With the
+    // crop already applied, `fillMode: Image.Stretch` below is exact: the
+    // crop's aspect matches `artwork_dst`'s by construction.
     property url artworkSource: ""
     property real artworkX: 0
     property real artworkY: 0
     property real artworkW: 0
     property real artworkH: 0
-    property real artworkSrcX: 0
-    property real artworkSrcY: 0
-    property real artworkSrcW: 0
-    property real artworkSrcH: 0
     property real artworkOpacity: 1.0
 
     // Outgoing artwork for a crossfade.  Only meaningful during a transition;
@@ -160,10 +156,6 @@ Window {
     property real prevArtworkY: 0
     property real prevArtworkW: 0
     property real prevArtworkH: 0
-    property real prevArtworkSrcX: 0
-    property real prevArtworkSrcY: 0
-    property real prevArtworkSrcW: 0
-    property real prevArtworkSrcH: 0
     property real prevArtworkOpacity: 0.0
 
     // -- Rings: whitespace, matte, moulding ----------------------------------
@@ -292,12 +284,6 @@ Window {
             source: root.prevArtworkSource
             fillMode: Image.Stretch
             cache: false
-            sourceClipRect: Qt.rect(
-                root.prevArtworkSrcX,
-                root.prevArtworkSrcY,
-                root.prevArtworkSrcW,
-                root.prevArtworkSrcH
-            )
             visible: root.prevArtworkW > 0 && root.prevArtworkH > 0
         }
     }
@@ -336,12 +322,6 @@ Window {
             source: root.artworkSource
             fillMode: Image.Stretch
             cache: false
-            sourceClipRect: Qt.rect(
-                root.artworkSrcX,
-                root.artworkSrcY,
-                root.artworkSrcW,
-                root.artworkSrcH
-            )
             visible: root.artworkW > 0 && root.artworkH > 0
         }
     }
@@ -352,10 +332,14 @@ Window {
     // Declared above the media group because it SUPERSEDES it: while a video
     // plays, it covers the poster that is already in the artwork slot.  The rings
     // then composite over the video, which is why nothing here has to paint its
-    // own matte — the only position that is correct on both sides, and the reason
-    // `fillMode` is Stretch: `plan.artwork_dst` already carries the correct aspect
-    // ratio for the fit mode, so letterboxing inside it again would add redundant
-    // padding.
+    // own matte.
+    //
+    // `fillMode` is PreserveAspectCrop, not Stretch: in ``contain`` the
+    // artwork rect already carries the video's aspect, so crop, fit and
+    // stretch agree; in ``crop`` (cover) the rect is the fixed window
+    // and the *poster* is cropped to it in Python, so the video must be
+    // cropped the same way — Stretch would squash a 16:9 video into a
+    // 1.607 window and it would jump against its own first/last frames.
     // =========================================================================
     VideoOutput {
         id: videoOut
@@ -365,7 +349,7 @@ Window {
         width: root.videoW
         height: root.videoH
         visible: root.videoVisible && root.videoW > 0 && root.videoH > 0
-        fillMode: VideoOutput.Stretch
+        fillMode: VideoOutput.PreserveAspectCrop
     }
 
     // =========================================================================

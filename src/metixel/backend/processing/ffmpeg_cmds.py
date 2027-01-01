@@ -62,12 +62,62 @@ def _scale_filter(screen_w: int, screen_h: int) -> str:
 
     Prefixed with :data:`COLOUR_NORMALISE`, which is load-bearing rather than
     cosmetic — see that constant.  The order matters: the re-tag must lead.
+
+    The first ``scale`` converts coded pixels to display pixels
+    (``iw*sar``, rounded down to even, then ``setsar=1``) before the fit
+    scale runs.  Without it, a stream whose sample aspect ratio is not
+    1:1 — e.g. 720×576 coded with SAR 64:45, displayed 16:9 — is scaled
+    by its *coded* dimensions, so the poster carries the coded aspect
+    (1.25) while the video itself plays at the display aspect (1.78).
+    The fit scale then preserves the *display* aspect, which is the
+    aspect the frontend lays the poster out at (the probe reports
+    display dimensions — see :func:`metixel.backend.processing.probe.probe_video`).
     """
     return (
-        COLOUR_NORMALISE + f"scale='min({screen_w},iw)':'min({screen_h},ih)'"
+        COLOUR_NORMALISE
+        + "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,setsar=1,"
+        + f"scale='min({screen_w},iw)':'min({screen_h},ih)'"
         f":force_original_aspect_ratio=decrease,"
         f"pad='ceil(iw/2)*2:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2'"
     )
+
+
+def poster_size(
+    source_w: int,
+    source_h: int,
+    sar: tuple[int, int] | None,
+    screen_w: int,
+    screen_h: int,
+) -> tuple[int, int] | None:
+    """The frame dimensions :func:`_scale_filter` produces for a source.
+
+    Mirrors the filter exactly: coded pixels are first converted to
+    display pixels by the sample aspect ratio (rounded *down* to even,
+    as ``trunc(iw*sar/2)*2`` does), then fitted inside the
+    ``min(screen, display)`` box preserving aspect, then padded *up*
+    to even.  Used to tell a cached first/last frame that was extracted
+    for a different panel size (or before the SAR conversion existed)
+    from one that is current, so a stale poster is re-extracted instead
+    of being served at the wrong size forever.
+
+    Returns ``None`` for unusable source dimensions, where no expected
+    size can be stated.
+    """
+    if source_w <= 0 or source_h <= 0 or screen_w <= 0 or screen_h <= 0:
+        return None
+    if sar is not None and sar[0] > 0 and sar[1] > 0:
+        display_w = int(source_w * sar[0] / sar[1]) // 2 * 2
+    else:
+        display_w = source_w // 2 * 2
+    display_h = source_h // 2 * 2
+    if display_w <= 0 or display_h <= 0:
+        return None
+    box_w = min(screen_w, display_w)
+    box_h = min(screen_h, display_h)
+    scale = min(box_w / display_w, box_h / display_h)
+    width = int(display_w * scale)
+    height = int(display_h * scale)
+    return ((width + 1) // 2 * 2, (height + 1) // 2 * 2)
 
 
 def probe_cmd(path: Path) -> list[str]:

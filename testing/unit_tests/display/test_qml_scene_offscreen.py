@@ -87,10 +87,6 @@ class TestDocumentedProperties:
             "artworkY",
             "artworkW",
             "artworkH",
-            "artworkSrcX",
-            "artworkSrcY",
-            "artworkSrcW",
-            "artworkSrcH",
             "artworkOpacity",
             # Artwork (outgoing)
             "prevArtworkSource",
@@ -98,10 +94,6 @@ class TestDocumentedProperties:
             "prevArtworkY",
             "prevArtworkW",
             "prevArtworkH",
-            "prevArtworkSrcX",
-            "prevArtworkSrcY",
-            "prevArtworkSrcW",
-            "prevArtworkSrcH",
             "prevArtworkOpacity",
             # Rings
             "whitespaceRects",
@@ -141,3 +133,18 @@ class TestDocumentedProperties:
         _engine, root, _warnings = _load_scene(monkeypatch)
         assert int(root.property("screenW")) == 1920
         assert int(root.property("screenH")) == 1200
+
+
+class TestVideoFillMode:
+    """The video must crop like its poster, not stretch like one.
+
+    In ``crop`` mode ``artwork_dst`` is the fixed window, not the video's
+    aspect: ``Stretch`` would squash a 16:9 video into a 1.607 window
+    and it would jump against its own first/last frames.  In ``contain``
+    the rect already has the video's aspect, so crop and fit agree.
+    """
+
+    def test_video_output_preserves_aspect_with_crop(self) -> None:
+        text = _FRAME_QML.read_text(encoding="utf-8")
+        assert "fillMode: VideoOutput.PreserveAspectCrop" in text
+        assert "fillMode: VideoOutput.Stretch" not in text

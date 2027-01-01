@@ -44,6 +44,7 @@ _BLUR = _ROOT / "src" / "metixel" / "display" / "ambient_blur.py"
 # now live on the Qt Quick backend, and the raster canvas they used to sit on is
 # gone. These read the file that actually holds the behaviour.
 _BACKEND = _ROOT / "src" / "metixel" / "display" / "qt_qml_backend.py"
+_ABC = _ROOT / "src" / "metixel" / "display" / "backend.py"
 _PRESENTER = _ROOT / "src" / "metixel" / "frontend" / "presentation" / "presenter.py"
 _RENDERER = _ROOT / "src" / "metixel" / "frontend" / "renderer.py"
 
@@ -457,10 +458,16 @@ class TestTheScreenWaitsForTheBackdrop:
         assert "_transition_ready()" in code, "advance must be gated on readiness"
 
     def test_a_missing_backend_method_does_not_block(self) -> None:
-        """A backend with no backdrop support must not hold slides forever."""
+        """A backend with no backdrop support must not hold slides forever.
+
+        The methods now live on the ABC with safe defaults, so the presenter
+        calls them directly and a backend that never builds a backdrop is
+        always ready — no duck-typing probe to get wrong.
+        """
         code = _code(_PRESENTER, "_transition_ready")
-        assert "getattr(self._backend, 'backdrop_ready', None)" in code
-        assert "return True" in code
+        assert "self._backend.backdrop_ready" in code
+        assert "getattr" not in code
+        assert "return True" in _code(_ABC, "backdrop_ready")
 
     def test_the_boot_screen_waits_for_the_first_backdrop(self) -> None:
         """The first slide must not appear on a flat band that repaints."""
@@ -492,7 +499,7 @@ class TestBackdropWorkAvoidsTheTransition:
     def test_the_transition_guard_comes_before_any_work(self) -> None:
         code = _code(_PRESENTER, "_service_backdrops")
         assert "_in_transition()" in code
-        assert code.index("_in_transition()") < code.index("collect()"), (
+        assert code.index("_in_transition()") < code.index("collect_warm_backdrop()"), (
             "loading the finished backdrop must not land on a transition frame"
         )
 
@@ -541,7 +548,7 @@ class TestBackdropWorkAvoidsTheTransition:
     def test_the_service_is_a_no_op_for_other_ambient_looks(self) -> None:
         """No per-frame plan work for a slideshow that never blurs."""
         code = _code(_PRESENTER, "_service_backdrops")
-        assert code.index("ambient_strategy != 'blur'") < code.index("collect()")
+        assert code.index("ambient_strategy != 'blur'") < code.index("collect_warm_backdrop()")
 
 
 class TestTheBackendForwardsTheCalls:
@@ -549,6 +556,48 @@ class TestTheBackendForwardsTheCalls:
         source = _source(_BACKEND)
         for name in ("def backdrop_ready", "def warm_backdrop", "def collect_warm_backdrop"):
             assert name in source, f"the presenter only talks to the backend: {name}"
+
+    def test_the_abc_defaults_are_safe_for_backends_without_backdrops(self) -> None:
+        """Tk / Phase 2 inherit these: always ready, warm is a no-op, nothing to adopt."""
+        from metixel.display.backend import DisplayBackend
+
+        class _NoBackdropBackend(DisplayBackend):
+            """Implements only the abstract surface; inherits the defaults."""
+
+            width = 1920  # type: ignore[assignment]
+            height = 1200  # type: ignore[assignment]
+            is_running = False  # type: ignore[assignment]
+
+            def create(self, *args: Any, **kwargs: Any) -> None: ...
+
+            def destroy(self) -> None: ...
+
+            def loop_running(self) -> bool:
+                return False
+
+            def swap_buffers(self) -> None: ...
+
+            def schedule(self, tick: Any) -> None: ...
+
+            def present(
+                self, plan: Any, image: Any = None, alpha: float = 1.0, backdrop_source: Any = None
+            ) -> None: ...
+
+            def load_image(self, path: Any) -> Any:
+                return None
+
+            def unload_image(self, handle: Any) -> None: ...
+
+            def set_background(self, color: Any) -> None: ...
+
+            def clear(self) -> None: ...
+
+            def display_power(self, on: bool) -> None: ...
+
+        backend = _NoBackdropBackend()
+        assert backend.backdrop_ready(None, None) is True  # type: ignore[arg-type]
+        assert backend.collect_warm_backdrop() is False
+        backend.warm_backdrop(None, None)  # type: ignore[arg-type]
 
     def test_readiness_survives_a_teardown_race(self) -> None:
         """Readiness must not consult the scene, or a teardown would hold a slide.

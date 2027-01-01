@@ -28,6 +28,28 @@ _PIX_FMT_10BIT = re.compile(r"10le|10be|p010")
 _PIX_FMT_12BIT = re.compile(r"12le|12be|p012")
 
 
+def _parse_aspect_ratio(raw: object) -> tuple[int, int] | None:
+    """Parse an ffprobe aspect ratio (``"64:45"``, ``"1:1"``, ``"N/A"``).
+
+    Returns ``(numerator, denominator)`` for a usable ratio, or ``None``
+    for anything ffprobe reports as absent or unparseable.  A 1:1 ratio
+    is returned as such — callers decide whether it changes anything.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.upper() == "N/A":
+        return None
+    try:
+        num, den = text.split(":")
+        num_i, den_i = int(num), int(den)
+    except (ValueError, TypeError):
+        return None
+    if num_i <= 0 or den_i <= 0:
+        return None
+    return (num_i, den_i)
+
+
 def _normalise_level(raw: object) -> float | str:
     """Normalise ffprobe's H.264 ``level`` to a comparable float.
 
@@ -109,9 +131,18 @@ def _probe_failure(path: Path, result: subprocess.CompletedProcess[str]) -> Vide
 def probe_video(path: Path, timeout: int) -> dict:
     """Probe a video file for metadata using ffprobe.
 
-    Returns a dict with keys: width, height, duration, codec_name,
+    Returns a dict with keys: width, height (the *coded* dimensions),
+    display_width, display_height (the dimensions as displayed, after
+    the sample aspect ratio is applied), sample_aspect_ratio
+    (``(num, den)`` or ``None``), duration, codec_name,
     fps, bitrate, color_depth, h264_profile, h264_level,
     color_primaries, color_trc, colorspace, pix_fmt.
+
+    The display dimensions are what the frontend lays out and what the
+    first/last-frame posters are extracted at.  ``width``/``height``
+    stay coded because transcode decisions are about the stream as
+    encoded.  A stream with SAR 1:1 (or no SAR reported) has
+    display == coded.
 
     Raises :class:`VideoProbeError` when the file cannot be read, including when it has been
     deleted since it was queued.
@@ -133,6 +164,9 @@ def probe_video(path: Path, timeout: int) -> dict:
     info: dict = {
         "width": 0,
         "height": 0,
+        "display_width": 0,
+        "display_height": 0,
+        "sample_aspect_ratio": None,
         "duration": 0.0,
         "codec_name": "",
         "fps": 0.0,
@@ -149,6 +183,19 @@ def probe_video(path: Path, timeout: int) -> dict:
         if stream.get("codec_type") == "video":
             info["width"] = stream.get("width", 0)
             info["height"] = stream.get("height", 0)
+            # Display dimensions: coded width stretched by the sample
+            # aspect ratio (rounded down to even, matching the SAR
+            # conversion in the frame-extraction filter).  Without this
+            # a 720×576 SAR 64:45 clip reports as 1.25:1 while the
+            # video itself plays at 16:9, and every poster laid out
+            # from the coded dims is squashed against the video.
+            sar = _parse_aspect_ratio(stream.get("sample_aspect_ratio"))
+            info["sample_aspect_ratio"] = sar
+            if sar is not None and info["width"] > 0:
+                info["display_width"] = int(info["width"] * sar[0] / sar[1]) // 2 * 2
+            else:
+                info["display_width"] = info["width"] // 2 * 2
+            info["display_height"] = info["height"] // 2 * 2
             info["codec_name"] = stream.get("codec_name", "")
             info["pix_fmt"] = stream.get("pix_fmt", "")
             info["h264_profile"] = stream.get("profile", "")

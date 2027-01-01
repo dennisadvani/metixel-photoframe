@@ -98,6 +98,16 @@ class FakeBackend:
     def display_power(self, on: bool) -> None:
         pass
 
+    # Ambient backdrop (ABC defaults).
+    def backdrop_ready(self, plan: object, source: object) -> bool:
+        return True
+
+    def warm_backdrop(self, plan: object, source: object, handle: object = None) -> None:
+        pass
+
+    def collect_warm_backdrop(self) -> bool:
+        return False
+
 
 def _on_disk(item_id: str, path: Path) -> MediaItem:
     """An image item whose file actually exists on disk."""

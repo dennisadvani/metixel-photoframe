@@ -102,7 +102,7 @@ class FrontendRenderer:
     # -- Main loop -----------------------------------------------------------
 
     # ══════════════════════════════════════════════════════════════════════
-    #  Boot screen is handled by BootLayer (overlay system via pi3d).
+    #  Boot screen is handled by BootLayer (overlay system).
     #  See metixel.frontend.overlay.boot_layer.  No pygame dependency.
     # ══════════════════════════════════════════════════════════════════════
 
@@ -402,8 +402,8 @@ class FrontendRenderer:
 
         # ── Start the liveness heartbeat ──────────────────────────────
         # On its OWN thread, deliberately.  The tick runs wherever the backend's
-        # loop lives — for Qt that is the GUI thread, which any stall (GL context
-        # setup, an mpv load, a large decode) blocks.  A heartbeat written from
+        # loop lives — for Qt that is the GUI thread, which any stall (scene
+        # setup, a video load, a large decode) blocks.  A heartbeat written from
         # there would stop during exactly the stall it exists to report, and the
         # OTA gate would read a healthy frame as dead and roll the release back.
         # Writing a small file to tmpfs from a thread is safe and costs nothing.
@@ -474,7 +474,7 @@ class FrontendRenderer:
 
         Deliberately not driven from ``_tick``.  The tick runs wherever the
         backend's loop lives — on Qt that is the GUI thread, which any stall
-        (GL context creation, an mpv load, a large decode) blocks.  A heartbeat
+        (scene setup, a video load, a large decode) blocks.  A heartbeat
         written from there stops during exactly the stall it exists to report,
         and the OTA health gate would then read a *healthy* frame as dead and
         roll the release back.

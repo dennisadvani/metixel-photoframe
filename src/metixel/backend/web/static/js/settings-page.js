@@ -57,15 +57,23 @@ import { bindTestPatterns } from "./test-patterns.js";
      * With "Cover (crop)" the artwork is scaled up to fill the panel, so there is
      * no letterbox for an ambient fill to be visible in — the backdrop is behind
      * an opaque, full-bleed photo and the rows would be controls over nothing.
-     * "Contain (letterbox)" is the mode that produces bars, so the group is shown
-     * only then.  This mirrors `framing_templates.py`, which decides the same
-     * thing per item.
+     * "Contain (letterbox)" always produces bars, so the group is shown there.
+     *
+     * The exception is Smart Cover in Cover mode: it downgrades square and
+     * opposite-orientation images (a portrait photo on a landscape panel) to
+     * contain, so those items *do* have a letterbox and an ambient fill to
+     * configure.  The group is therefore shown in Cover mode too when Smart
+     * Cover is on, and hidden again when it is turned off — hiding it there
+     * would leave the fill for those downgraded items unconfigurable.
      *
      * @param {string} fitMode - `contain` or `cover`.
+     * @param {boolean} smartCover - whether Smart Cover is enabled.
      */
-    function _toggleAmbientGroup(fitMode) {
+    function _toggleAmbientGroup(fitMode, smartCover) {
         var group = document.getElementById("ambient-group");
-        if (group) group.style.display = fitMode === "contain" ? "" : "none";
+        if (group) {
+            group.style.display = fitMode === "contain" || (fitMode === "cover" && smartCover) ? "" : "none";
+        }
     }
 
     /**
@@ -476,9 +484,14 @@ import { bindTestPatterns } from "./test-patterns.js";
         setValue("cfg-transition", s.transition_style || "crossfade");
         setValue("cfg-fit", s.fit_mode || "contain");
         // Both of these depend on the fit mode: the Ambient Fill group only
-        // means something in Contain mode, and Smart Cover only in Cover mode.
-        // See _toggleAmbientGroup / _toggleSmartCoverRow.
-        _toggleAmbientGroup(document.getElementById("cfg-fit").value);
+        // means something in Contain mode — or in Cover mode when Smart
+        // Cover is on, since it letterboxes opposite-orientation images —
+        // and Smart Cover only in Cover mode.  See _toggleAmbientGroup /
+        // _toggleSmartCoverRow.
+        _toggleAmbientGroup(
+            document.getElementById("cfg-fit").value,
+            s.smart_cover !== false
+        );
         _toggleSmartCoverRow(document.getElementById("cfg-fit").value);
         setChecked("cfg-smart-cover", s.smart_cover !== false);
         setChecked("cfg-shuffle", s.shuffle !== false);
@@ -743,8 +756,19 @@ import { bindTestPatterns } from "./test-patterns.js";
                 _toggleAmbientColour(this.value);
             });
             document.getElementById("cfg-fit")?.addEventListener("change", function () {
-                _toggleAmbientGroup(this.value);
+                _toggleAmbientGroup(
+                    this.value,
+                    document.getElementById("cfg-smart-cover")?.checked !== false
+                );
                 _toggleSmartCoverRow(this.value);
+            });
+            document.getElementById("cfg-smart-cover")?.addEventListener("change", function () {
+                // Smart Cover decides whether Cover mode ever letterboxes,
+                // so it decides whether the Ambient Fill group is live.
+                _toggleAmbientGroup(
+                    document.getElementById("cfg-fit")?.value,
+                    this.checked
+                );
             });
             document.getElementById("cfg-ambient-blur")?.addEventListener("input", function () {
                 var lbl = document.getElementById("cfg-ambient-blur-label");

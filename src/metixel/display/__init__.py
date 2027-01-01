@@ -6,7 +6,7 @@ Provides a hardware-agnostic interface for frame rendering.  The factory
 function :func:`detect_backend` auto-selects the correct implementation based on
 the runtime environment.
 
-On a Raspberry Pi the backend is PySide6 + mpv (under cage); on a desktop the
+On a Raspberry Pi the backend is PySide6 Qt Quick + Qt Multimedia (under cage); on a desktop the
 TkBackend (tkinter) is used for development, so the whole slideshow can be
 exercised without hardware.
 """
@@ -31,7 +31,7 @@ def detect_backend() -> DisplayBackend:
 
     Detection order:
     1. ``METIXEL_DISPLAY_BACKEND`` environment variable override (dev / debug)
-    2. On a Raspberry Pi: ``PySide6Backend`` (cage + Qt + mpv)
+    2. On a Raspberry Pi: ``QmlBackend`` (cage + Qt Quick + Qt Multimedia)
     3. On Linux with a Wayland session but no Qt: ``WaylandBackend`` (Phase 2 stub)
     4. Otherwise: ``TkBackend`` (tkinter) for desktop development
 

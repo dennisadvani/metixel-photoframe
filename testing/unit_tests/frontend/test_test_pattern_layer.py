@@ -19,6 +19,7 @@ from metixel.frontend.overlay.layer import OverlayLayer
 
 # Aliased so pytest does not collect the layer class as a test class.
 from metixel.frontend.overlay.test_pattern_layer import TestPatternLayer as PatternLayer
+from metixel.frontend.overlay.test_pattern_layer import _square_divisions
 from metixel.shared.test_patterns import TEST_PATTERN_NAMES
 
 
@@ -109,14 +110,23 @@ class TestGeometry:
             assert elements[0].rect == (0.0, 0.0, 1920.0, 1080.0)
             assert elements[0].colour == colour
 
-    def test_grid_has_a_black_field_and_ten_divisions(self, layer: PatternLayer) -> None:
+    def test_grid_has_a_black_field_and_square_cells(self, layer: PatternLayer) -> None:
         layer.show_pattern("grid")
         elements = _render(layer)
-        # Field + 4 border lines + 9 vertical + 9 horizontal.
-        assert len(elements) == 23
+        # 1920×1080 → 16×9 divisions (gcd 120): field + 4 border lines
+        # + 15 vertical + 8 horizontal.
+        assert len(elements) == 28
         assert elements[0].colour == "#000000"
         assert all(e.colour == "#ffffff" for e in elements[1:])
         assert elements[0].rect == (0.0, 0.0, 1920.0, 1080.0)
+        # Cells must be square: the first interior vertical line sits at
+        # w/16 and the first interior horizontal line at h/9, both 120 px.
+        # Layout: field, 4 borders, 15 vertical, then 8 horizontal.
+        vertical = elements[5]
+        horizontal = elements[5 + 15]
+        assert vertical.rect[0] + vertical.rect[2] / 2 == pytest.approx(1920.0 / 16)
+        assert horizontal.rect[1] + horizontal.rect[3] / 2 == pytest.approx(1080.0 / 9)
+        assert pytest.approx(1080.0 / 9) == 1920.0 / 16
 
     def test_colour_bars_are_seven_full_height_bands(self, layer: PatternLayer) -> None:
         layer.show_pattern("colour_bars")
@@ -139,3 +149,32 @@ class TestGeometry:
         layer = PatternLayer()
         assert layer.show_pattern("black") is True
         assert layer.render() == []
+
+
+class TestSquareDivisions:
+    @pytest.mark.parametrize(
+        "width,height,expected",
+        [
+            (1920, 1200, (8, 5)),  # 16:10, 240 px squares (gcd 240)
+            (1920, 1080, (16, 9)),  # 16:9, 120 px squares
+            (1280, 720, (16, 9)),
+            (1024, 768, (4, 3)),  # gcd 256 → 4×3 squares
+            (800, 600, (4, 3)),
+        ],
+    )
+    def test_gcd_gives_exact_squares(self, width, height, expected) -> None:
+        n_x, n_y = _square_divisions(width, height)
+        assert (n_x, n_y) == expected
+        assert width / n_x == pytest.approx(height / n_y)
+
+    def test_tiny_gcd_falls_back_to_rounded_counts(self) -> None:
+        # gcd(1921, 1081) == 1 → 1921 divisions is absurd; fall back to
+        # rounding against a target cell of min(w, h) / 10.
+        n_x, n_y = _square_divisions(1921, 1081)
+        assert n_x <= 24 and n_y <= 24
+        assert n_x == round(1921 / (1081 / 10))
+        assert n_y == 10
+
+    def test_degenerate_sizes_use_the_default(self) -> None:
+        assert _square_divisions(0, 1080) == (10, 10)
+        assert _square_divisions(1920, 0) == (10, 10)

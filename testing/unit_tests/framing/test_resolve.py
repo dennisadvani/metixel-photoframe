@@ -90,19 +90,38 @@ class TestScreenFor:
 
 class TestScaleScreen:
     def test_millimetres_are_preserved_and_only_pixels_change(self) -> None:
+        # 2560x1600 has the same aspect as the 16:10 preset, so the active
+        # area stays put; the housing (528x337, a slightly different aspect)
+        # is rescaled so it still encloses the active area.
         base = templates.METIXEL_16_10_1920x1200
         scaled = scale_screen(base, 2560, 1600)
         assert (scaled.width_mm, scaled.height_mm) == (base.width_mm, base.height_mm)
         assert (scaled.width_px, scaled.height_px) == (2560.0, 1600.0)
-        assert (scaled.housing_width_mm, scaled.housing_height_mm) == (
-            base.housing_width_mm,
-            base.housing_height_mm,
-        )
+        assert scaled.housing_width_mm is not None
+        assert scaled.housing_height_mm is not None
+        assert scaled.housing_width_mm >= scaled.width_mm
+        assert scaled.housing_height_mm >= scaled.height_mm
 
     def test_non_positive_pixels_are_ignored(self) -> None:
         base = templates.METIXEL_16_10_1920x1200
         assert scale_screen(base, 0, 1200) is base
         assert scale_screen(base, 1920, -1) is base
+
+    def test_different_aspect_rescales_mm_to_match_pixels(self) -> None:
+        """A 16:9 panel on the 16:10 preset must not stretch artwork.
+
+        Holding the mm dimensions constant made pixels-per-mm differ per
+        axis, so ``to_px()`` stretched every image horizontally.  The mm
+        aspect must follow the pixel aspect, preserving the shorter side
+        (the reference dimension style fractions resolve against).
+        """
+        base = templates.METIXEL_16_10_1920x1200
+        scaled = scale_screen(base, 1920, 1080)
+        assert scaled.height_mm == pytest.approx(base.height_mm)
+        assert scaled.width_mm == pytest.approx(324.0 * 1920 / 1080)
+        assert scaled.width_mm / scaled.height_mm == pytest.approx(1920 / 1080)
+        sx, sy = scaled.px_per_mm
+        assert sx == pytest.approx(sy)
 
 
 class TestSyntheticScreen:

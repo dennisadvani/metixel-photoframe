@@ -225,7 +225,11 @@ class TestTheBackendWiring:
         assert "self._images.release(" in _code("unload_image")
 
     def test_the_provider_serves_so_that_it_pins(self) -> None:
-        assert ".serve(image_id)" in _code("requestImage")
+        # The provider routes through ``_serve_artwork``, which pins via
+        # ``_images.serve`` and rebuilds an evicted crop from its original
+        # instead of returning a blank layer for a crop key.
+        assert "backend._serve_artwork(image_id)" in _code("requestImage")
+        assert "self._images.serve(image_id)" in _code("_serve_artwork")
 
     def test_there_is_no_second_lock_to_get_out_of_step(self) -> None:
         """The store owns its own lock; a parallel one could only diverge."""

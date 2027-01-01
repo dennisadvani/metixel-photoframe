@@ -33,7 +33,7 @@ class _RecordingWlr:
         return self._name
 
     def list_modes(self) -> list[dict[str, Any]]:
-        return [dict(m) for m in self._modes]
+        return list(self._modes)
 
 
 class _RaisingWlr:
@@ -66,6 +66,56 @@ class _FakeRoot:
 
     def setProperty(self, name: str, value: Any) -> None:  # noqa: N802 - Qt naming
         self.properties[name] = value
+
+
+class TestDetectOutputSize:
+    """Auto size (config width/height 0) must follow the panel, not 1920x1200.
+
+    The Pi 5's 1920x1200 panel made the hard-coded fallback look correct;
+    on a 1080p panel the scene was laid out for a taller canvas than the
+    compositor had, squashing every image vertically.
+    """
+
+    def test_prefers_the_current_mode(self, backend: QmlBackend) -> None:
+        backend._wlr_output = _RecordingWlr(
+            modes=[
+                {"width": 1920, "height": 1200, "preferred": True, "current": False},
+                {"width": 1920, "height": 1080, "preferred": False, "current": True},
+            ]
+        )
+        assert backend._detect_output_size() == (1920, 1080)
+
+    def test_falls_back_to_preferred_then_first(self, backend: QmlBackend) -> None:
+        backend._wlr_output = _RecordingWlr(
+            modes=[
+                {"width": 1280, "height": 720},
+                {"width": 1920, "height": 1200, "preferred": True},
+            ]
+        )
+        assert backend._detect_output_size() == (1920, 1200)
+
+    def test_first_mode_when_nothing_marked(self, backend: QmlBackend) -> None:
+        backend._wlr_output = _RecordingWlr(modes=[{"width": 1024, "height": 768}])
+        assert backend._detect_output_size() == (1024, 768)
+
+    def test_unusable_modes_are_skipped(self, backend: QmlBackend) -> None:
+        backend._wlr_output = _RecordingWlr(
+            modes=[
+                {"width": 0, "height": 0, "current": True},
+                {"width": "1920", "height": 1080},
+                "not-a-dict",  # type: ignore[list-item]
+                {"width": 1920, "height": 1080},
+            ]
+        )
+        assert backend._detect_output_size() == (1920, 1080)
+
+    def test_no_modes_is_none(self, backend: QmlBackend) -> None:
+        backend._wlr_output = _RecordingWlr(modes=[])
+        assert backend._detect_output_size() is None
+
+    def test_raising_adapter_is_none_not_an_exception(self, backend: QmlBackend) -> None:
+        backend._wlr_output = _RaisingWlr()
+        assert backend._detect_output_size() is None
 
 
 @pytest.fixture

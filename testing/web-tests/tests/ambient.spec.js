@@ -1,6 +1,7 @@
 // Ambient Fill group on the Playback page: strategy select offers
 // solid/bars/blur, blur controls appear only in blur mode, the group is
-// hidden in cover fit, and saving persists via the slideshow config PUT.
+// shown in contain and in cover when Smart Cover is on, and saving
+// persists via the slideshow config PUT.
 // Save/restore discipline follows settings.spec.js: the original fit and
 // strategy are read back from the API and restored at the end.
 const { test, expect } = require("@playwright/test");
@@ -53,11 +54,21 @@ test.describe("ambient fill", () => {
         for (const row of BLUR_ROWS) await expect(page.locator(row)).toBeHidden();
     });
 
-    test("ambient group is hidden in cover fit and shown in contain", async ({ page }) => {
+    test("ambient group follows fit mode and smart cover", async ({ page }) => {
         await goToPage(page, "playback");
-        await page.locator("#cfg-fit").selectOption("cover");
-        await expect(page.locator("#ambient-group")).toBeHidden();
+        // Contain always letterboxes, so the group is always shown.
         await page.locator("#cfg-fit").selectOption("contain");
+        await expect(page.locator("#ambient-group")).toBeVisible();
+        // Cover + Smart Cover: opposite-orientation images are letterboxed,
+        // so the fill they show is configurable.
+        await page.locator("#cfg-fit").selectOption("cover");
+        await page.locator("#cfg-smart-cover").check();
+        await expect(page.locator("#ambient-group")).toBeVisible();
+        // Cover without Smart Cover: everything is cropped full-bleed.
+        await page.locator("#cfg-smart-cover").uncheck();
+        await expect(page.locator("#ambient-group")).toBeHidden();
+        // Turning Smart Cover back on in Cover mode re-exposes the group.
+        await page.locator("#cfg-smart-cover").check();
         await expect(page.locator("#ambient-group")).toBeVisible();
     });
 
@@ -80,13 +91,17 @@ test.describe("ambient fill", () => {
             // Restore the original fit + strategy, whatever the test left.
             await goToPage(page, "playback");
             await page.locator("#cfg-fit").selectOption(origFit);
-            if (origFit === "contain") {
+            // The strategy is editable in contain, and in cover when Smart
+            // Cover is on — restore it whenever the group is on screen.
+            if (await page.locator("#ambient-group").isVisible()) {
                 await page.locator("#cfg-ambient-strategy").selectOption(origStrategy);
             }
             await saveSlideshow(page);
             const restored = await slideshowConfig(page);
             expect(restored.fit_mode).toBe(origFit);
-            if (origFit === "contain") expect(restored.ambient_strategy).toBe(origStrategy);
+            if (await page.locator("#ambient-group").isVisible()) {
+                expect(restored.ambient_strategy).toBe(origStrategy);
+            }
         }
     });
 });
